@@ -40,8 +40,7 @@
  "compact_level": 5,
  "compact_candidate": true,
  "standard_stages": [
-  "anchors",
-  "drill"
+  "anchors"
  ],
  "drill_checkpoint": "oa-cw-s3-usage-scratch",
  "record_secrets": {
