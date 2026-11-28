@@ -1,0 +1,669 @@
+/**
+ * A month's digest thread converged from a Worker (specs/slack-in-workers.md, phase 1): `digest.converge_slack` and
+ * the scheduled run around it (`close_previous`'s check, the thread lease, the variant a run converges), ported. It
+ * reads and writes the job's own state JSON at the job's keys (`digestStore.ts`), renders with the site's renderers
+ * (`src/digest`, parity-tested) and posts what the job's thrds client would (`digestWire.ts`), so the job and a Worker
+ * converge one thread interchangeably.
+ *
+ * Every write is persisted as the job persists it (the state after each post), so a converge cut short (its Slack call
+ * budget spent, a 429 longer than a step waits, an error) is resumed by converging again: done work is a no-op. What
+ * a step must not repeat within one job (the OP's edit, the pin, the previous month's relink, the preview bundle) is
+ * remembered in the job's ``memo``.
+ *
+ * Phase 1 converges what r2 uses: the `quota` template; the `sender`, `body` and `weekly` styles. A config using what
+ * it doesn't port yet (the `cost` template, a provisional reply, the quota alert, the split reply, Discord) is refused
+ * by name (`unsupported`), and that deployment keeps its Batch converge.
+ */
+import { apply, findIds, plan, type SlackClient, SlackApiError } from '@open-athena/thrds'
+import { fallback, type Have } from '@disk-tree/pages-kit/emoji'
+import { type DigestCfg, monthLinks, monthOf, opText, imageRequest, type RenderedReply, type ReplyCfg, replies, type QuotaRows } from '../../src/digest/index.js'
+import { decodeParams } from '../../src/digest/codec.js'
+import { MONTHS } from '../../src/digest/pyfmt.js'
+import { loadMonth, parseRoot, type SnapshotStore } from './digestStore.js'
+import { editPayload, postPayload, toSlack, type Sender } from './digestWire.js'
+
+/** `digest.CONVERGE_CONFIG_VERSION`: keep identical. */
+export const CONVERGE_CONFIG_VERSION = 1
+/** `digest.PREVIEW_VERSION`. */
+export const PREVIEW_VERSION = 1
+
+/** `digest.converge_config`: the site's `DIGEST_CONFIG`. */
+export interface ConvergeConfig {
+  version: number
+  template: 'quota' | 'cost'
+  cfg: DigestCfg
+  params: string
+  reply: Omit<ReplyCfg, 'triggers'>
+  root: string
+  state: string
+  preview: string | null
+  variant: string
+  variants: string[]
+  edited_variants: string[]
+  track_scan: boolean
+  pin: boolean
+  split_reply: boolean
+  discord: boolean
+  title: string
+  op_sender: { icon_url?: string; icon_emoji?: string }
+}
+
+/** ``raw`` (`DIGEST_CONFIG`) parsed; throws on a missing var, bad JSON or another version. */
+export function convergeConfig(raw: string | undefined): ConvergeConfig {
+  if (!raw) throw new Error('DIGEST_CONFIG is unset (`dt-cloud digest-config` prints it)')
+  const c = JSON.parse(raw) as ConvergeConfig
+  if (c.version !== CONVERGE_CONFIG_VERSION) throw new Error(`DIGEST_CONFIG version ${c.version}: this site reads ${CONVERGE_CONFIG_VERSION}`)
+  return c
+}
+
+/** What ``c`` uses that a Worker doesn't converge yet; empty: all of it. */
+export function unsupported(c: ConvergeConfig): string[] {
+  return [
+    ...(c.template !== 'quota' ? [`the ${c.template} template`] : []),
+    ...(c.reply.provisional ? ['provisional replies'] : []),
+    ...(c.reply.alert_pct !== null ? ['the quota alert (alert_pct)'] : []),
+    ...(c.split_reply ? ['the split reply'] : []),
+    ...(c.discord ? ['the Discord twin'] : []),
+  ]
+}
+
+/** A posted reply as the state records it: its ts, or (a tracked or edited style) `{ts, scan}`. */
+export type Posted = string | { ts: string; scan: string }
+/** A month's thread state, as the job writes it (`digest.load_state`): what this converge reads and writes of it. */
+export interface ThreadState {
+  op_ts?: string
+  variant?: string
+  pinned?: string
+  posted?: Record<string, Posted>
+  prev_url?: string | null
+  next_url?: string | null
+  plot_name?: string
+  split_reply?: string
+  provisional?: Record<string, { ts: string; scan: string }>
+  alert?: { ts: string; body: string }
+  retired_for?: string
+  retired_at?: string
+  switching_from?: string
+  stale?: string[]
+  [k: string]: unknown
+}
+
+export const tsOf = (p: Posted): string => (typeof p === 'string' ? p : p.ts)
+const scanOf = (p: Posted): string | null => (typeof p === 'string' ? null : p.scan)
+
+/** `YYYY-MM` arithmetic. */
+export const priorMonth = (m: string): string => { const t = new Date(monthOf(m)); t.setUTCMonth(t.getUTCMonth() - 1); return t.toISOString().slice(0, 7) }
+export const nextMonth = (m: string): string => { const t = new Date(monthOf(m)); t.setUTCMonth(t.getUTCMonth() + 1); return t.toISOString().slice(0, 7) }
+const monthName = (m: string): string => `${MONTHS[Number(m.slice(5, 7)) - 1]} ${m.slice(0, 4)}`
+
+/** The key prefix the digest's state lives under: the root's path before its last `/snapshots` (`digest.state_path`:
+ *  ``root.rsplit("/snapshots", 1)[0]``), `''` for a root at the bucket's `snapshots/`. */
+export function dataBase(root: string): string {
+  const { prefix } = parseRoot(root)
+  const path = `/${prefix}`
+  const at = path.lastIndexOf('/snapshots')
+  return (at >= 0 ? path.slice(0, at) : path).replace(/^\//, '')
+}
+
+/** The key of ``month``'s state for ``variant`` in ``channel`` (`digest.state_path`: beside the root's `snapshots/`). */
+export function stateKey(c: ConvergeConfig, channel: string, variant: string, month: string): string {
+  const base = dataBase(c.root)
+  const dir = c.state.replaceAll('{channel}', channel).replaceAll('{variant}', variant)
+  return [base, dir, `${month}.json`].filter(Boolean).join('/')
+}
+
+/** The thread lease's key (`digest_switch.lease_url`): the state dir without its variant, `<YYYY-MM>.lease.json`. */
+export function leaseKey(c: ConvergeConfig, channel: string, month: string): string {
+  const base = dataBase(c.root)
+  const dir = c.state.replaceAll('{channel}', channel).replaceAll('{variant}', '').split('/').filter(Boolean).join('/')
+  return [base, dir, `${month}.lease.json`].filter(Boolean).join('/')
+}
+
+export interface Versioned<T> { value: T; version: string | null }
+
+/** ``month``'s states in ``channel`` by variant (`digest.thread_states`): only those that exist. */
+export async function threadStates(store: SnapshotStore, c: ConvergeConfig, channel: string, month: string): Promise<Map<string, Versioned<ThreadState>>> {
+  const out = new Map<string, Versioned<ThreadState>>()
+  for (const v of c.variants) {
+    const got = await store.getJson<ThreadState>(stateKey(c, channel, v, month))
+    if (got && Object.keys(got.value).length) out.set(v, got)
+  }
+  return out
+}
+
+/** The live variant (`digest.live_of`): one with an OP that isn't retiring, minus one mid-switch from another live one.
+ *  Two: refused, never guessed. */
+export function liveOf(states: Map<string, Versioned<ThreadState>>): string | null {
+  let live = [...states].filter(([, s]) => s.value.op_ts && !s.value.retired_for).map(([v]) => v)
+  live = live.filter(v => !live.includes(states.get(v)!.value.switching_from ?? ''))
+  if (live.length > 1) throw new Error(`digest: ${live.sort().join(' and ')} are both live; resolve the thread's state by hand`)
+  return live[0] ?? null
+}
+
+/** The variant a run converges (`digest_switch.desired_variant`): the admin's row, else the live thread's, else the
+ *  deployment's default (`digest_settings.variant`), else the config's. */
+export const desiredVariant = (row: { variant: string } | null, live: string | null, dflt: string | null, file: string): string =>
+  row?.variant || live || dflt || file
+
+/** What survives a step within one job, so a resumed converge doesn't repeat a write it already made. */
+export interface JobMemo {
+  op?: string
+  pinned?: boolean
+  relinked?: boolean
+  preview?: boolean
+}
+
+/** A Slack write a shadow run would have made: its method and body. */
+export interface ShadowWrite { method: string; body: Record<string, unknown> }
+
+export interface ConvergeDeps {
+  store: SnapshotStore
+  slack: SlackClient
+  channel: string
+  /** The workspace's custom emoji (`workspaceCustom`); a vocabulary emoji it lacks posts as its stock one. */
+  have: Have
+  /** The live settings row (`digest_settings`), when there is one. */
+  settings: { params: string; quota_marks: string; variant: string | null } | null
+  /** Each scan's trigger (`scan_triggers` over D1 `scan_runs`). */
+  triggers: Record<string, string>
+  /** The OP's plot: its public URL (drawn and stored), or null when there's none to draw. */
+  plot(req: Record<string, unknown>): Promise<string | null>
+  now(): Date
+  memo: JobMemo
+  /** A shadow run: Slack and state writes are recorded here, not made (reads still are). */
+  shadow?: { writes: ShadowWrite[]; states: Map<string, ThreadState> }
+  log(msg: string): void
+}
+
+/** A state's replies: deleted by a switch (the OP, its split reply and the quota alert carry over). */
+export const REPLY_KEYS = ['posted', 'extra', 'stale', 'provisional']
+/** A state's own bookkeeping, never carried to the style a thread switches to. */
+export const SWITCH_KEYS = ['variant', 'retired_for', 'retired_at', 'switching_from']
+
+/** Every reply a state tracks, as [what, ts] (`digest_switch.replies`): `posted` and `extra` by key, the provisional
+ *  ones, and `stale` ones a switch hasn't deleted yet. */
+export function stateReplies(st: ThreadState): [string, string][] {
+  const byKey: Record<string, Posted> = { ...((st['extra'] as Record<string, Posted> | undefined) ?? {}), ...(st.posted ?? {}) }
+  return [
+    ...Object.entries(byKey).map(([k, e]) => [k, tsOf(e)] as [string, string]),
+    ...Object.entries(st.provisional ?? {}).map(([k, p]) => [`provisional ${k}`, p.ts] as [string, string]),
+    ...(st.stale ?? []).map(ts => ['stale', ts] as [string, string]),
+  ]
+}
+
+/** The admin's `digest_threads` row, parsed: what a switch may delete, edit in place and move. */
+export interface SwitchRow { variant: string; deletes: string[]; edits: string[]; reorder: string[] }
+
+/** What a switch does with the thread's replies (`digest_switch.Replies`). */
+export interface SwitchReplies { edit: [string, string, RenderedReply][]; post: RenderedReply[]; delete: [string, string][] }
+
+/** A switch held back: the live style was converged, and this says why the switch waits. */
+export class SwitchRefused extends Error {}
+
+/** ``c`` under the live settings row (`digest.with_settings`). */
+function withSettings(c: ConvergeConfig, s: ConvergeDeps['settings']): { params: string; reply: Omit<ReplyCfg, 'triggers'> } {
+  return s ? { params: s.params, reply: { ...c.reply, quota_marks: s.quota_marks as ReplyCfg['quota_marks'] } } : { params: c.params, reply: c.reply }
+}
+
+const benign = (e: unknown, ...codes: string[]): boolean => e instanceof SlackApiError && codes.includes(e.code)
+
+/** The thread converger: one per step. */
+export class Converger {
+  private shadowTs = 0
+  /** What the last `converge` rendered: the OP's body, each reply's by key (a shadow's audit compares them). */
+  rendered: { op?: string; replies: Record<string, string> } = { replies: {} }
+  constructor(readonly c: ConvergeConfig, readonly d: ConvergeDeps) {}
+
+  private async write(method: string, body: Record<string, unknown>): Promise<Record<string, unknown>> {
+    if (this.d.shadow) {
+      this.d.shadow.writes.push({ method, body })
+      return method === 'chat.postMessage' ? { ts: `shadow.${++this.shadowTs}` } : {}
+    }
+    return this.d.slack.api(method, body)
+  }
+
+  private text(body: string): string { return fallback(body, this.d.have) }
+
+  async post(body: string, o: { threadTs?: string; sender?: Sender; broadcast?: boolean } = {}): Promise<string> {
+    const r = await this.write('chat.postMessage', postPayload(this.d.channel, this.text(body), o))
+    return r['ts'] as string
+  }
+  async edit(ts: string, body: string): Promise<void> { await this.write('chat.update', editPayload(this.d.channel, ts, this.text(body))) }
+  async delete(ts: string): Promise<void> {
+    try { await this.write('chat.delete', { channel: this.d.channel, ts }) } catch (e) { if (!benign(e, 'message_not_found')) throw e }
+  }
+  async permalink(ts: string): Promise<string | null> {
+    if (ts.startsWith('shadow.')) return null
+    const r = await this.d.slack.api('chat.getPermalink', { channel: this.d.channel, message_ts: ts }, { get: true })
+    return r['permalink'] as string
+  }
+
+  async load(key: string): Promise<Versioned<ThreadState>> {
+    const s = this.d.shadow?.states.get(key)
+    if (s) return { value: s, version: null }
+    const got = await this.d.store.getJson<ThreadState>(key)
+    return got ?? { value: {}, version: null }
+  }
+  /** ``st`` saved at ``key`` if no other writer moved it since it was read (``st.version``, updated). */
+  async save(key: string, st: Versioned<ThreadState>): Promise<void> {
+    if (this.d.shadow) { this.d.shadow.states.set(key, st.value); return }
+    const v = await this.d.store.putJson(key, st.value, st.version)
+    if (v === null) throw new Error(`${this.d.store.where}/${key}: changed by another writer while converging; the next step re-reads it`)
+    st.version = v
+  }
+
+  /** The previous month's OP in the channel (its live state in any variant: a thread switched between styles links as
+   *  one), or null. `digest._prev_op` asked only the run's own variant for the OP's link, so a month that changed style
+   *  lost its `← <previous>` link; this asks all, as its pin does. */
+  async prevOp(month: string): Promise<string | null> {
+    const prev = await threadStates(this.d.store, this.c, this.d.channel, priorMonth(month))
+    const live = liveOf(prev)
+    return live ? prev.get(live)!.value.op_ts ?? null : null
+  }
+
+  /** `digest.pin_op`: pin the OP, unpin the previous month's; a failure is a warning, retried next run. */
+  async pin(st: ThreadState, opTs: string, prevOp: string | null): Promise<boolean> {
+    if (st.pinned === opTs) return false
+    try {
+      try {
+        await this.write('pins.add', { channel: this.d.channel, timestamp: opTs })
+      } catch (e) {
+        if (benign(e, 'already_pinned')) { /* in place */ } else if (benign(e, 'not_in_channel')) {
+          try { await this.write('conversations.join', { channel: this.d.channel }) } catch (j) { if (!benign(j, 'method_not_supported_for_channel_type')) throw j }
+          try { await this.write('pins.add', { channel: this.d.channel, timestamp: opTs }) } catch (p) { if (!benign(p, 'already_pinned')) throw p }
+        } else throw e
+      }
+      if (prevOp) {
+        try { await this.write('pins.remove', { channel: this.d.channel, timestamp: prevOp }) } catch (e) { if (!benign(e, 'no_pin', 'message_not_found')) throw e }
+      }
+    } catch (e) {
+      if (e instanceof SlackApiError && e.code !== 'ratelimited') {
+        this.d.log(`digest: WARN could not pin the OP ${opTs}: ${e.code} (retried next run)`)
+        return false
+      }
+      throw e
+    }
+    st.pinned = opTs
+    this.d.log(`digest: pinned the OP ${opTs}${prevOp ? `, unpinned ${prevOp}` : ''}`)
+    return true
+  }
+
+  /** `digest.link_prev`: the previous month's OP's month-link line rewritten to link this month's, in place (its text
+   *  as Slack stores it, never re-rendered), its state recording the links. A failure is a warning. */
+  async linkPrev(month: string): Promise<void> {
+    const prev = priorMonth(month)
+    try {
+      await this.relink(prev)
+    } catch (e) {
+      if (e instanceof SlackApiError && e.code === 'ratelimited') throw e
+      this.d.log(`digest: WARN could not link ${prev}'s OP to ${month}'s: ${(e as Error).message} (retried next run)`)
+    }
+  }
+
+  private async opUrl(month: string): Promise<string | null> {
+    const ts = await this.prevOpOf(month)
+    return ts ? this.permalink(ts) : null
+  }
+  private async prevOpOf(month: string): Promise<string | null> {
+    const states = await threadStates(this.d.store, this.c, this.d.channel, month)
+    const live = liveOf(states)
+    return live ? states.get(live)!.value.op_ts ?? null : null
+  }
+
+  /** `digest.relink` for one month. */
+  async relink(month: string): Promise<void> {
+    const states = await threadStates(this.d.store, this.c, this.d.channel, month)
+    const live = liveOf(states)
+    if (!live) return
+    const key = stateKey(this.c, this.d.channel, live, month)
+    const st = await this.load(key)
+    const opTs = st.value.op_ts
+    if (!opTs) return
+    const [prevUrl, nextUrl] = [await this.opUrl(priorMonth(month)), await this.opUrl(nextMonth(month))]
+    if ('prev_url' in st.value && 'next_url' in st.value && st.value.prev_url === prevUrl && st.value.next_url === nextUrl) return
+    const line = toSlack(monthLinks(monthOf(month), { plotUrl: null, prevUrl, nextUrl }).at(-1) ?? '')
+    if (this.d.shadow) {
+      this.d.shadow.writes.push({ method: 'relink', body: { ts: opTs, line } })
+      return
+    }
+    const p = await plan(await findIds(this.d.slack, [opTs]), f => relinkDesired(f.content, line))
+    const outcomes = await apply(p, this.d.slack, { dryRun: false, paceMs: 0 })
+    const shown = p.actions.some(a => a.ts === opTs && a.kind === 'noop') || outcomes.some(o => o.ts === opTs && (o.status === 'done' || o.status === 'already'))
+    if (!shown) {
+      const why = [...p.actions.filter(a => a.ts === opTs && a.reason).map(a => `${a.kind}: ${a.reason}`), ...outcomes.filter(o => o.ts === opTs).map(o => o.status)]
+      this.d.log(`digest: WARN ${month}'s OP ${opTs} not relinked: ${why.join('; ') || 'not planned'}`)
+      return
+    }
+    st.value.prev_url = prevUrl
+    st.value.next_url = nextUrl
+    await this.save(key, st)
+    this.d.log(`digest: relinked ${month}'s OP ${opTs}`)
+  }
+
+  /** `digest.converge_slack` for ``month`` in ``variant``: the OP (posted or edited; with ``current``, pinned and the
+   *  previous month linked to it), the preview bundle, then each reply posted, or edited once a later scan lands (an
+   *  edited style). Returns the state, or null when the month has no scans. */
+  async converge(month: string, variant: string, current: boolean, rows?: QuotaRows | null): Promise<Versioned<ThreadState> | null> {
+    const c = this.c
+    const data = rows === undefined ? await loadMonth(this.d.store, c.root, month, c.cfg.primary!, c.cfg.unit.bytes) : rows
+    if (!data) { this.d.log(`digest: no scans for ${month}`); return null }
+    const { params, reply } = withSettings(c, this.d.settings)
+    const rc: ReplyCfg = { ...reply, triggers: triggersOf(data, this.d.triggers) }
+    const key = stateKey(c, this.d.channel, variant, month)
+    const st = await this.load(key)
+    const s = st.value
+
+    const plotUrl = await this.d.plot(imageRequest(data, month, c.cfg, decode(params)))
+    const prevOp = await this.prevOp(month)
+    const prevUrl = prevOp ? await this.permalink(prevOp) : null
+    const body = opText(data, month, c.cfg, { plotUrl, prevUrl, nextUrl: s.next_url ?? null }, decode(params))
+    this.rendered.op = body
+    if (c.variants.length > 1) s.variant = variant
+    if (s.op_ts) {
+      if (this.d.memo.op !== body) {
+        await this.edit(s.op_ts, body)
+        this.d.memo.op = body
+        this.d.log(`digest: edited OP ${s.op_ts}`)
+      }
+    } else {
+      s.op_ts = await this.post(body, { sender: { username: `${c.title} — ${monthName(month)}`, ...c.op_sender } })
+      this.d.memo.op = body
+      await this.save(key, st)
+      this.d.log(`digest: posted OP ${s.op_ts}`)
+    }
+    const opTs = s.op_ts!
+    if (current && c.pin && !this.d.memo.pinned) {
+      if (await this.pin(s, opTs, prevOp)) await this.save(key, st)
+      this.d.memo.pinned = true
+    }
+    if (current && !this.d.memo.relinked) {
+      await this.save(key, st)
+      await this.linkPrev(month)
+      this.d.memo.relinked = true
+    }
+    if (!c.split_reply && s.split_reply) {
+      await this.delete(s.split_reply)
+      delete s.split_reply
+      await this.save(key, st)
+    }
+    const units = replies(data, c.cfg, rc, variant).reverse()
+    this.rendered.replies = Object.fromEntries(units.map(u => [u.key, u.body]))
+    if (c.preview && !this.d.memo.preview) {
+      await this.writePreview(month, variant, { data, params, rc, body, plotUrl, prevUrl, opTs, nextUrl: s.next_url ?? null, units })
+      this.d.memo.preview = true
+    }
+
+    const posted = (s.posted ??= {})
+    const record = (ts: string, scan: string): Posted => (c.track_scan || c.edited_variants.includes(variant) ? { ts, scan } : ts)
+    for (const u of units) {
+      const have = posted[u.key]
+      if (have === undefined) {
+        const ts = await this.post(u.body, { threadTs: opTs, sender: { username: u.username, icon_url: u.icon_url, icon_emoji: u.icon_emoji } })
+        posted[u.key] = record(ts, u.scan)
+        await this.save(key, st)
+        this.d.log(`digest: reply ${u.key} (${u.scan}) -> ${ts}`)
+      } else if (c.edited_variants.includes(variant) && scanOf(have) !== u.scan) {
+        await this.edit(tsOf(have), u.body)
+        if (typeof have !== 'string') have.scan = u.scan
+        await this.save(key, st)
+        this.d.log(`digest: edited reply ${u.key} -> ${u.scan}`)
+      }
+    }
+    for (const [k, p] of Object.entries(s.provisional ?? {})) {
+      await this.delete(p.ts)
+      delete s.provisional![k]
+      await this.save(key, st)
+    }
+    if (s.provisional && !Object.keys(s.provisional).length) delete s.provisional
+    if (s.alert) throw new Error(`digest: ${month}'s state holds a quota alert, which a Worker doesn't converge yet; converge it with the job`)
+    await this.save(key, st)
+    return st
+  }
+
+  // ---- the switch between styles (`digest_switch.converge_thread`) -----------------------------------------------
+
+  /** Converge ``month``'s thread to ``desired`` (`desired_variant`): the plain converge when it's live (or there's no
+   *  thread yet), else the switch: the old replies whose sender matches a new unit's edited in place, the rest posted,
+   *  the old ones left over deleted. ``row`` is the admin's `digest_threads` row: its `deletes` and `edits` are the only
+   *  old replies a switch (or a resumed retirement) touches, its `reorder` the only people's replies it may move above
+   *  its new ones. Throws `SwitchRefused` (after converging the live style) when it can't switch yet. */
+  async convergeThread(month: string, desired: string, row: SwitchRow | null, current: boolean, rows?: QuotaRows | null): Promise<Versioned<ThreadState> | null> {
+    const c = this.c
+    const states = new Map<string, Versioned<ThreadState>>()
+    for (const v of c.variants) {
+      const got = await this.load(stateKey(c, this.d.channel, v, month))
+      if (Object.keys(got.value).length) states.set(v, got)
+    }
+    const reviewed = new Set([...(row?.deletes ?? []), ...(row?.edits ?? [])])
+    const held: string[] = []
+    for (const [v, st] of states) {
+      if (st.value.retired_for && !st.value.retired_at) {
+        const why = await this.retire(stateKey(c, this.d.channel, v, month), st, reviewed)
+        if (why) held.push(why)
+      }
+    }
+    const live = liveOf(states)
+    if (live === null || live === desired) {
+      const st = await this.converge(month, desired, current, rows)
+      if (held.length) throw new SwitchRefused(`digest: ${month}: ${held.join('; ')}`)
+      return st
+    }
+    const oldKey = stateKey(c, this.d.channel, live, month)
+    const old = states.get(live)!
+    const newKey = stateKey(c, this.d.channel, desired, month)
+    let target: Versioned<ThreadState> = states.get(desired) ?? { value: {}, version: null }
+    if (target.value.retired_for && !target.value.retired_at) held.push(`the ${desired} state is still retiring; it can't take the thread back until its deletes finish`)
+    const unreviewed = stateReplies(old.value).map(([, ts]) => ts).filter(ts => !reviewed.has(ts))
+    if (unreviewed.length) held.push(`switch to ${desired} pending: ${unreviewed.length} of ${live}'s replies aren't in the reviewed dry run (${unreviewed.slice(0, 5).join(', ')}); re-run it`)
+    const resumed = target.value.switching_from === live
+    const data = rows === undefined ? await loadMonth(this.d.store, c.root, month, c.cfg.primary!, c.cfg.unit.bytes) : rows
+    const rs = data ? this.planReplies(data, old.value, live, desired, resumed ? target.value.posted ?? {} : {}) : null
+    if (rs && !held.length) {
+      const moved = await this.scanThread(old.value.op_ts!, rs)
+      const ok = new Set(row?.reorder ?? [])
+      const unmoved = moved.filter(m => !ok.has(m.ts))
+      if (unmoved.length) {
+        held.push(`switch to ${desired} pending: ${unmoved.length} people's replies would end up above its new replies (${unmoved.slice(0, 5).map(m => `${m.ts} by ${m.user}`).join(', ')}) and the switch doesn't allow it; preview it again`)
+      }
+    }
+    if (held.length) {
+      await this.converge(month, live, current, data)
+      throw new SwitchRefused(`digest: ${month}: ${held.join('; ')}`)
+    }
+    if (!resumed) {
+      const carried = Object.fromEntries(Object.entries(old.value).filter(([k]) => !REPLY_KEYS.includes(k) && !SWITCH_KEYS.includes(k)))
+      target = { value: { ...structuredClone(carried), switching_from: live }, version: target.version }
+      await this.save(newKey, target)
+    }
+    this.d.log(`digest: switching ${month} from ${live} to ${desired}`)
+    if (rs) {
+      const posted = (target.value.posted ??= {})
+      for (const [, ts, u] of rs.edit) {
+        await this.edit(ts, u.body)
+        posted[u.key] = c.track_scan || c.edited_variants.includes(desired) ? { ts, scan: u.scan } : ts
+        await this.save(newKey, target)
+        this.d.log(`digest: edited reply ${ts} in place -> ${u.key} (${u.scan})`)
+      }
+    }
+    const fresh = await this.converge(month, desired, current, data)
+    if (!fresh) return fresh
+    const kept = new Set(Object.values(fresh.value.posted ?? {}).map(tsOf))
+    const stale = stateReplies(old.value).map(([, ts]) => ts).filter(ts => !kept.has(ts))
+    for (const k of REPLY_KEYS) delete old.value[k]
+    old.value.retired_for = desired
+    old.value.stale = stale
+    await this.save(oldKey, old)
+    delete fresh.value.switching_from
+    await this.save(newKey, fresh)
+    const why = await this.retire(oldKey, old, reviewed)
+    if (why) throw new SwitchRefused(`digest: ${month}: switched to ${desired}, but ${why}`)
+    this.d.log(`digest: switched ${month} from ${live} to ${desired} (${rs?.edit.length ?? 0} edited in place, ${stale.length} deleted)`)
+    return fresh
+  }
+
+  /** `digest_switch.plan_replies`: ``to``'s units paired with ``frm``'s posted replies in thread order where their
+   *  senders match (edited in place), the units after the first unpaired one posted, the old replies paired with none
+   *  deleted. ``done``: what a resumed switch already made (never posted, edited or deleted again). */
+  planReplies(data: QuotaRows, old: ThreadState, frm: string, to: string, done: Record<string, Posted>): SwitchReplies {
+    const { reply } = withSettings(this.c, this.d.settings)
+    const rc: ReplyCfg = { ...reply, triggers: triggersOf(data, this.d.triggers) }
+    const reused = new Set(Object.values(done).map(tsOf))
+    const oldUnits = new Map(replies(data, this.c.cfg, rc, frm).map(u => [u.key, u]))
+    const units = replies(data, this.c.cfg, rc, to).reverse().filter(u => !(u.key in done))
+    const posted = Object.entries(old.posted ?? {}).map(([k, e]) => [k, tsOf(e)] as [string, string]).filter(([, ts]) => !reused.has(ts))
+    const sender = (u: { username: string; icon_url: string | null; icon_emoji: string | null }) => JSON.stringify([u.username, u.icon_url, u.icon_emoji])
+    const edit: [string, string, RenderedReply][] = []
+    let i = 0
+    for (const u of units) {
+      let j = -1
+      for (let k = i; k < posted.length; k++) {
+        const ou = oldUnits.get(posted[k][0])
+        if (ou && sender(ou) === sender(u)) { j = k; break }
+      }
+      if (j < 0) break
+      edit.push([...posted[j], u])
+      i = j + 1
+    }
+    const kept = new Set(edit.map(([, ts]) => ts))
+    return { edit, post: units.slice(edit.length), delete: stateReplies(old).filter(([, ts]) => !kept.has(ts) && !reused.has(ts)) }
+  }
+
+  /** `digest_switch.scan_thread`'s first half: the people's replies a switch would move above its new ones (after the
+   *  first reply it deletes, when it posts any: Slack only appends). */
+  async scanThread(opTs: string, rs: SwitchReplies): Promise<{ ts: string; user: string | null }[]> {
+    if (!rs.post.length) return []
+    const msgs: { ts: string; user?: string; bot_id?: string; subtype?: string }[] = []
+    let cursor: string | undefined
+    do {
+      const r = await this.d.slack.api('conversations.replies', { channel: this.d.channel, ts: opTs, limit: 200, ...(cursor ? { cursor } : {}) }, { get: true })
+      msgs.push(...((r['messages'] ?? []) as typeof msgs))
+      cursor = (r['response_metadata'] as { next_cursor?: string } | undefined)?.next_cursor || undefined
+    } while (cursor)
+    const gone = new Set(rs.delete.map(([, ts]) => ts))
+    const first = msgs.findIndex(m => gone.has(m.ts))
+    if (first < 0) return []
+    return msgs.slice(first + 1).filter(m => !m.bot_id && (m.subtype === undefined || m.subtype === 'thread_broadcast')).map(m => ({ ts: m.ts, user: m.user ?? null }))
+  }
+
+  /** `digest_switch._retire`: a retiring state's `stale` replies deleted (only reviewed ones), then the state marked
+   *  retired. Returns why it was held back, or null. A step that runs out mid-way keeps what's left in `stale`. */
+  async retire(key: string, st: Versioned<ThreadState>, reviewed: ReadonlySet<string>): Promise<string | null> {
+    const stale = st.value.stale ?? []
+    const unreviewed = stale.filter(ts => !reviewed.has(ts))
+    if (unreviewed.length) return `${unreviewed.length} of the retiring ${st.value.variant} state's replies aren't in the reviewed dry run (${unreviewed.slice(0, 5).join(', ')})`
+    const left = [...stale]
+    const failed: string[] = []
+    while (left.length) {
+      const ts = left[0]
+      try {
+        await this.delete(ts)
+        this.d.log(`digest: deleted old reply ${ts}`)
+      } catch (e) {
+        if (e instanceof SlackApiError && e.code !== 'ratelimited') {
+          this.d.log(`digest: WARN could not delete old reply ${ts}: ${e.code}`)
+          failed.push(ts)
+        } else {
+          st.value.stale = [...failed, ...left]
+          await this.save(key, st)
+          throw e
+        }
+      }
+      left.shift()
+    }
+    if (failed.length) st.value.stale = failed
+    else {
+      delete st.value.stale
+      st.value.retired_at = this.d.now().toISOString().replace(/\.\d+Z$/, '+00:00')
+    }
+    await this.save(key, st)
+    return failed.length ? `${failed.length} of the retiring ${st.value.variant} state's replies not deleted yet (retried next run)` : null
+  }
+
+  private async writePreview(month: string, variant: string, a: {
+    data: QuotaRows; params: string; rc: ReplyCfg; body: string; plotUrl: string | null; prevUrl: string | null; opTs: string
+    nextUrl: string | null; units: ReturnType<typeof replies>
+  }): Promise<void> {
+    const c = this.c
+    const url = c.preview!.replaceAll('{channel}', this.d.channel).replaceAll('{variant}', variant).replace(/\/+$/, '')
+    const { bucket, prefix } = parseRoot(`${url}/x`)
+    if (`${parseRoot(c.root).scheme}://${bucket}` !== this.d.store.where) throw new Error(`digest preview ${url}: not in the digest's store ${this.d.store.where}`)
+    const bundle = {
+      version: PREVIEW_VERSION, month, channel: this.d.channel, variant, posted_at: this.d.now().toISOString().replace(/\.\d+Z$/, 'Z'),
+      op_ts: a.opTs, permalink: await this.permalink(a.opTs), plot_url: a.plotUrl, prev_url: a.prevUrl, next_url: a.nextUrl,
+      cfg: c.cfg, rows: a.data, params: a.params, op: a.body, image: imageRequest(a.data, month, c.cfg, decode(a.params)),
+      replies: [...a.units].reverse().map(u => ({ key: u.key, scan: u.scan, username: u.username, body: u.body, icon_url: u.icon_url, icon_emoji: u.icon_emoji })),
+      reply: a.rc,
+    }
+    const key = `${prefix.replace(/\/x$/, '')}/${month}.json`
+    if (this.d.shadow) { this.d.shadow.writes.push({ method: 'preview', body: { key } }); return }
+    const cur = await this.d.store.getJson<unknown>(key)
+    await this.d.store.putJson(key, bundle, cur?.version ?? null)
+  }
+}
+
+const decode = (p: string) => decodeParams(p)
+
+/** The window's scans' triggers (`QuotaTemplate.reply_json`'s `triggers`): only those of the rows it renders. */
+function triggersOf(rows: QuotaRows, all: Record<string, string>): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const r of [...rows.pre, ...rows.lead, ...rows.rows]) if (all[r.scan]) out[r.scan] = all[r.scan]
+  return out
+}
+
+// ---- relink: the month-link line of an OP as Slack stores it (`digest.relink_text` / `relink_desired`) -----------
+
+const WIRE_MONTH = String.raw`<[^|>\n]+\|(?:← [A-Z][a-z]+|[A-Z][a-z]+ →)>`
+const WIRE_MONTHS_LINE = new RegExp(String.raw`^${WIRE_MONTH}(?: · ${WIRE_MONTH})*$`)
+const WIRE_MONTHS_TAIL = new RegExp(String.raw`(?<= )${WIRE_MONTH}(?: · ${WIRE_MONTH})*$`)
+const IMAGE_ADDED = new Set(['image_width', 'image_height', 'image_bytes', 'fallback', 'is_animated'])
+
+/** ``wire`` with its month-link line replaced by ``line`` (`""` drops it and the blank line before it), else ``line``
+ *  appended after a blank line; a text whose newlines Slack flattened has its links at the end of its last line. */
+export function relinkText(wire: string, line: string): string {
+  const lines = wire.split('\n')
+  const at = lines.map((s, i) => (WIRE_MONTHS_LINE.test(s) ? i : -1)).filter(i => i >= 0)
+  if (at.length) {
+    const i = at[at.length - 1]
+    if (line) lines[i] = line
+    else {
+      lines.splice(i, 1)
+      if (i && !lines[i - 1]) lines.splice(i - 1, 1)
+    }
+    return lines.join('\n')
+  }
+  let last = -1
+  lines.forEach((s, i) => { if (s.trim()) last = i })
+  if (last >= 0) {
+    const t = lines[last].trimEnd()
+    const m = WIRE_MONTHS_TAIL.exec(t)
+    if (m) {
+      const head = t.slice(0, m.index)
+      lines[last] = line ? `${head}${line}` : head.trimEnd()
+      return lines.join('\n')
+    }
+  }
+  return line ? `${wire.replace(/\n+$/, '')}\n\n${line}` : wire
+}
+
+type Block = Record<string, unknown>
+
+/** The rewrite target for an OP as read back: its text and its first mrkdwn section relinked, other blocks as stored
+ *  (an image's Slack-added fields dropped); an OP with only Slack's own rendering of its text is text only. */
+export function relinkDesired(found: { text: string; blocks?: Block[] | null }, line: string): { text: string; blocks?: Block[] } {
+  const text = relinkText(found.text, line)
+  const blocks = found.blocks ?? []
+  if (!blocks.length || blocks.every(b => b['type'] === 'rich_text')) return { text }
+  let done = false
+  return {
+    text,
+    blocks: blocks.map(b => {
+      const t = b['text'] as { type?: string; text?: string } | undefined
+      if (!done && b['type'] === 'section' && t?.type === 'mrkdwn') {
+        done = true
+        return { ...b, text: { ...t, text: relinkText(t.text ?? '', line) } }
+      }
+      if (b['type'] === 'image') return Object.fromEntries(Object.entries(b).filter(([k]) => !IMAGE_ADDED.has(k)))
+      return b
+    }),
+  }
+}

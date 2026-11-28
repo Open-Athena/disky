@@ -3758,6 +3758,65 @@ def _month_range(spec: str) -> list[dt.date]:
     return out
 
 
+@main.command("digest-config")
+@option("-C", "--config", "config_path", type=Path, help="The deployment's digest config (as `digest -C`)")
+@option("-r", "--root", help="Snapshots root (default the config's `root`)")
+@option("-T", "--template", type=Choice(["cost", "quota", "gcs", "cw"]), default="cost", help="The digest's template + preset config, as `digest -T`")
+def digest_config(config_path: Path | None, root: str | None, template: str) -> None:
+    """Print the converge config a Worker's digest converge reads (`digest.converge_config`, specs/slack-in-workers.md):
+    the site's `DIGEST_CONFIG` var is this, one line of JSON."""
+    import json
+
+    from . import digest as dg
+
+    cfg = dg.load_config(template, config_path)
+    print(json.dumps(dg.converge_config(dg.template(cfg), root or cfg.root), separators=(",", ":")))
+
+
+@main.command("digest-cfn")
+@option("-m", "--month", help="The month to converge (YYYY-MM; default the current UTC one, the scheduled run's)")
+@option("-n", "--max-steps", type=int, default=100, help="Give up after this many steps (default 100)")
+@option("-u", "--url", help="The site (default $SITE_URL); a dev stack in shadow mode converges without writing")
+@option("-w", "--max-wait", type=float, default=120, help="Longest wait for a step Slack asked to come back later (seconds, default 120)")
+def digest_cfn(month: str | None, max_steps: int, url: str | None, max_wait: float) -> None:
+    """Drive the site's digest converge (specs/slack-in-workers.md): `POST /api/digest/converge` as the job's grant
+    (`$SITE_TOKEN`, named by the site's `DIGEST_CFN_GRANT`), one step a request, until its job is done. Exit 0 when done,
+    1 when it failed (its error printed) or ran out of steps. A shadow job's report (its audit) is printed."""
+    import json
+    import time
+
+    from .deploy import site_token
+    from .site import SiteError, post_json
+
+    base = url or os.environ.get("SITE_URL")
+    token = site_token()
+    if not (base and token):
+        raise SystemExit("digest-cfn: need $SITE_URL (or -u) and $SITE_TOKEN")
+    body = {"month": month} if month else {}
+    for i in range(max_steps):
+        try:
+            job = json.loads(post_json(base, token, "/api/digest/converge", body))["job"]
+        except SiteError as e:
+            raise SystemExit(f"digest-cfn: {e}") from e
+        err(f"digest-cfn: {job['id']} step {job['steps']}: {job['state']} ({job['calls']} Slack calls){': ' + job['error'] if job.get('error') else ''}")
+        if job["state"] == "done":
+            if job["shadow"]:
+                report = job.get("report") or {}
+                audit = report.get("audit", [])
+                bad = [a for a in audit if not a["same"]]
+                print(f"shadow {report.get('month')} ({report.get('variant')}): {len(audit) - len(bad)}/{len(audit)} messages as rendered; "
+                      f"{len(report.get('writes', []))} writes it would make"
+                      + ("" if report.get("create_only_refused") is None else f"; the store refused a create-only write over a record: {report['create_only_refused']}"))
+                for a in bad:
+                    print(f"  differs: {a['what']} {a['ts']}\n    live: {a.get('live')!r}\n    want: {a.get('want')!r}")
+            return
+        if job["state"] == "failed":
+            raise SystemExit(f"digest-cfn: {job['id']} failed: {job.get('error')}")
+        if job.get("retry_at"):
+            time.sleep(min(max_wait, max(0.0, job["retry_at"] / 1000 - time.time())))
+    raise SystemExit(f"digest-cfn: not done after {max_steps} steps")
+
+
 @main.command("digest-relink")
 @option("-c", "--channel", help="Slack channel id (default $SLACK_CHANNEL)")
 @option("-C", "--config", "config_path", type=Path, help="The deployment's digest config (as `digest -C`): where the threads' states live")
@@ -4131,6 +4190,9 @@ _scan_runs.add_command(_scan_cost)
 from .scan_tasks import task_cmd as _scan_task  # noqa: E402
 
 _scan_runs.add_command(_scan_task)
+from .scan_rerun import rerun_cmd as _scan_rerun  # noqa: E402
+
+_scan_runs.add_command(_scan_rerun)
 
 from .scan_started import stamp_started as _stamp_started  # noqa: E402
 
@@ -4252,10 +4314,12 @@ def _scan_steps() -> None:
 @option("-F", "--fresh", is_flag=True, help="Run every task with Nextflow's cache off (each step still skips what its own outputs say is done): after a cached task's output was lost")
 @option("-n", "--dry-run", is_flag=True, help="Write the params, executor config and history line; print the Nextflow command; run nothing")
 @option("-N", "--nf-dir", type=Path, default=None, help="Where `scan.nf` + `base.config` are (default `$DT_NF_DIR`, else `job/nf`)")
+@option("-o", "--only", multiple=True, help="Run only this step's calls (repeatable; `scan steps` names the steps): the DAG cut to them, their deps taken as done. A failed step re-run once its cause is fixed, for the scan `$SNAP_ID` / `$GEN` / `$DT_JOB_START` name; unrecorded (specs/scan-step-rerun.md)")
 @option("-R", "--reproc", is_flag=True, help="Re-aggregate from the archived listings / layer-2s: skip `list`, run from `index` (REPROC=1: unrecorded, no serving side effects)")
 @option("-w", "--launch-dir", type=Path, default=None, help="Nextflow's launch dir (default: the profile's `work` for the local executor, else `$TMPDIR/nf-<scan>`)")
 @argument("profile_path", type=Path)
-def _scan_head(fresh: bool, dry_run: bool, nf_dir: Path | None, reproc: bool, launch_dir: Path | None, profile_path: Path) -> None:
+def _scan_head(fresh: bool, dry_run: bool, nf_dir: Path | None, only: tuple[str, ...], reproc: bool, launch_dir: Path | None,
+               profile_path: Path) -> None:
     """Run one scan of the deployment PROFILE_PATH describes (`job/profiles/<deployment>.yml`) through
     `job/nf/scan.nf`: `$SNAP_ID` / `$GEN` / `$DT_JOB_START` when set (resuming that scan's session), else stamped now."""
     from .image_sha import log_job_stamp
@@ -4263,7 +4327,7 @@ def _scan_head(fresh: bool, dry_run: bool, nf_dir: Path | None, reproc: bool, la
 
     log_job_stamp("scan head")
     nf = nf_dir or Path(os.environ.get("DT_NF_DIR") or "job/nf")
-    sys.exit(head(profile_path, nf.absolute(), launch_dir, reproc=reproc, fresh=fresh, dry_run=dry_run))
+    sys.exit(head(profile_path, nf.absolute(), launch_dir, reproc=reproc, fresh=fresh, dry_run=dry_run, only=only))
 
 
 from .scan_retire import retire_cmd as _scan_retire  # noqa: E402

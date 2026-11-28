@@ -324,12 +324,22 @@ function ThreadStyle({ b }: { b: PreviewBundle }) {
   const edits = plan?.edit ?? []
   const moved = plan?.reorder ?? []
   const lossy = (plan?.delete ?? []).filter(d => lost(d))
+  // Where the site converges the thread itself (`DIGEST_CFN = "1"`), the switch runs there and now, a step a request;
+  // else a Batch job runs it (`/api/digest-reapply`).
+  const site = useQuery({ queryKey: ['slack-jobs'], queryFn: () => getJson<{ mode: string | null; jobs: SlackJob[] }>('/api/slack-jobs'), retry: false })
+  const [siteJob, setSiteJob] = useState<SlackJob | null>(null)
   const go = useMutation({
     mutationFn: async () => {
       await send('/api/digest-threads', 'PUT', { channel: b.channel, month: b.month, variant: to, plan_job: preview, allow_reorder: reorder })
+      if (site.data?.mode === 'live') {
+        const j = await driveJob(async () => (await send<{ job: SlackJob }>('/api/slack-jobs', 'POST', { kind: 'digest-converge', month: b.month })).job,
+          () => qc.invalidateQueries({ queryKey: ['slack-jobs'] }))
+        setSiteJob(j)
+        return null
+      }
       return send<{ run: Run }>('/api/digest-reapply', 'POST', { month: b.month, channel: b.channel, target: 'thread', dry_run: false })
     },
-    onSuccess: ({ run }) => { setReal(run.job_id); qc.invalidateQueries({ queryKey: key }); qc.invalidateQueries({ queryKey: ['digest-reapply'] }) },
+    onSuccess: res => { if (res) setReal(res.run.job_id); qc.invalidateQueries({ queryKey: key }); qc.invalidateQueries({ queryKey: ['digest-reapply'] }) },
   })
   const t = row.data?.thread
   return (
@@ -373,6 +383,8 @@ function ThreadStyle({ b }: { b: PreviewBundle }) {
           onClick={() => go.mutate()} />
         {go.error && <p className="err">{go.error.message}</p>}
       </div>}
+      {go.isPending && site.data?.mode === 'live' && <p className="dim">Switching in the site, a step at a time (see "Site converges" below) …</p>}
+      {siteJob && <p className={siteJob.state === 'failed' ? 'err' : 'dim'}>The site's converge <code>{siteJob.id}</code>: {siteJob.state}{siteJob.error ? ` (${siteJob.error})` : ''}.</p>}
       {real && done.data && <div className="slack-run">
         <p className="dim"><code>{real}</code>: {done.data.status ?? 'status unknown'}{!DONE.includes(done.data.status ?? '') && ' …'}</p>
         <pre>{done.data.output ?? '(no output yet)'}</pre>
@@ -536,6 +548,72 @@ function Bundle({ b, cands, setCands }: { b: PreviewBundle; cands: string[]; set
   </>
 }
 
+interface AuditLine { what: string; ts: string; same: boolean; live?: string; want?: string }
+interface SlackJob {
+  id: string; kind: string; key: string; args: { month: string; current: boolean }; state: string; shadow: boolean; done: boolean
+  report: { month: string; variant: string; op_ts?: string | null; audit?: AuditLine[]; writes?: { method: string; ts: string | null; text?: string }[]; create_only_refused?: boolean | null } | null
+  retry_at: number | null; calls: number; steps: number; error: string | null; created_by: string; updated_at: number
+}
+
+/** A Slack job stepped from the page until it's done (each step a request; a step Slack asked to wait is retried when
+ *  it says, at most a minute later), `onStep` after each. */
+async function driveJob(start: () => Promise<SlackJob>, onStep: () => void): Promise<SlackJob> {
+  let j = await start()
+  for (let i = 0; i < 200 && !j.done; i++) {
+    onStep()
+    const wait = j.retry_at ? Math.min(60_000, Math.max(0, j.retry_at - Date.now())) : 0
+    if (wait) await new Promise(r => setTimeout(r, wait))
+    j = (await send<{ job: SlackJob }>(`/api/slack-jobs/${j.id}/step`, 'POST', {})).job
+  }
+  onStep()
+  return j
+}
+
+/** The site's own converges (specs/slack-in-workers.md, `/api/slack-jobs`): each job's state and, for a shadow (a dev
+ *  stack's), its audit: every message of the thread as Slack holds it against what the site renders for it. A stack
+ *  without the feature (or the recipe) answers an error, and the section stays away. */
+function SlackJobs() {
+  const qc = useQueryClient()
+  const jobs = useQuery({ queryKey: ['slack-jobs'], queryFn: () => getJson<{ mode: string | null; jobs: SlackJob[] }>('/api/slack-jobs'), retry: false })
+  const step = useMutation({
+    mutationFn: async (id: string) => {
+      const r = await fetch(`/api/slack-jobs/${id}/step`, { method: 'POST', credentials: 'same-origin' })
+      if (!r.ok) throw new Error(`HTTP ${r.status}: ${await r.text()}`)
+    },
+    onSettled: () => qc.invalidateQueries({ queryKey: ['slack-jobs'] }),
+  })
+  if (jobs.error || !jobs.data?.jobs.length) return null
+  return (
+    <section className="slack-act">
+      <h2>Site converges</h2>
+      <p className="dim">The digest converged by the site itself, a step at a time. A <b>shadow</b> (the dev stack) writes nothing: it renders the thread and compares each message with Slack's copy, the gate for moving a deployment's converge into the site.</p>
+      {jobs.data.jobs.map(j => {
+        const audit = j.report?.audit ?? []
+        const bad = audit.filter(a => !a.same)
+        return (
+          <details key={j.id} open={!j.done || bad.length > 0}>
+            <summary>
+              {j.args.month} · {j.shadow ? 'shadow' : 'live'} · <b className={j.state === 'failed' ? 'err' : undefined}>{j.state}</b> · {j.steps} step{j.steps === 1 ? '' : 's'}, {j.calls} Slack calls · {new Date(j.updated_at).toISOString().slice(0, 16).replace('T', ' ')}Z
+              {j.shadow && j.state === 'done' && <> · {audit.length - bad.length}/{audit.length} as rendered</>}
+              {!j.done && <> <button disabled={step.isPending} onClick={e => { e.preventDefault(); step.mutate(j.id) }}>resume</button></>}
+            </summary>
+            {j.error && <p className={j.state === 'failed' ? 'err' : 'dim'}>{j.error}</p>}
+            {bad.map(a => (
+              <div key={a.ts}>
+                <p><code>{a.what}</code> <code>{a.ts}</code> differs</p>
+                <pre>live: {a.live}{'\n'}want: {a.want}</pre>
+              </div>
+            ))}
+            {j.report?.create_only_refused === false && <p className="err">The store accepted a create-only write over an existing record: its compare-and-swap can't be trusted for a live converge.</p>}
+            {j.report?.writes?.length ? <p className="dim">{j.report.writes.length} write{j.report.writes.length === 1 ? '' : 's'} it would make: {j.report.writes.map(w => w.method).join(', ')}</p> : null}
+          </details>
+        )
+      })}
+      {step.error && <p className="err">{step.error.message}</p>}
+    </section>
+  )
+}
+
 export function SlackPage() {
   useDocTitle('Slack digest', 'Admin')
   const [k, setK] = useUrlState('dk', stringParam())
@@ -566,6 +644,7 @@ export function SlackPage() {
       {b.error && <p className="err">{b.error.message}</p>}
       {b.isLoading && key && <p className="loading">Loading…</p>}
       {b.data && <Bundle b={b.data} cands={cands} setCands={x => setC(x.map(y => y || '.').join(';'))} />}
+      <SlackJobs />
     </div>
   )
 }
