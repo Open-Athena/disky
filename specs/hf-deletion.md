@@ -1,6 +1,8 @@
 # hf deletion: staged deletes on the Hub, dispatched by an admin
 
-**Status:** proposed 2026-11-27 (Ryan: "a hf deletion executor is worth building … It should not try to execute automatically"). Nothing implemented.
+**Status:** proposed 2026-11-27 (Ryan: "a hf deletion executor is worth building … It should not try to execute automatically"). Go on the plan (Ryan, 2026-11-28): phase 1 (staging, dev first), then phase 2 (the executor, against a test namespace), then phase 0 (the store's object versions). Phase 1 in progress: built, on the dev stack.
+
+Order of work: 1 → 2 → 0 → 3 → 4. Phase 1 is config plus a shared refusal rule; phase 2 is built and tested against a namespace of our own before anything touches the org; phase 0 is a store migration whose pointer move is proposed separately (a store change: dev first, benchmarked).
 
 ## Goal
 
@@ -46,6 +48,20 @@ The executor checks a file against the hash it was reviewed at, so staging has t
 The parity gap: hf has no `STAGING`, `/staged`, staged-plan Slack thread or `staged-card` step. Turn them on as cw has them: `STAGING = "1"`, `SLACK_STAGED_CHANNEL` = #hf-usage, and the `staged-card` step in `job/profiles/hf.yml`. Dev first, then prod.
 
 The staging UI marks the refused paths from the table above as not stageable on this store.
+
+As built (2026-11-28):
+- `[cloud]` `STAGE_REFUSE` (`site/functions/_lib/stageRefuse.ts`): a deployment's JSON list of `{re, why}` over bucket-relative keys (a folder ends in `/`). `POST /api/plans/stage` stages no match and returns it in `refused` with its reason, beside `gone`; the children table shows "not stageable" (the reason in its tooltip) instead of the trash, and the row doesn't select; the map's folder stage is withheld. The build reads the same var, so the page and the API agree.
+- `[cloud]` A build's `STAGING = "1"` sets the primary store's `staging` (`withStaging` in `src/stores.ts`), so the dev stack stages while prod's `hf.tsx` keeps `staging: false`.
+- `[hf]` `[env.preview.vars]`: `STAGING`, `SLACK_STAGED_CHANNEL` = #hf-usage, `STAGE_REFUSE` refusing: `models/`, `datasets/`, `spaces/`, `buckets/` whole; a whole repo; a repo's whole `@history/`; `@history/@unlisted`; `@history/main/` as a ref (the default branch; repos whose default isn't `main` are the executor's to refuse, from the repo's info). Dev's D1 is prod's, so a plan staged on dev is the one open plan.
+- Not yet: prod (`[vars]`, `hf.tsx`), the `staged-card` step (prod only, `STAGED_CARD_GRANT`).
+
+### Test namespace
+
+The executor is built and its real runs rehearsed against Ryan's own Hugging Face user namespace (his OA account; Ryan, 2026-11-28), never the org, until phase 4:
+- A fine-grained token with write on his user's repos only and no org permissions (Ryan mints it; `HF_TEST_TOKEN` in the worktree's `.envrc`). Before any use, `whoami-v2` must list that user as the token's only entity, values never printed.
+- The executor takes its namespace as an argument and refuses any path outside it.
+- Fixtures there: a bucket with a few files; a model repo with two branches sharing one LFS file and a second LFS file only one branch holds; old LFS versions on `main`.
+- No hf.rbw.sh demo for this: the tests need the namespace, not a deployment. At most a scratch scan of it (`hf-scratch.yml`'s shape over `hf://<user>`) to drive list → stage → plan → execute end to end.
 
 ### 2. The executor: `dt-cloud hf-sweep` (hf branch)
 
