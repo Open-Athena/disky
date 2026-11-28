@@ -786,16 +786,41 @@ def site_render(cfg: DigestConfig, rows: dict, month: dt.date, plot_url: str | N
                 next_url: str | None = None) -> dict:
     """`POST /api/digest-op`: the month's OP ``text`` and plot ``image`` request, rendered by the site from ``rows``
     (`Template.rows_json`) under ``cfg.params``, with the previous and next months' threads linked (`month_links`), as
-    the job (`$SITE_TOKEN`; required: the site is the OP's only renderer)."""
+    the job (`$SITE_TOKEN`). Without the token (a checkout's dry run), the same renderer runs here (`local_op`)."""
     from .deploy import site_token
     from .site import post_json
 
-    token = site_token()
-    if not token:
-        raise SystemExit("digest: the OP is rendered by the site, which needs the site token ($SITE_TOKEN)")
     body = {"month": f"{month:%Y-%m}", "rows": rows, "cfg": cfg_json(cfg), "params": cfg.params,
             "plot_url": plot_url, "prev_url": prev_url, "next_url": next_url}
-    return json.loads(post_json(cfg.site_url, token, "/api/digest-op", body))
+    if token := site_token():
+        return json.loads(post_json(cfg.site_url, token, "/api/digest-op", body))
+    if (site := checkout_site()) is None:
+        raise SystemExit("digest: the OP is rendered by the site, which needs the site token ($SITE_TOKEN), or a checkout's "
+                         "site/ with its node_modules to render it here")
+    _err("digest: no site token: the OP rendered here (site/scripts/digest-op.ts)")
+    return local_op(site, body)
+
+
+def checkout_site() -> Path | None:
+    """This checkout's `site/`, when its `node_modules` has the esbuild `local_op` bundles with; None in an image."""
+    site = Path(__file__).resolve().parents[3] / "site"
+    return site if (site / "node_modules" / ".bin" / "esbuild").exists() else None
+
+
+def local_op(site: Path, body: dict) -> dict:
+    """`site_render`'s request run by `site/scripts/digest-op.ts` (`src/digest/op`, the renderer `/api/digest-op` runs),
+    bundled by ``site``'s esbuild, under node: ``{text, image}``. A refused request or a failed bundle exits."""
+    import subprocess
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as d:
+        js = Path(d) / "digest-op.mjs"
+        subprocess.run([str(site / "node_modules" / ".bin" / "esbuild"), str(site / "scripts" / "digest-op.ts"), "--bundle",
+                        "--platform=node", "--format=esm", f"--outfile={js}", "--log-level=warning"], check=True)
+        r = subprocess.run(["node", str(js)], input=json.dumps(body), capture_output=True, text=True)
+    if r.returncode:
+        raise SystemExit(f"digest: the local OP renderer failed (exit {r.returncode}): {r.stderr.strip()}")
+    return json.loads(r.stdout)
 
 
 def preview_bundle(tpl: Template, data: Any, month: dt.date, *, op: str, plot_url: str | None, prev_url: str | None,
@@ -874,6 +899,22 @@ def save_state(path: str, state: dict) -> None:
     if not blobfs.is_url(path):
         Path(path).parent.mkdir(parents=True, exist_ok=True)
     blobfs.write_text(path, json.dumps(state, indent=2))
+
+
+def failed_op_path(state_path: str) -> str:
+    """Where the OP Slack last refused is kept: beside the month's state, ``<YYYY-MM>.failed-op.md``."""
+    return state_path.removesuffix(".json") + ".failed-op.md"
+
+
+def keep_refused(path: str, body: str, e: Exception) -> None:
+    """The OP ``body`` Slack refused (``e``) written to ``path`` and named on stderr with its length, so whoever reads
+    the failure has what was sent, not a re-render of it (cw 2026-11-28: `msg_too_long`, a 4,022-char text)."""
+    from disk_tree import blobfs
+
+    if not blobfs.is_url(path):
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+    blobfs.write_text(path, body)
+    _err(f"digest: Slack refused the OP ({type(e).__name__}: {e}); the {len(body):,}-char body it was sent → {path}")
 
 
 # ---- a thread's per-variant states (specs/digest-thread-variant.md) ----------------
@@ -1329,13 +1370,17 @@ def converge_slack(tpl: Template, root: str, month: dt.date, client, channel: st
     if len(tpl.variants) > 1:
         state["variant"] = variant
     op_ts = state.get("op_ts")
-    if op_ts:
-        client.edit(op_ts, body)
-        _err(f"digest: edited OP {op_ts} ({tpl.n_scans(data)} scans)")
-    else:
-        op_ts = client.post(body, username=f"{cfg.title} — {month:%B %Y}", **cfg.op_sender()).id
-        state["op_ts"] = op_ts
-        _err(f"digest: posted OP {op_ts}")
+    try:
+        if op_ts:
+            client.edit(op_ts, body)
+            _err(f"digest: edited OP {op_ts} ({tpl.n_scans(data)} scans)")
+        else:
+            op_ts = client.post(body, username=f"{cfg.title} — {month:%B %Y}", **cfg.op_sender()).id
+            state["op_ts"] = op_ts
+            _err(f"digest: posted OP {op_ts}")
+    except Exception as e:
+        keep_refused(failed_op_path(path), body, e)
+        raise
     if current and cfg.pin and pin_op(client, channel, state, op_ts, _prev_op(cfg, root, month, channel, variant, tpl.variants)):
         save_state(path, state)
     if current:

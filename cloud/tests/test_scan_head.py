@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import pytest
 from click.testing import CliRunner
 
+from dt_cloud import heartbeat
 from dt_cloud import scan_head as H
 from dt_cloud.cli import main
 from dt_cloud.scan_backend import Backend
@@ -688,6 +689,20 @@ class FakeBackend(Backend):
         return run.launch / "fake.dag"
 
 
+def _drive(tmp_path, monkeypatch, fake: FakeBackend, extra_env: dict | None = None, **kw) -> tuple[int, list[tuple[str, list[str]]]]:
+    """`scan head` over `fake` on a one-source profile (its env plus ``extra_env``): its exit code and what it recorded."""
+    prof = tmp_path / "p.yml"
+    prof.write_text(f"deployment: fix\nexecutor: {{kind: local}}\nwork: {tmp_path}/nf\ndata: {tmp_path}/data\n"
+                    "layout: {layer2: 'l2/{scan}/', snapshots: ''}\nsources: [s3://a]\noptions: {list: {import: true}}\n"
+                    "skip: [static-names, digest, interval-store, warm-cache, probe]\n")
+    monkeypatch.setattr(H, "backend_for", lambda profile, nf_dir: fake)
+    records: list[tuple[str, list[str]]] = []
+    monkeypatch.setattr(H, "_record", lambda cmd, args: records.append((cmd.name, args)))
+    env = {**LABELS, "DT_RUN_ID": "run-1", "SNAP_ID": "2026-10-16T1200", "GEN": "G1", "DT_JOB_START": "1",
+           "SCAN_RUNS_PROFILE": str(tmp_path / "scan-runs.json"), "DT_SUPERVISE": "1", **(extra_env or {})}
+    return H.head(prof, NF, tmp_path / "launch", env=env, **kw), records
+
+
 @pytest.mark.parametrize("rc, term, calls, finish", [
     (0, False, [("finish", 0, None)], ["-r", "run-1", "-x", "0", "-l", "fake=1"]),
     (3, False, [("finish", 3, None)], ["-r", "run-1", "-x", "3", "-e", "fake exit 3", "-l", "fake=1"]),
@@ -697,20 +712,64 @@ class FakeBackend(Backend):
 def test_head_drives_its_backend(tmp_path, monkeypatch, rc, term, calls, finish):
     """specs/orchestrator-abstraction.md §3: the head prepares, stores the preview, starts and waits on its backend; a
     TERM interrupts the run, then cancels what it left; the backend's error, cost and DAG file go on the finish record."""
-    prof = tmp_path / "p.yml"
-    prof.write_text(f"deployment: fix\nexecutor: {{kind: local}}\nwork: {tmp_path}/nf\ndata: {tmp_path}/data\n"
-                    "layout: {layer2: 'l2/{scan}/', snapshots: ''}\nsources: [s3://a]\noptions: {list: {import: true}}\n"
-                    "skip: [static-names, digest, interval-store, warm-cache, probe]\n")
     fake = FakeBackend(rc, term)
-    monkeypatch.setattr(H, "backend_for", lambda profile, nf_dir: fake)
-    records: list[tuple[str, list[str]]] = []
-    monkeypatch.setattr(H, "_record", lambda cmd, args: records.append((cmd.name, args)))
-    env = {**LABELS, "DT_RUN_ID": "run-1", "SNAP_ID": "2026-10-16T1200", "GEN": "G1", "DT_JOB_START": "1",
-           "SCAN_RUNS_PROFILE": str(tmp_path / "scan-runs.json"), "DT_SUPERVISE": "1"}
-    assert H.head(prof, NF, tmp_path / "launch", env=env) == (143 if term else rc)
+    got, records = _drive(tmp_path, monkeypatch, fake)
+    assert got == (143 if term else rc)
     session = H.session_id("fix", "2026-10-16T1200")
     assert fake.calls == [("prepare", "2026-10-16T1200", session, "list_source"), ("store_preview",), ("start",), *calls]
     assert [(n, a) for n, a in records if n != "start"] == [("finish", finish)]
+
+
+class CapturingBackend(FakeBackend):
+    """`FakeBackend` keeping the run it prepares."""
+
+    def prepare(self, run):
+        self.run = run
+        return super().prepare(run)
+
+
+def test_only_runs_the_cut_dag_unrecorded(tmp_path, monkeypatch):
+    """`scan head --only index-rows` (specs/scan-step-rerun.md): the backend gets the DAG cut to that step's call
+    (`scan_dag.only`), and the run's env records nothing (`$DT_RECORD=off`, as `--reproc`'s)."""
+    fake = CapturingBackend(0)
+    assert _drive(tmp_path, monkeypatch, fake, only=("index-rows",))[0] == 0
+    assert ([(n.name, n.deps, [str(c) for c in n.calls]) for n in fake.run.dag.nodes], fake.run.env["DT_RECORD"]) == (
+        [("index_rows", (), ["index-rows"])], "off")
+
+
+def test_a_rerun_records_a_phase_recovery_child(tmp_path, monkeypatch):
+    """`--only` with `$DT_RECOVERS` (`scan-run rerun`'s job): the head records itself, its own run, as that run's
+    `phase-recovery` child (`-k phase-recovery -p`), recording on; the steps record their phases into it."""
+    fake = CapturingBackend(0)
+    got, records = _drive(tmp_path, monkeypatch, fake, extra_env={"DT_RECOVERS": "head-0"}, only=("index-rows",))
+    assert (got, records[0], fake.run.env.get("DT_RECORD")) == (
+        0, ("start", ["-r", "run-1", "-g", "G1", "-k", "phase-recovery", "-p", "head-0", "2026-10-16T1200"]), None)
+
+
+@pytest.mark.parametrize("extra, kw, why", [
+    ({"DT_RECOVERS": "head-0"}, {}, "scan head: $DT_RECOVERS (head-0) re-runs steps of that run: name them (--only)"),
+    ({"DT_RECOVERS": "run-1"}, {"only": ("index-rows",)}, "scan head: a re-run is a run of its own, not run-1 (unset $DT_RUN_ID)"),
+])
+def test_a_rerun_needs_its_steps_and_a_run_of_its_own(tmp_path, monkeypatch, extra, kw, why):
+    with pytest.raises(SystemExit) as e:
+        _drive(tmp_path, monkeypatch, FakeBackend(0), extra_env=extra, **kw)
+    assert str(e.value) == why
+
+
+class CountingBackend(FakeBackend):
+    """`FakeBackend` whose status counts the waits: a task ends with each, the last as the run exits."""
+
+    def status(self, run):
+        return f"{self.waits} done"
+
+
+def test_the_finish_stage_counts_the_tasks_that_ended_as_the_run_exited(tmp_path, monkeypatch):
+    """The run's last task ends, and the engine exits, within one `wait`: the liveness line read the status before that
+    wait ("1 done"), so the finish stage reads it again and carries the final count (gcs's 11-28 head: 12 of 13)."""
+    details: list[str | None] = []
+    monkeypatch.setattr(H, "set_detail", lambda d: details.append(d) or heartbeat.set_detail(d))
+    assert _drive(tmp_path, monkeypatch, CountingBackend(0))[0] == 0
+    assert (details, heartbeat.current_stage()[:2]) == (["0 done", "1 done", "2 done"], ("fake: finish", "2 done"))
 
 
 class Tick:
