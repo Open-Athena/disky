@@ -66,6 +66,14 @@ JOB_SA = "oa-r2-usage-job@oa-internal-450019.iam.gserviceaccount.com"
 DATA_BUCKET = "oa-r2-usage-data"
 BATCH_REGION = "us-west1"
 DIGEST_REAPPLY = '{"template":"quota","config":"job/digest.yml","root":"r2://oa-r2-usage-index/snapshots/r2","env_script":"job/r2-env.sh","r2_bucket":"oa-r2-usage-index","image":"us-west1-docker.pkg.dev/oa-internal-450019/oa-r2-usage/scan:41b51a22ced7","secrets":{"SITE_TOKEN":"oa-r2-site-grant","SLACK_SEARCH_TOKEN":"oa-r2-slack-search-token","SLACK_BOT_TOKEN":"oa-r2-slack-bot-token","CLOUDFLARE_API_TOKEN":"oa-r2-cf-pages-token","R2_ACCESS_KEY_ID":"oa-r2-index-access-key-id","R2_SECRET_ACCESS_KEY":"oa-r2-index-secret-access-key"}}'
+# The digest's Slack thread converged by the site itself (specs/slack-in-workers.md; Ryan's go 2026-11-28 after a
+# clean dev shadow): the scan's `digest` step drives `POST /api/digest/converge` (`digest.cfn` in job/profiles/r2.yml)
+DIGEST_CFN = "1"
+# `dt-cloud digest-config -T quota -C job/digest.yml`
+DIGEST_CONFIG = '{"version":1,"template":"quota","cfg":{"template":"quota","title":"Open Athena R2","site_url":"https://r2.oa.dev","host":"r2.oa.dev","unit":{"name":"TB","bytes":1000000000000,"short":"T"},"primary":"marin-na","buckets":{"marin-na":{"label":"marin-na","path":null,"zone":null,"quotas":[]},"marin-discord":{"label":"marin-discord","path":null,"zone":null,"quotas":[]},"oa-cw-s3-usage-index":{"label":"cw-s3 index","path":null,"zone":null,"quotas":[]},"oa-gcs-usage-index":{"label":"gcs index","path":null,"zone":null,"quotas":[]}},"prices":{},"icons_base":"https://oa-r2-usage-icons.pages.dev"},"params":"","reply":{"quota_marks":"warning","total_headline":false,"reply_hour":0,"provisional":false,"alert_pct":null,"op_sender":{"icon_url":"https://oa-r2-usage-icons.pages.dev/mark.png"},"avatar_rev":4},"root":"r2://oa-r2-usage-index/snapshots/r2","state":"digest/r2/{channel}/{variant}","preview":"r2://oa-r2-usage-index/digest/preview/{channel}/{variant}","variant":"weekly","variants":["sender","body","weekly"],"edited_variants":["body","weekly"],"track_scan":true,"pin":true,"split_reply":false,"discord":false,"title":"Open Athena R2","op_sender":{"icon_url":"https://oa-r2-usage-icons.pages.dev/mark.png"}}'
+# #r2-usage; the scan job's grant (`oa-r2-site-grant`), the only caller of `POST /api/digest/converge`
+SLACK_DIGEST_CHANNEL = "C0C9J6CE8BD"
+DIGEST_CFN_GRANT = "qFl8Er5crBkl"
 REPO_URL = "https://github.com/Open-Athena/disky"
 SOURCE_REF = "r2"
 

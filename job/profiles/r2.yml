@@ -108,7 +108,8 @@ options:
     root: r2://oa-r2-usage-index/{snapshots}
     config: /app/job/digest.yml
     args: [-i, /app/job/icons-r2]
-    secrets: {CF_PAGES_TOKEN: oa-r2-cf-pages-token}
-    # the dev stack's shadow converge (specs/slack-in-workers.md): it writes nothing, and audits the thread the job
-    # just converged against what the site renders (`dt-cloud digest-cfn -u`)
+    # the site converges the thread (`dt-cloud digest-cfn`, specs/slack-in-workers.md): no Slack or Pages token here
+    cfn: true
+    # the dev stack's shadow converge after it (specs/slack-in-workers.md): it writes nothing, and audits the thread the
+    # site just converged against what dev renders (`dt-cloud digest-cfn -u`)
     shadow: https://dev.r2.oa.dev
