@@ -5,10 +5,12 @@ and `HF_TEST_NAMESPACE` are set. Run by hand, never in CI:
 
     HF_TEST_NAMESPACE=<user> pytest cloud/tests/test_hf_sweep_live.py
 
-It creates a private model repo and a private Storage Bucket named `disky-sweep-test-<time>`, runs the executor
-dry and then for real, checks what's left, and deletes both (only what it created).
+It creates a private model repo and a private Storage Bucket named `disky-sweep-test-<time>`, runs `dt-cloud hf-sweep
+run` on a site-shaped `plan.json` dry and then for real, checks its summaries and what's left, and deletes both (only
+what it created).
 """
 
+import json
 import os
 import time
 
@@ -55,43 +57,66 @@ def fixtures():
         api.delete_bucket(bucket)
 
 
-def test_live_dry_run_then_execute(fixtures):
+def cli_run(run_dir, reviewed, *args) -> dict:
+    """`dt-cloud hf-sweep run` on RUN_DIR (its `plan.json`, the review from `reviewed`): its summary file."""
+    from click.testing import CliRunner
+
+    from dt_cloud.hf_sweep_cli import cli
+
+    res = CliRunner().invoke(cli, ["run", "-n", NS, "-d", "S", "-r", str(reviewed), "-T", "HF_TEST_TOKEN", *args, str(run_dir)])
+    assert res.exit_code == 0, res.output
+    name = "deleted" if "-x" in args else "would-delete"
+    return {**json.loads((run_dir / f"{name}-summary.json").read_text()), "finished_ts": 0}
+
+
+def test_live_dry_run_then_execute(fixtures, tmp_path):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
     from disk_tree.find.bulk_hf import HfClient
 
-    from dt_cloud.hf_sweep import Hub, Reviewed, run
+    from dt_cloud.hf_sweep import Hub
 
     name = fixtures
     client = HfClient(token=TOKEN)
     hub = Hub(NS, client, TOKEN)
     unit = f"models/{name}"
-    head = hub.head(unit)
-    refs = hub.refs(unit)
-    main = hub.tree_versions(unit, head)
-    step2 = hub.tree_versions(unit, refs["step-2"])
+    main = hub.tree_versions(unit, hub.head(unit))
+    step2 = hub.tree_versions(unit, hub.refs(unit)["step-2"])
     bucket = hub.bucket_versions(name, ["x.bin", "y.bin"])
-    reviewed = [
-        Reviewed(f"{unit}/a.bin", 4096, main["a.bin"]),
-        Reviewed(f"{unit}/README.md", 10, main["README.md"]),
-        Reviewed(f"{unit}/@history/step-2/d.bin", 4096, step2["d.bin"]),
-        Reviewed(f"buckets/{name}/x.bin", 4096, bucket["x.bin"]),
+    rows = [  # the review source's rows, as `review_source` writes them
+        (f"{unit}/a.bin", 4096, main["a.bin"]),
+        (f"{unit}/README.md", 10, main["README.md"]),
+        (f"{unit}/@history/step-2/d.bin", 4096, step2["d.bin"]),
+        (f"buckets/{name}/x.bin", 4096, bucket["x.bin"]),
     ]
-    prefixes = [f"{unit}/@history/step-2/"]
+    reviewed = tmp_path / "reviewed.parquet"
+    pq.write_table(pa.table({"path": [r[0] for r in rows], "size": [r[1] for r in rows], "version": [r[2] for r in rows]}), reviewed)
+    plan = {"name": "live", "plan_id": 1, "bucket": NS, "sweep": [f"{unit}/@history/step-2/"],
+            "objects": [f"{unit}/a.bin", f"{unit}/README.md", f"buckets/{name}/x.bin"], "as_of": {}}
+    runs = {}
+    for mode in ("dry", "real"):
+        runs[mode] = tmp_path / mode
+        runs[mode].mkdir()
+        (runs[mode] / "plan.json").write_text(json.dumps(plan))
 
-    dry = run(hub, reviewed, prefixes)
-    assert (sorted((d.path.split("/", 2)[2], d.decision) for d in dry.decisions), dry.branches) == (
-        [("@history/step-2/d.bin", "deleted"), ("README.md", "deleted"), ("a.bin", "deleted"), ("x.bin", "deleted")],
-        [{"repo": unit, "branch": "step-2", "decision": "deleted"}],
-    )
+    band = lambda prefix, objects, bytes: {"prefix": prefix, "bytes": bytes, "objects": objects, "gone": 0, "overwritten": 0, "drift_new": 0}
+    # a.bin's object is held by step-1 (branched from main after it was added): it leaves main's tree, freeing nothing
+    expected = {
+        "bucket": NS, "deleted_objects": 4, "deleted_bytes": 8192, "skipped_gone": 0, "skipped_overwritten": 0,
+        "drift_new": 0, "delete_failed": 0, "kept_referenced": 0, "refused": 0, "min_soft_delete_days": 0,
+        "soft_delete_days": 0, "finished_ts": 0,
+        "bands": [band(f"{unit}/@history/step-2/", 1, 4096), band(f"buckets/{name}/x.bin", 1, 4096),
+                  band(f"{unit}/README.md", 1, 0), band(f"{unit}/a.bin", 1, 0)],
+    }
+    assert cli_run(runs["dry"], reviewed) == {"mode": "dry", **expected}
     fresh = Hub(NS, client, TOKEN)
     assert fresh.tree_versions(unit, fresh.head(unit)) == main  # a dry run wrote nothing
 
-    hub = Hub(NS, client, TOKEN)  # fresh tree cache
-    res = run(hub, reviewed, prefixes, execute=True)
-    assert not res.failed, res.as_json()
+    assert cli_run(runs["real"], reviewed, "-x") == {"mode": "real", **expected}
     after = Hub(NS, client, TOKEN)
     new_main = after.tree_versions(unit, after.head(unit))
     stored = after.stored(unit)
-    # a.bin's object is held by step-1 (branched from main after it was added); d.bin's only by step-2
     assert (
         sorted(new_main), set(after.refs(unit)) - {"main"}, main["a.bin"] in stored, step2["d.bin"] in stored,
         sorted(after.bucket_versions(name, ["x.bin", "y.bin"])),
