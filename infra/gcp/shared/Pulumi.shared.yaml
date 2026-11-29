@@ -20,7 +20,7 @@ config:
     # local job backend and the pack sync). Pin it to the landed `cloud` sha before `up`:
     # `pulumi config set --path vmPilot.ref <sha>`.
     repo: https://github.com/Open-Athena/disky.git
-    ref: b4f0661107291998f79e8c079bf3f38b6668e858
+    ref: 1ad3a8c8a43100d44b6f18b25202843b10bee5ee
     tunnelSecret: vm-pilot-tunnel-token
     # The tenants' image hosts: pulled with the job's own token (deploy/vm-pilot/docker-credential-disky)
     registries: [us-west1-docker.pkg.dev, us-central1-docker.pkg.dev]
@@ -30,6 +30,11 @@ config:
         # runtime secrets: R2 source/index keys, the site grant, D1, the Slack bot), never its search token or Pages edit
         jobAccount: oa-r2-usage-vm@oa-internal-450019.iam.gserviceaccount.com
         vmdKeySecret: vm-pilot-vmd-key-oa-r2
+        # vmd's options for the tenant (vmd.json, `TenantConf`): r2's static name index drops hex runs (generation
+        # `2026-10-15r2b.c004`'s `catalog/meta.json`, its profile's `-x 16,8`), so vmd refuses exactly the searches that rule
+        # changes, as the Worker's `hexNote` does
+        vmd:
+          hex_runs: {min: 16, tail: 8}
         # `dt-cloud vm-pack pull`: the store `vm-pack build` publishes to, beside the interval store the site reads; its
         # credentials read as the job account
         pack:

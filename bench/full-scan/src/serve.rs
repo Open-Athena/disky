@@ -20,7 +20,7 @@ use crate::cell::Cell;
 use crate::merge::{merge, Tree};
 use crate::pack::Pack;
 use crate::query::{Expr, OwnerSel, Query};
-use crate::shard::{Floor, ShardAnswer};
+use crate::shard::{Floor, SRoot, ShardAnswer};
 use crate::slim::SlimIndex;
 use crate::slim_scan::{compile, shard_pass, Touched};
 use crate::util::{err, Result};
@@ -42,9 +42,11 @@ pub struct TenantConf {
     pub shards: usize,
     /// The env var holding the tenant's key (shared with its Worker's `VM_KEY`).
     pub key_env: String,
-    /// The deployment's search applies the hex-run rule (`static-hex-runs`), which `vmd` doesn't: refuse searches.
+    /// The deployment's search applies the hex-run rule (specs/done/static-hex-runs.md), which `vmd`'s matching doesn't:
+    /// `{min, tail}` refuses exactly the queries the rule changes (`HexRule::changes`, the Worker's `hexNote`), so a
+    /// Worker that sent one anyway gets a 422, never other sums; `true` (the rule not named) refuses every search.
     #[serde(default)]
-    pub hex_runs: bool,
+    pub hex_runs: HexRuns,
     /// Fault the pack in before serving it (default true).
     #[serde(default = "yes")]
     pub prefault: bool,
@@ -220,6 +222,59 @@ pub struct QueryAst {
     pub neg: Vec<Matcher>,
 }
 
+/// A tenant's hex-run rule (`TenantConf::hex_runs`): absent / `false`, the full index; `true`, some rule (every search
+/// refused); `{min, tail}`, the rule.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum HexRuns {
+    Flag(bool),
+    Rule(HexRule),
+}
+
+impl Default for HexRuns {
+    fn default() -> Self {
+        HexRuns::Flag(false)
+    }
+}
+
+/// The static name index's hex-run rule (`site/functions/_lib/hexRuns.ts`, `cloud/src/dt_cloud/hex_runs.py`).
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct HexRule {
+    pub min: usize,
+    pub tail: usize,
+}
+
+impl HexRule {
+    /// Whether some occurrence of literal `q` can be dropped by the rule (`hexAffected`): hex throughout, or a leading
+    /// hex prefix longer than the tail. Any other literal matches exactly as in the full index.
+    pub fn affected(&self, q: &str) -> bool {
+        if q.is_empty() {
+            return false;
+        }
+        let l = q.to_lowercase();
+        let lead = l.bytes().take_while(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(c)).count();
+        lead == l.len() || lead > self.tail
+    }
+
+    /// Whether the rule changes `q`'s matches (`hexNote`): a substring matcher, not start-anchored, not a path term,
+    /// whose literal is `affected`, in any group or among the negatives.
+    pub fn changes(&self, q: &QueryAst) -> bool {
+        q.alts.iter().flatten().chain(&q.neg).any(|m| m.kind == "sub" && !m.start && !m.text.contains('/') && self.affected(&m.text))
+    }
+}
+
+impl HexRuns {
+    /// Why `q` is refused under this rule, or None.
+    pub fn refuses(&self, q: &QueryAst) -> Option<&'static str> {
+        match self {
+            HexRuns::Flag(true) => Some("this deployment's search applies the hex-run rule, which vmd doesn't"),
+            HexRuns::Rule(r) if r.changes(q) => Some("a literal this deployment's hex-run rule changes (inside long hex ids), which vmd doesn't apply"),
+            _ => None,
+        }
+    }
+}
+
 /// The `/v1/view` and `/v1/shard` body (specs/vm-mode.md §4.2).
 #[derive(Clone, Debug, Deserialize)]
 pub struct ViewReq {
@@ -243,6 +298,9 @@ pub struct ViewReq {
     pub cell: Cell,
     #[serde(default)]
     pub deadline_ms: Option<u64>,
+    /// A view's ages too (each node's `mtime` and `last_read`, `merge::TreeNode`); a diff has none.
+    #[serde(default)]
+    pub ages: bool,
     /// Also answer in the bench's flat form (`answer`), for the parity checks.
     #[serde(default)]
     pub flat: bool,
@@ -559,8 +617,8 @@ impl Server {
             r.body["have"] = json!(have);
             return r;
         };
-        if l.conf.hex_runs && rq.q.is_some() {
-            return error(422, "unsupported", "this deployment's search applies the hex-run rule, which vmd doesn't");
+        if let Some(why) = rq.q.as_ref().and_then(|q| l.conf.hex_runs.refuses(q)) {
+            return error(422, "unsupported", why);
         }
         let q = match rq.q.as_ref().map(expr_of).transpose() {
             Ok(q) => q.flatten(),
@@ -580,6 +638,7 @@ impl Server {
             min_ppm: 0,
             cell: Some(rq.cell),
             dirs: false,
+            ages: rq.ages,
             tags: Vec::new(),
         };
         let (ga, gb) = (AtomicU64::new(0), AtomicU64::new(0));
@@ -658,12 +717,105 @@ impl Server {
         merge_obj(&mut b, &echo);
         say_capped(&mut b, &rq.cell, &tree);
         say_delta(&mut b, &tree);
+        let search = query.q.is_some();
+        if search {
+            say_matches(&mut b, &tree);
+        }
         if rq.flat {
-            b["answer"] = serde_json::to_value(tree.answer("")).unwrap();
+            b["answer"] = flat_answer(&tree);
         }
         b["tree"] = serde_json::to_value(&tree.root).unwrap();
         reply(200, b)
     }
+}
+
+/// The most match roots an answer lists beyond the ones its tree draws: the Worker's `MATCH_LIST_CAP` (`view.ts`).
+pub const MATCH_LIST_CAP: usize = 200;
+/// The most excluded paths an answer lists (the heaviest).
+pub const EXCLUDED_CAP: usize = 1000;
+
+/// Paths as JavaScript compares them (UTF-16 code units), so a list cut here is the Worker's.
+fn cmp_js(a: &str, b: &str) -> std::cmp::Ordering {
+    a.encode_utf16().cmp(b.encode_utf16())
+}
+
+/// A search's lists (specs/vm-mode.md §4.2), as the index reader's filtered answers carry them (`view.ts` `matchLists`):
+/// - `match_count`: every match root's count and summed bytes and objects. A view's roots are those holding a live
+///   object at its scan (counted, or excluded by the negatives), each at its sums there; a diff's, those holding one on
+///   either side, each at its `to` sums where it holds one there, else its `from` ones (`view.ts` `buildDiff`'s list).
+/// - `matched`: every root the tree draws, then the heaviest others (bytes, then path) up to `MATCH_LIST_CAP`, heaviest
+///   first; `matches_capped` when that leaves some out. A diff's carry both sides and `on` (bit 1: listed at `from`, 2:
+///   at `to`).
+/// - `excluded` (a view's): the excluded paths holding a live object at its scan, in path order, at most
+///   `EXCLUDED_CAP` (the heaviest; `excluded_capped`).
+fn say_matches(b: &mut Value, tree: &Tree) {
+    let diff = tree.diff;
+    let on = |r: &SRoot| -> u8 { (r.a[1] + r.x[0] > 0) as u8 | (((r.b[1] + r.x[1] > 0) as u8) << 1) };
+    let mut roots: Vec<(&SRoot, bool, u8, [u64; 2])> = tree
+        .roots
+        .iter()
+        .filter_map(|(r, drawn)| {
+            let s = on(r);
+            let listed = if diff { s != 0 } else { s & 1 != 0 };
+            listed.then_some((r, *drawn, s, if diff && s & 2 != 0 { r.b } else { r.a }))
+        })
+        .collect();
+    let count = roots.len();
+    let bytes: u64 = roots.iter().map(|x| x.3[0]).sum();
+    let objects: u64 = roots.iter().map(|x| x.3[1]).sum();
+    roots.sort_by(|x, y| y.3[0].cmp(&x.3[0]).then_with(|| cmp_js(&x.0.path, &y.0.path)));
+    let capped = count > MATCH_LIST_CAP;
+    let mut room = MATCH_LIST_CAP;
+    let list: Vec<Value> = roots
+        .iter()
+        .filter(|x| {
+            if !capped || x.1 {
+                return true;
+            }
+            let keep = room > 0;
+            room = room.saturating_sub(1);
+            keep
+        })
+        .map(|(r, _, s, _)| {
+            if diff {
+                json!({"path": r.path, "bytes": r.a[0], "objects": r.a[1], "bytes_to": r.b[0], "objects_to": r.b[1], "on": s})
+            } else {
+                json!({"path": r.path, "bytes": r.a[0], "objects": r.a[1]})
+            }
+        })
+        .collect();
+    b["matched"] = json!(list);
+    b["match_count"] = json!({"count": count, "bytes": bytes, "objects": objects});
+    if capped {
+        b["matches_capped"] = json!(true);
+    }
+    if !diff {
+        let mut ex: Vec<&SRoot> = tree.excluded.iter().filter(|r| r.a[1] > 0).collect();
+        let cut = ex.len() > EXCLUDED_CAP;
+        if cut {
+            ex.sort_by(|x, y| y.a[0].cmp(&x.a[0]).then_with(|| cmp_js(&x.path, &y.path)));
+            ex.truncate(EXCLUDED_CAP);
+        }
+        ex.sort_by(|x, y| cmp_js(&x.path, &y.path));
+        b["excluded"] = json!(ex.iter().map(|r| r.path.as_str()).collect::<Vec<_>>());
+        if cut {
+            b["excluded_capped"] = json!(true);
+        }
+    }
+}
+
+/// The bench's flat answer (`Tree::answer`), and a search's every match root (`[path, bytes, objects, bytes_to,
+/// objects_to, excluded objects, excluded objects at to]`) and excluded path (`[path, bytes, objects, bytes_to,
+/// objects_to]`) in path order, when it has any: what the oracle checks.
+fn flat_answer(tree: &Tree) -> Value {
+    let mut a = serde_json::to_value(tree.answer("")).unwrap();
+    if !tree.roots.is_empty() {
+        a["roots"] = json!(tree.roots.iter().map(|(r, _)| json!([r.path, r.a[0], r.a[1], r.b[0], r.b[1], r.x[0], r.x[1]])).collect::<Vec<_>>());
+    }
+    if !tree.excluded.is_empty() {
+        a["excluded"] = json!(tree.excluded.iter().map(|r| json!([r.path, r.a[0], r.a[1], r.b[0], r.b[1]])).collect::<Vec<_>>());
+    }
+    a
 }
 
 /// A capped answer (`cell.max_nodes`, specs/vm-mode.md §2.2) says so: `capped: true`, and its `cell` the rule it was
@@ -693,6 +845,9 @@ pub struct MergeReq {
     pub diff: bool,
     #[serde(default)]
     pub flat: bool,
+    /// The view is a search: answer its lists (`say_matches`), as `/v1/view` does.
+    #[serde(default)]
+    pub search: bool,
 }
 
 /// The merge layer behind HTTP (specs/vm-mode.md §3.2): what a merging caller runs over its shards' answers. Needs no
@@ -712,8 +867,11 @@ fn merge_req(tenant: &str, body: &[u8]) -> Reply {
     let mut b = json!({"v": 1, "tenant": tenant, "path": path, "nodes": tree.nodes, "total": tree.total});
     say_capped(&mut b, &rq.cell, &tree);
     say_delta(&mut b, &tree);
+    if rq.search || !tree.roots.is_empty() {
+        say_matches(&mut b, &tree);
+    }
     if rq.flat {
-        b["answer"] = serde_json::to_value(tree.answer("")).unwrap();
+        b["answer"] = flat_answer(&tree);
     }
     b["tree"] = serde_json::to_value(&tree.root).unwrap();
     reply(200, b)
@@ -730,6 +888,46 @@ fn merge_obj(b: &mut Value, from: &Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The shared table (`cloud/tests/test_hex_runs.py` writes it from the Python rule; `hexRuns.test.ts` reads it too):
+    /// which literals each rule affects.
+    #[test]
+    fn hex_rule_affects_the_shared_tables_literals() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../site/functions/_lib/fixtures/hex-runs/cases.json");
+        let cases: HashMap<String, Value> = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let rules = [("16,8", HexRule { min: 16, tail: 8 }), ("16,0", HexRule { min: 16, tail: 0 })];
+        let mut checked = 0;
+        for (name, rule) in rules {
+            for (q, want) in cases[name]["affected"].as_object().unwrap() {
+                assert_eq!((name, q.as_str(), rule.affected(q)), (name, q.as_str(), want.as_bool().unwrap()));
+                checked += 1;
+            }
+        }
+        assert!(checked > 0);
+    }
+
+    #[test]
+    fn hex_runs_refuses_what_the_rule_changes() {
+        let sub = |t: &str, start: bool| Matcher { kind: "sub".into(), text: t.into(), start, end: false };
+        let ast = |alts: Vec<Vec<Matcher>>, neg: Vec<Matcher>| QueryAst { alts, neg };
+        let rule = HexRuns::Rule(HexRule { min: 16, tail: 8 });
+        let qs = [
+            ast(vec![vec![sub("data", false)]], vec![]),
+            ast(vec![vec![sub("cafe", false)]], vec![]),
+            ast(vec![vec![sub("cafe", true)]], vec![]),
+            ast(vec![vec![sub("ab/cafe", false)]], vec![]),
+            ast(vec![vec![sub("data", false)]], vec![sub("deadbeef0x", false)]),
+            ast(vec![vec![sub("data", false), sub("1234", false)]], vec![]),
+        ];
+        // Hex throughout (`cafe`, `1234`) or a hex lead past the tail (`deadbeef0x`, in a negative too) is refused; a
+        // start-anchored literal or a path term isn't (the rule never drops those).
+        assert_eq!(qs.iter().map(|q| rule.refuses(q).is_some()).collect::<Vec<_>>(), [false, true, false, false, true, true]);
+        assert_eq!(qs.iter().map(|q| HexRuns::Flag(true).refuses(q).is_some()).collect::<Vec<_>>(), [true; 6]);
+        assert_eq!(qs.iter().map(|q| HexRuns::Flag(false).refuses(q).is_some()).collect::<Vec<_>>(), [false; 6]);
+        // The config's forms.
+        let conf = |j: &str| serde_json::from_str::<HexRuns>(j).unwrap();
+        assert_eq!([conf("true"), conf("false"), conf(r#"{"min": 16, "tail": 8}"#)], [HexRuns::Flag(true), HexRuns::Flag(false), rule]);
+    }
 
     fn m(t: &str) -> Matcher {
         Matcher { kind: "sub".into(), text: t.into(), start: false, end: false }
@@ -750,6 +948,34 @@ mod tests {
         assert_eq!(expr_of(&only_neg).ok().unwrap().unwrap(), Expr::Not(Box::new(Expr::Or(vec![Expr::T("a".into()), Expr::T("b".into())]))));
         let re = QueryAst { alts: vec![vec![Matcher { kind: "regex".into(), ..m("x") }]], neg: vec![] };
         assert!(matches!(expr_of(&re), Err(Unsupported(_))));
+    }
+
+    #[test]
+    fn match_lists_cap() {
+        use crate::cell::Cell;
+        // 205 roots of 1..=205 B, the tree drawing the three lightest; 1003 excluded paths, two of them not live.
+        let roots: Vec<SRoot> = (1..=205u64).map(|i| SRoot { path: format!("r{i:03}"), a: [i, 1], b: [0, 0], x: [0, 0] }).collect();
+        let excluded: Vec<SRoot> = (1..=1003u64).map(|i| SRoot { path: format!("x{i:04}"), a: [i, (i > 2) as u64], b: [0, 0], x: [0, 0] }).collect();
+        let s = ShardAnswer { total: [21115, 205, 0, 0], roots, excluded, ..Default::default() };
+        let mut t = merge(vec![s], &Cell { share_log2: Some(4), ..Cell::default() }.cut(0).unwrap(), "", false);
+        for (r, d) in t.roots.iter_mut() {
+            *d = r.a[0] <= 3;
+        }
+        let mut b = json!({});
+        say_matches(&mut b, &t);
+        let paths = |k: &str| -> Vec<String> { b[k].as_array().unwrap().iter().map(|m| m.get("path").unwrap_or(m).as_str().unwrap().to_string()).collect() };
+        // Every drawn root, then the 200 heaviest others (205 B down to 6 B), heaviest first; the count over all 205.
+        let want: Vec<String> = (6..=205u64).rev().chain([3, 2, 1]).map(|i| format!("r{i:03}")).collect();
+        assert_eq!((paths("matched"), &b["match_count"], &b["matches_capped"]), (want, &json!({"count": 205, "bytes": 21115, "objects": 205}), &json!(true)));
+        // The 1000 heaviest of the 1001 live excluded paths, in path order.
+        let want: Vec<String> = (4..=1003u64).map(|i| format!("x{i:04}")).collect();
+        assert_eq!((paths("excluded"), &b["excluded_capped"]), (want, &json!(true)));
+    }
+
+    #[test]
+    fn paths_compare_as_javascript() {
+        // U+FF5E sorts after U+1F600 in UTF-8 / code points, before it in UTF-16 (a surrogate pair, 0xD83D…).
+        assert_eq!((cmp_js("a\u{1F600}", "a\u{FF5E}"), "a\u{1F600}".cmp("a\u{FF5E}")), (std::cmp::Ordering::Less, std::cmp::Ordering::Greater));
     }
 
     #[test]

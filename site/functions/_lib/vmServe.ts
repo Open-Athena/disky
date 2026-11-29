@@ -17,9 +17,12 @@
  *   (`vmKey`), so an `idx` session never reads one, and a new pack never serves an old pack's answer. */
 import type { Env } from './auth.js'
 import { cacheMatch, cacheStore, type serverTiming } from './edgeCache.js'
+import type { HexRule } from './hexRuns.js'
+import type { QueryAst } from './queryAst.js'
 import { IsoMap } from './shared.js'
+import { hexNote } from './staticFilter.js'
 import { capDiffRows, type DiffRow } from './view.js'
-import { checkResponse, deltaRows, diffBody, signRequest, type VmAnswer, type VmPins, type VmSeries, vmSeriesRequest, type VmViewOpts, vmRequest, vmThreshold } from './vmAdapter.js'
+import { checkResponse, deltaRows, diffBody, signRequest, type VmAnswer, vmDiffMatches, type VmNode, type VmPins, type VmSeries, vmSeriesRequest, type VmViewOpts, vmRequest, vmThreshold } from './vmAdapter.js'
 
 export type VmEnv = Pick<Env, 'VMD_URL' | 'VM_TENANT' | 'VM_KEY' | 'VM_SHARE'>
 export type Backend = 'idx' | 'vm'
@@ -31,8 +34,11 @@ export const BE_NOTE = 'x-disky-be-note'
 /** How long a pin lasts without a visit that re-pins it. */
 const PIN_MAX_AGE = 30 * 86400
 /** A `vm` answer's own body version (its key's `&vv=`): bumped when its shape changes, leaving idx keys alone. 5: the
- *  series (`/api/series` from `vmd`). 6: the Δ map (`dm=delta`) drawn by `vmd`'s delta rule, as the descent's rows. */
-export const VM_RESPONSE_V = 6
+ *  series (`/api/series` from `vmd`). 6: the Δ map (`dm=delta`) drawn by `vmd`'s delta rule, as the descent's rows. 7: the
+ *  index reader's exact share and node bound (`exactShare`, `VMD.maxNodes`). 8: a name filter's (`q=`) match lists
+ *  (`matches`, `matched`, `matchCount`, `excluded`) and marked roots. 9: a view's nodes carry `mtime` and `last_read`
+ *  (`vmd`'s ages, pack format 2). */
+export const VM_RESPONSE_V = 9
 
 /** Every knob of the `vmd` client (tests swap `fetch` and shrink the windows). */
 export const VMD = {
@@ -44,12 +50,11 @@ export const VMD = {
   /** A view's fetch is given up after this; `vmd` itself is told `deadlineMs` (it answers `504`, never partial). */
   viewTimeoutMs: 8_000,
   deadlineMs: 6_000,
-  /** The most nodes a view draws (`cell.max_nodes`): past it, `vmd` draws under the largest share, a power of 2, that
-   *  fits. On a 2048×3200 canvas (6.6M px², a big desktop's), 4096 cells average 1,600 px² (40×40), about the smallest
-   *  that holds a name and a size; more is dust the map can't label. The share alone can land just below a cliff: there
-   *  `marin-na/marin/datakit` drew 686 nodes from the index reader and 18,346 from `vmd`, whose cutoff (the cell's share
-   *  rounded down to a power of 2) was 1.92× lower and fell under ~17,600 entries of 1–2 GB (r2, 2026-11-28). */
-  maxNodes: 4096,
+  /** The most nodes a view draws (`cell.max_nodes`): the index reader's own bound (`view.ts` `HARD_CAP`), so a view
+   *  draws the same nodes from either backend. Past it, `vmd` draws under the share doubled the fewest times that fits.
+   *  The cell rule is the index reader's exact share (`exactShare`), so nothing short of that bound trims a view: a
+   *  4096 cap here drew `marin-na/iris` at 3,081 nodes where the index reader drew 4,637–41,824 (r2, 2026-11-29). */
+  maxNodes: 50_000,
 }
 
 export const vmOn = (env: VmEnv): boolean => !!(env.VMD_URL?.trim() && env.VM_TENANT?.trim() && env.VM_KEY)
@@ -175,28 +180,36 @@ export function beOf(request: Request, env: VmEnv, reads: readonly Response[]): 
 }
 
 /** Why a request kind isn't sent to `vmd` yet (null: it is), and whether that is a fallback or outside VM mode (a store
- *  with no tenant). Each names the spec section that says what `vmd`'s answer lacks. */
-export function vmWhyNot(o: { primary: boolean; store?: string; query?: unknown; owner?: unknown; lens?: unknown; by?: string; restricted?: boolean }): { why: string; outside?: true } | null {
+ *  with no tenant). Each names the spec section that says what `vmd`'s answer lacks. A name filter (`q=`, its parsed
+ *  `QueryAst` and the deployment's hex-run rule as `hexQuery` compiled it) goes to `vmd` when it is in `vmd`'s language
+ *  (substrings, anchored or not, `/` terms, AND / OR / NOT: specs/vm-mode.md §4.4) and the hex-run rule changes none of
+ *  its matches; what the index reader refuses outright (`rejectQuery`, `rejectScope`) is refused before either. */
+export function vmWhyNot(o: { primary: boolean; store?: string; query?: { ast?: QueryAst; hexRuns?: HexRule | null }; owner?: unknown; lens?: unknown; by?: string; restricted?: boolean }): { why: string; outside?: true } | null {
   if (!o.primary) return { why: `store '${o.store}' has no vmd tenant`, outside: true }
   if (o.restricted) return { why: 'path-restricted link: never sent to vmd' }
-  if (o.query) return { why: 'name filter (q=): vmd\'s answer has no match lists yet (specs/vm-mode.md 7.2)' }
+  if (o.query) {
+    const ast = o.query.ast
+    if (!ast || [...ast.alts.flat(), ...ast.neg].some(m => m.kind !== 'sub')) return { why: 'name filter (q=): a glob or regex isn\'t in vmd\'s search language (specs/vm-mode.md 4.4)' }
+    if (hexNote(o.query.hexRuns ?? null, ast).hexRuns) return { why: 'name filter (q=): the hex-run rule changes this term\'s matches, and vmd doesn\'t apply it (specs/vm-mode.md 4.4)' }
+  }
   if (o.lens || o.owner || o.by) return { why: 'owner scope (lens, o, by): vmd doesn\'t fold the live ledger yet (specs/vm-mode.md 2.1)' }
   return null
 }
 
 /** Why a series isn't sent to `vmd` (null: it is): `vmWhyNot`'s reasons, and the scopes `vmd`'s series doesn't take
- *  (specs/vm-mode.md §4.5): a filter's match roots (`paths=`), and a class scope (`cl=`), whose objects the index reader
- *  apportions by bytes. */
+ *  (specs/vm-mode.md §4.5): a name filter (`q=`; `vmd`'s series sums one path, every object under it), a filter's match
+ *  roots (`paths=`), and a class scope (`cl=`), whose objects the index reader apportions by bytes. */
 export function vmSeriesWhyNot(o: Parameters<typeof vmWhyNot>[0] & { paths?: boolean; classes?: unknown }): { why: string; outside?: true } | null {
   const not = vmWhyNot(o)
   if (not) return not
+  if (o.query) return { why: 'name filter (q=): vmd\'s series sums one path, unfiltered (specs/vm-mode.md 4.5)' }
   if (o.paths) return { why: 'match roots (paths=): vmd\'s series sums one path' }
   if (o.classes) return { why: 'class scope (cl=): vmd has no class-scoped series yet (specs/vm-mode.md 4.5)' }
   return null
 }
 
 /** What a `vm` subtree's nodes leave out (specs/vm-mode.md §7.2): the badge's note on a `vm` answer. */
-export const VM_NODE_NOTE = 'nodes carry no mtime, last read, owners, class breakdown or provenance yet (specs/vm-mode.md 7.2)'
+export const VM_NODE_NOTE = 'nodes carry no owners, class breakdown or provenance yet (specs/vm-mode.md 7.2)'
 
 /** The notes the middleware gives answers no route stamped (a request kind `vmd` doesn't serve at all). */
 export const KIND_NOTES: Record<string, string> = {
@@ -331,8 +344,14 @@ export async function vmView(env: VmEnv, o: Omit<VmViewOpts, 'pins'>, pins: VmPi
   } catch (e) {
     return { why: (e as Error).message }
   }
-  return vmPost<VmAnswer>(env, '/v1/view', req)
+  const r = await vmPost<VmAnswer>(env, '/v1/view', req)
+  // A `vmd` built before the exact share ignores it and draws by no share at all: its answer echoes a cell without one.
+  if ('answer' in r && req.cell.share && !r.answer.cell.share) return { why: VMD_NO_SHARE }
+  return r
 }
+
+/** Why a view goes to the index reader when `vmd` answered without the exact share it was sent (a box not yet rebuilt). */
+export const VMD_NO_SHARE = 'vmd predates the exact cell share (its answer names none): the box needs the current vmd'
 
 /** A path's series from `vmd` at `pins` (`roots`: each top-level child's too), at `scans`; an answer naming other scans
  *  is a reason, never points at the wrong scans. */
@@ -381,19 +400,40 @@ export const vmKey = (idxKey: Request, pins: VmPins): Request =>
  *  tighter rule than the view's, to stay within `VMD.maxNodes` (its `threshold` is that rule's). */
 export const vmMeta = (a: VmAnswer) => ({ tenant: a.tenant, pins: a.pins, ms: Math.round(a.timing.total_ms), ...(a.capped ? { capped: true as const } : {}) })
 
+/** A diff's answer with each side whose total holds no byte emptied (its objects too), and the nodes left with nothing
+ *  on either side dropped. */
+function emptySides(a: VmAnswer): VmAnswer {
+  const [za, zb] = [!a.total.bytes, !a.total.bytes_to]
+  if (!za && !zb) return a
+  const z = (n: VmNode): VmNode => {
+    const m: VmNode = { ...n, ...(za ? { bytes: 0, objects: 0 } : {}), ...(zb ? { bytes_to: 0, objects_to: 0 } : {}) }
+    const kids = n.children?.map(z).filter(c => c.bytes || c.objects || c.bytes_to || c.objects_to)
+    if (kids?.length) m.children = kids
+    else delete m.children
+    return m
+  }
+  return { ...a, total: { ...a.total, ...(za ? { bytes: 0, objects: 0 } : {}), ...(zb ? { bytes_to: 0, objects_to: 0 } : {}) }, tree: z(a.tree) }
+}
+
 /** `/api/diff`'s body from a diff's answer: `diffBody`'s rows cut to `top` as the index reader's are (`capDiffRows`:
  *  the expanded skeleton, the largest changes, each expanded row's `(other)`), none for `summary=1`. A Δ map's
  *  (`cell.measure: delta`) rows are the descent's (`deltaRows`: its rounds, its stop at `top` changed leaves, the
  *  expansions it skipped; `depth` the request's cap), cut the same way. A `vm` answer reads no point lookups
- *  (`lookups: 0`): `vmd`'s tree is exact on both sides. */
-export async function vmDiffBody(a: VmAnswer, o: { from: string; to: string; path: string; top: number; summary: boolean; depth?: number }) {
+ *  (`lookups: 0`): `vmd`'s tree is exact on both sides. A name filter's (`query`: `q=` and its `QueryAst`): its match
+ *  roots on either side, as the index reader lists them (`vmDiffMatches`). */
+export async function vmDiffBody(a0: VmAnswer, o: { from: string; to: string; path: string; top: number; summary: boolean; depth?: number; query?: { q: string; ast: QueryAst } }) {
+  // A filtered side whose matches hold no byte is no side to the index reader (its read is empty, its objects uncounted);
+  // neither: an empty diff.
+  const a = o.query ? emptySides(a0) : a0
   const d = diffBody(a)
+  const empty = !!o.query && !d.bytes_before && !d.bytes_after
   const delta = a.cell.measure === 'delta' && !o.summary ? await deltaRows(a, o) : null
-  const { rows, cut }: { rows: DiffRow[]; cut: boolean } = o.summary ? { rows: [], cut: false } : capDiffRows(delta?.rows ?? d.rows, o.top, d)
+  const { rows, cut }: { rows: DiffRow[]; cut: boolean } = o.summary || empty ? { rows: [], cut: false } : capDiffRows(delta?.rows ?? d.rows, o.top, d)
   return {
     prev: o.from,
     curr: o.to,
     path: o.path,
+    ...(o.query ? { q: o.query.q, ...vmDiffMatches(a, o.query.ast) } : {}),
     rows,
     bytes_before: d.bytes_before,
     bytes_after: d.bytes_after,
@@ -402,7 +442,7 @@ export async function vmDiffBody(a: VmAnswer, o: { from: string; to: string; pat
     expansions: delta?.expansions ?? rows.filter(r => r.expanded).length,
     truncated: cut || !!delta?.skipped,
     ...(delta?.skipped ? { expansions_skipped: delta.skipped } : {}),
-    threshold: Math.round(vmThreshold(a)),
+    threshold: empty ? 0 : Math.round(vmThreshold(a)),
     tier: 'vm',
     lookups: 0,
     lookups_capped: false,

@@ -1586,6 +1586,7 @@ def index_extras(attributions: tuple[str, ...], identities_path: str, out_dir: P
 
 
 @main.command("warm-cache")
+@option("-b", "--be", "backends", multiple=True, type=Choice(["idx", "vm"]), default=("idx",), show_default=True, help="Backend(s) to warm: `idx` (the index reader, a page's default) and/or `vm` (`?be=vm`: `vmd`'s answers, cached under their own keys; a site without VM mode serves the index reader's instead)")
 @option("-d", "--date", help="Scan to warm (default: latest under --root)")
 @option("-j", "--jobs", default=4, type=int, help="Concurrent requests (default 4)")
 @option("-n", "--dry-run", is_flag=True, help="Print the request paths; fetch nothing")
@@ -1593,8 +1594,9 @@ def index_extras(attributions: tuple[str, ...], identities_path: str, out_dir: P
 @option("-S", "--series-only", is_flag=True, help="Only each path's size-over-time series (`/api/series`): what a new interval-store run makes cold, warmed as it lands")
 @option("-t", "--token", help="Site read token (default $SITE_TOKEN)")
 @option("-u", "--url", "site_url", default=None, help="Site base (default $SITE_URL)")
+@option("-v", "--vm-wait", type=int, default=0, help="With `-b vm`: first wait up to this many seconds for the site to answer the scan from `vmd` (its pack sync pulls a new pack every ~10 min); VM answers aren't warmed when it doesn't (exit 0), nor at once on a site without VM mode")
 @option("-W", "--widths", default="512,1280,1536,1792,1920", help="Canvas widths to warm (the client sends ceil(innerWidth/128)*128; default = phone + common laptops)")
-def warm_cache(date: str | None, jobs: int, dry_run: bool, root: str | None, series_only: bool, token: str | None, site_url: str | None, widths: str) -> None:
+def warm_cache(backends: tuple[str, ...], date: str | None, jobs: int, dry_run: bool, root: str | None, series_only: bool, token: str | None, site_url: str | None, vm_wait: int, widths: str) -> None:
     """Warm the site's subtree + diff caches for a scan: replay the home
     page's default requests (the subtree, the diff span chips 1d/3d/7d/14d/30d
     and the previous-scan pair: each one's first paint, `depth=1`, and its full
@@ -1633,10 +1635,18 @@ def warm_cache(date: str | None, jobs: int, dry_run: bool, root: str | None, ser
         targets = wm.top_paths(site_url, headers, date)
     paths = [wm.series_url(t) for t in targets] if series_only else wm.plan(date, dates, targets, tuple(int(w) for w in widths.split(",")))
     if dry_run:
-        for p in paths:
+        for p in wm.for_backends(paths, backends):
             print(p)
         return
     headers = headers or auth()
+    if "vm" in backends and vm_wait > 0:
+        why = wm.wait_vm(lambda: wm.vm_probe(site_url, headers, date), vm_wait)
+        if why:
+            err(f"warm-cache: not warming VM answers for {date}: {why}")
+            backends = tuple(b for b in backends if b != "vm")
+            if not backends:
+                return
+    paths = wm.for_backends(paths, backends)
     res = wm.warm(site_url, headers, paths, jobs=jobs)
     err(wm.summary(res, date))
     if any(status not in (200, 409) for _, status, _, _ in res):
@@ -4274,18 +4284,29 @@ def _secrets() -> None:
 
 
 @_secrets.command("exec")
+@option("-f", "--files", is_flag=True, help="Read each secret from this job's Iris secret bundle (`$RIGGING_SECRETS_DIR`, else `/run/rigging/secrets`), not Secret Manager")
 @option("-p", "--project", help="GCP project the bare secret names are in (default: `$GCP_PROJECT`, else ADC's)")
 @option("-s", "--secret", "bindings", multiple=True, help="ENV=SECRET[@VERSION] (repeatable): set ENV from the secret when it is unset")
 @argument("cmd", nargs=-1, required=True)
-def _secrets_exec(project: str | None, bindings: tuple[str, ...], cmd: tuple[str, ...]) -> None:
+def _secrets_exec(files: bool, project: str | None, bindings: tuple[str, ...], cmd: tuple[str, ...]) -> None:
     """Run CMD with each `-s` secret in its environment, fetched as the caller's credentials (a Batch VM's service
     account). Values never reach argv, logs or a task's work dir (unlike Nextflow's `secret` store, which writes
-    them into `.command.run`); already-set variables are kept, so a job spec's `secretVariables` still win."""
-    from .gcp import gcp_project, session
-    from .secrets import resolve
+    them into `.command.run`); already-set variables are kept, so a job spec's `secretVariables` still win.
 
+    `-f` (a scan task on Iris, specs/cw2.md §2.3): each SECRET is a file the head delivered with the task's job, and
+    sets ENV whether or not it is set (a child job inherits its parent's env; the binding is the task's own)."""
     env = dict(os.environ)
-    if bindings:
+    if files:
+        from .secrets import resolve_bundle
+
+        try:
+            env.update(resolve_bundle(list(bindings), env))
+        except (LookupError, ValueError) as e:
+            raise SystemExit(f"secrets exec: {e}")
+    elif bindings:
+        from .gcp import gcp_project, session
+        from .secrets import resolve
+
         env.update(resolve(list(bindings), project or gcp_project(), session(), env))
     os.execvpe(cmd[0], list(cmd), env)
 

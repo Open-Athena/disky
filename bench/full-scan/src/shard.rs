@@ -39,6 +39,31 @@ pub struct SNode {
     pub b: [u64; 2],
     /// Nonempty children wholly inside the shard.
     pub kids: u64,
+    /// A view's ages (`ages`), as far as the shard saw: its newest write over its live object versions here (epoch
+    /// seconds, 0: none), and its own read day at the scan (epoch days). A merge takes each one's max.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub mtime: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_read: Option<u32>,
+}
+
+pub(crate) fn is_zero(x: &u32) -> bool {
+    *x == 0
+}
+
+/// A search's match root (or excluded path) as one shard saw it (`query.rs` `Search::pos_lut`): its sums, summed by
+/// path across shards like a node's.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct SRoot {
+    pub path: String,
+    /// `[bytes, objects]` that pass the query, at the scan (a diff's `from`) and at a diff's `to`. An excluded path's:
+    /// its live objects, whatever the scopes.
+    pub a: [u64; 2],
+    pub b: [u64; 2],
+    /// A root's live objects its query's negatives exclude, per side (`[0, 0]` for an excluded path): a root is listed
+    /// on a side where it holds a live object, counted or excluded.
+    #[serde(default)]
+    pub x: [u64; 2],
 }
 
 /// One shard's partial answer.
@@ -50,6 +75,20 @@ pub struct ShardAnswer {
     pub root_kids: u64,
     /// In path order (`cmp_path`).
     pub nodes: Vec<SNode>,
+    /// A search's match roots holding a live object in the shard: every one, drawn or not, in no particular order (the
+    /// merge sums them by path).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roots: Vec<SRoot>,
+    /// …and its excluded paths holding one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded: Vec<SRoot>,
+    /// Asked for ages: the folder's (`SNode`'s), and each node's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ages: bool,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub mtime: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_read: Option<u32>,
 }
 
 /// Paths compared segment by segment (so a directory sorts directly before its subtree).

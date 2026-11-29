@@ -19,6 +19,9 @@
 //! - The answer: every node at depths `1..=depth` below `path` whose bytes (the larger side's, in a diff) are at least
 //!   `min_ppm` millionths of the view's total (the larger side's), nonempty; each node's bytes and files per side; and
 //!   per kept node above the deepest level (and `path` itself) the rest its kept children leave, when nonzero.
+//! - **Ages** (`ages`, a view's): per kept node and the folder, `mtime` = the max `mtime` (> 0) of the object versions
+//!   it sums (live at the scan, passing every filter), and `last_read` = its own path's read day at the scan (a
+//!   directory's or an object's row; the root's: its depth-1 rows' max), whatever the filters.
 
 use serde::{Deserialize, Serialize};
 
@@ -74,6 +77,10 @@ pub struct Query {
     /// object versions: a walk of the depth window only.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dirs: bool,
+    /// Also each node's ages (a view's, not a diff's; the slim pass only): its newest write, the max over its live
+    /// object versions that pass the query's filters, and its own read day at the scan (`slim.rs`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ages: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
 }
@@ -90,6 +97,12 @@ pub struct Search {
     pub path_atoms: Vec<PathAtom>,
     /// `lut[mask]`: the expression's value for that set of matching atoms.
     pub lut: Vec<bool>,
+    /// `pos_lut[mask]`: its positive part's (`eval_pos`: every `not` term taken as true). A **match root** is the
+    /// shallowest path at or under the folder where it holds and the expression holds too: the Worker's query is
+    /// `(OR of ANDs) AND NOT (any of …)`, so that is the outermost path the query matches, as the index reader lists them
+    /// (`site/functions/_lib/view.ts`, specs/vm-mode.md §4.2 `matched`). The expression's other failures under a root are
+    /// its **excluded** paths (the outermost ones under it a negative holds).
+    pub pos_lut: Vec<bool>,
     /// Dictionary bytes the atoms scanned.
     pub dict_bytes: u64,
 }
@@ -132,6 +145,23 @@ fn eval(e: &Expr, mask: u32, next: &mut u32) -> bool {
         Expr::And(xs) => xs.iter().fold(true, |acc, x| eval(x, mask, next) && acc),
         Expr::Or(xs) => xs.iter().fold(false, |acc, x| eval(x, mask, next) || acc),
         Expr::Not(x) => !eval(x, mask, next),
+        _ => {
+            let b = mask >> *next & 1 != 0;
+            *next += 1;
+            b
+        }
+    }
+}
+
+/// `eval` with every `not` term taken as true (its atoms still consumed): the expression's positive part.
+fn eval_pos(e: &Expr, mask: u32, next: &mut u32) -> bool {
+    match e {
+        Expr::And(xs) => xs.iter().fold(true, |acc, x| eval_pos(x, mask, next) && acc),
+        Expr::Or(xs) => xs.iter().fold(false, |acc, x| eval_pos(x, mask, next) || acc),
+        Expr::Not(x) => {
+            eval(x, mask, next);
+            true
+        }
         _ => {
             let b = mask >> *next & 1 != 0;
             *next += 1;
@@ -227,7 +257,8 @@ pub fn compile_search(dict: &Dict, e: &Expr, parts: usize) -> Result<Search> {
         return err("a path term of more than 32 segments");
     }
     let lut = (0..1u32 << ls.len()).map(|m| eval(e, m, &mut 0)).collect();
-    Ok(Search { name_atoms, path_atoms, lut, dict_bytes })
+    let pos_lut = (0..1u32 << ls.len()).map(|m| eval_pos(e, m, &mut 0)).collect();
+    Ok(Search { name_atoms, path_atoms, lut, pos_lut, dict_bytes })
 }
 
 /// Per owner id, whether the selection keeps it.
@@ -313,6 +344,20 @@ mod tests {
         let e = Expr::And(vec![Expr::T("a".into()), Expr::Not(Box::new(Expr::Or(vec![Expr::T("b".into()), Expr::T("c".into())])))]);
         let got: Vec<bool> = (0..8).map(|m| eval(&e, m, &mut 0)).collect();
         assert_eq!(got, vec![false, true, false, false, false, false, false, false]);
+    }
+
+    #[test]
+    fn positive_part() {
+        // a AND NOT (b OR c): the positive part is `a`; the negatives' atoms are still consumed (bits 1, 2).
+        let e = Expr::And(vec![Expr::T("a".into()), Expr::Not(Box::new(Expr::Or(vec![Expr::T("b".into()), Expr::T("c".into())])))]);
+        let pos: Vec<bool> = (0..8).map(|m| eval_pos(&e, m, &mut 0)).collect();
+        assert_eq!(pos, vec![false, true, false, true, false, true, false, true]);
+        // Negatives alone: everything is positive (the folder is the one match root).
+        let only = Expr::Not(Box::new(Expr::T("b".into())));
+        assert_eq!((0..2).map(|m| eval_pos(&only, m, &mut 0)).collect::<Vec<_>>(), vec![true, true]);
+        // (a AND x) OR y, no negatives: the expression itself.
+        let or = Expr::Or(vec![Expr::And(vec![Expr::T("a".into()), Expr::T("x".into())]), Expr::T("y".into())]);
+        assert_eq!((0..8).map(|m| eval_pos(&or, m, &mut 0)).collect::<Vec<_>>(), (0..8).map(|m| eval(&or, m, &mut 0)).collect::<Vec<_>>());
     }
 
     #[test]
