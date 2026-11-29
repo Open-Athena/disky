@@ -39,9 +39,7 @@
  "hex_runs": "16,8",
  "compact_level": 5,
  "compact_candidate": true,
- "standard_stages": [
-  "anchors"
- ],
+ "standard_stages": [],
  "drill_checkpoint": "oa-cw-s3-usage-scratch",
  "record_secrets": {
   "CLOUDFLARE_API_TOKEN": "cw-s3-cf-pages-token"
