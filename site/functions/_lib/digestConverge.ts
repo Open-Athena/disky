@@ -197,6 +197,40 @@ export interface SwitchRow { variant: string; deletes: string[]; edits: string[]
 /** What a switch does with the thread's replies (`digest_switch.Replies`). */
 export interface SwitchReplies { edit: [string, string, RenderedReply][]; post: RenderedReply[]; delete: [string, string][] }
 
+/** A message a re-apply would edit (`digest.Change`): `op` or a reply's key, its ts, its new body (markdown). */
+export interface Change { what: string; ts: string; body: string }
+
+/** `digest_switch.PLAN_VERSION`: keep identical (`digest-threads.ts` reads it back). */
+export const SWITCH_PLAN_VERSION = 1
+
+/** A switch plan (`digest_switch.switch_plan`), as a dry run writes it. */
+export interface SwitchPlan {
+  digest_switch: number; month: string; channel: string; from: string; to: string; at: string
+  edit: { key: string; ts: string; to: string; scan: string; was: string; headline: string }[]
+  post: { key: string; scan: string; headline: string }[]
+  delete: { key: string; ts: string; reactions?: { name: string; count: number }[]; replies?: number; files?: number; links?: { channel: string; author: string; permalink: string }[] | null }[]
+  reorder: { ts: string; user: string }[]
+  thread_read: boolean; links_checked: boolean; notes: string[]
+}
+
+/** A thread message as `conversations.replies` returns it: what a switch plan reads of it. */
+export interface ThreadMessage {
+  ts: string; user?: string; bot_id?: string; subtype?: string; reply_count?: number; files?: unknown[]
+  reactions?: { name: string; count?: number }[]
+}
+
+/** A `search.messages` match: where a message links to another. */
+export interface LinkMatch { channel?: { id?: string; name?: string }; username?: string; user?: string; permalink?: string }
+/** `search.messages` for a query (`digest_switch.link_search`: a user token with `search:read`). */
+export type LinkSearch = (query: string) => Promise<LinkMatch[]>
+
+/** The people's replies after the first of ``gone`` (no bot id; a plain message or one also sent to the channel). */
+function movedAbove(msgs: ThreadMessage[], gone: ReadonlySet<string>): { ts: string; user: string | null }[] {
+  const first = msgs.findIndex(m => gone.has(m.ts))
+  if (first < 0) return []
+  return msgs.slice(first + 1).filter(m => !m.bot_id && (m.subtype === undefined || m.subtype === 'thread_broadcast')).map(m => ({ ts: m.ts, user: m.user ?? null }))
+}
+
 /** A switch held back: the live style was converged, and this says why the switch waits. */
 export class SwitchRefused extends Error {}
 
@@ -353,10 +387,7 @@ export class Converger {
     const st = await this.load(key)
     const s = st.value
 
-    const plotUrl = await this.d.plot(imageRequest(data, month, c.cfg, decode(params)))
-    const prevOp = await this.prevOp(month)
-    const prevUrl = prevOp ? await this.permalink(prevOp) : null
-    const body = opText(data, month, c.cfg, { plotUrl, prevUrl, nextUrl: s.next_url ?? null }, decode(params))
+    const { body, plotUrl, prevOp, prevUrl } = await this.opBody(month, data, params, s)
     this.rendered.op = body
     if (c.variants.length > 1) s.variant = variant
     if (s.op_ts) {
@@ -418,6 +449,39 @@ export class Converger {
     if (s.alert) throw new Error(`digest: ${month}'s state holds a quota alert, which a Worker doesn't converge yet; converge it with the job`)
     await this.save(key, st)
     return st
+  }
+
+  /** The OP's body for ``month`` as a converge renders it: its plot drawn and stored, the previous month's OP linked. */
+  private async opBody(month: string, data: QuotaRows, params: string, s: ThreadState): Promise<{ body: string; plotUrl: string | null; prevOp: string | null; prevUrl: string | null }> {
+    const plotUrl = await this.d.plot(imageRequest(data, month, this.c.cfg, decode(params)))
+    const prevOp = await this.prevOp(month)
+    const prevUrl = prevOp ? await this.permalink(prevOp) : null
+    return { body: opText(data, month, this.c.cfg, { plotUrl, prevUrl, nextUrl: s.next_url ?? null }, decode(params)), plotUrl, prevOp, prevUrl }
+  }
+
+  /** `digest.apply_slack`'s dry run: exactly the selected, already-posted messages of ``month``'s ``variant`` thread as
+   *  they'd render now (under the deps' settings): the OP (``op``: its plot drawn and stored, so a plan's edit names an
+   *  image that's served) and the replies keyed by ``days`` (a `weekly` thread's are its weeks, `wk-<Monday>`). A
+   *  selected key without a posted reply is skipped and logged. Writes nothing. */
+  async selected(month: string, variant: string, op: boolean, days: readonly string[], rows?: QuotaRows | null): Promise<Change[]> {
+    const c = this.c
+    const data = rows === undefined ? await loadMonth(this.d.store, c.root, month, c.cfg.primary!, c.cfg.unit.bytes) : rows
+    if (!data) throw new Error(`digest: no scans for ${month}`)
+    const { params, reply } = withSettings(c, this.d.settings)
+    const s = (await this.load(stateKey(c, this.d.channel, variant, month))).value
+    const out: Change[] = []
+    if (op) {
+      if (!s.op_ts) throw new Error(`digest: ${month} has no OP in ${this.d.channel} yet (converge posts it)`)
+      out.push({ what: 'op', ts: s.op_ts, body: (await this.opBody(month, data, params, s)).body })
+    }
+    const units = new Map(replies(data, c.cfg, { ...reply, triggers: triggersOf(data, this.d.triggers) }, variant).map(u => [u.key, u]))
+    for (const day of [...new Set(days)].sort()) {
+      const u = units.get(day)
+      const have = s.posted?.[day]
+      if (!u || have === undefined) { this.d.log(`digest: ${day}: no posted reply in ${month}'s thread; skipped`); continue }
+      out.push({ what: day, ts: tsOf(have), body: u.body })
+    }
+    return out
   }
 
   // ---- the switch between styles (`digest_switch.converge_thread`) -----------------------------------------------
@@ -528,21 +592,64 @@ export class Converger {
     return { edit, post: units.slice(edit.length), delete: stateReplies(old).filter(([, ts]) => !kept.has(ts) && !reused.has(ts)) }
   }
 
+  /** The thread under ``opTs`` as `conversations.replies` returns it, every page. */
+  async readThread(opTs: string): Promise<ThreadMessage[]> {
+    const msgs: ThreadMessage[] = []
+    let cursor: string | undefined
+    do {
+      const r = await this.d.slack.api('conversations.replies', { channel: this.d.channel, ts: opTs, limit: 200, ...(cursor ? { cursor } : {}) }, { get: true })
+      msgs.push(...((r['messages'] ?? []) as ThreadMessage[]))
+      cursor = (r['response_metadata'] as { next_cursor?: string } | undefined)?.next_cursor || undefined
+    } while (cursor)
+    return msgs
+  }
+
   /** `digest_switch.scan_thread`'s first half: the people's replies a switch would move above its new ones (after the
    *  first reply it deletes, when it posts any: Slack only appends). */
   async scanThread(opTs: string, rs: SwitchReplies): Promise<{ ts: string; user: string | null }[]> {
     if (!rs.post.length) return []
-    const msgs: { ts: string; user?: string; bot_id?: string; subtype?: string }[] = []
-    let cursor: string | undefined
-    do {
-      const r = await this.d.slack.api('conversations.replies', { channel: this.d.channel, ts: opTs, limit: 200, ...(cursor ? { cursor } : {}) }, { get: true })
-      msgs.push(...((r['messages'] ?? []) as typeof msgs))
-      cursor = (r['response_metadata'] as { next_cursor?: string } | undefined)?.next_cursor || undefined
-    } while (cursor)
+    return movedAbove(await this.readThread(opTs), new Set(rs.delete.map(([, ts]) => ts)))
+  }
+
+  /** `digest_switch.switch_plan`: the switch of ``month``'s thread from ``frm`` (live) to ``to``, as its dry run reports
+   *  it and `PUT /api/digest-threads` stores it: the replies edited in place, posted and deleted (`planReplies`); the
+   *  thread read once for the people's replies it would move (`reorder`) and what each deleted reply loses (reactions,
+   *  its own replies, files); with ``search`` (a user token's `search.messages`), the messages linking to each deleted
+   *  reply (`links`; null: not checked). Writes nothing. */
+  async switchPlan(month: string, frm: string, to: string, search: LinkSearch | null, rows?: QuotaRows | null): Promise<SwitchPlan> {
+    const c = this.c
+    const data = rows === undefined ? await loadMonth(this.d.store, c.root, month, c.cfg.primary!, c.cfg.unit.bytes) : rows
+    if (!data) throw new Error(`digest: no scans for ${month}`)
+    const states = await threadStates(this.d.store, c, this.d.channel, month)
+    const old = states.get(frm)?.value
+    if (!old) throw new Error(`digest: ${month} has no ${frm} thread in ${this.d.channel}`)
+    const target = states.get(to)?.value
+    const rs = this.planReplies(data, old, frm, to, target?.switching_from === frm ? target.posted ?? {} : {})
+    const { reply } = withSettings(c, this.d.settings)
+    const oldUnits = new Map(replies(data, c.cfg, { ...reply, triggers: triggersOf(data, this.d.triggers) }, frm).map(u => [u.key, u]))
+    const msgs = old.op_ts ? await this.readThread(old.op_ts) : null
     const gone = new Set(rs.delete.map(([, ts]) => ts))
-    const first = msgs.findIndex(m => gone.has(m.ts))
-    if (first < 0) return []
-    return msgs.slice(first + 1).filter(m => !m.bot_id && (m.subtype === undefined || m.subtype === 'thread_broadcast')).map(m => ({ ts: m.ts, user: m.user ?? null }))
+    const moved = msgs && rs.post.length ? movedAbove(msgs, gone) : []
+    const lost = new Map((msgs ?? []).filter(m => gone.has(m.ts)).map(m => [m.ts, {
+      reactions: (m.reactions ?? []).map(r => ({ name: r.name, count: r.count ?? 1 })), replies: m.reply_count ?? 0, files: m.files?.length ?? 0,
+    }]))
+    const links = async (ts: string): Promise<SwitchPlan['delete'][number]['links']> => {
+      if (!search) return null
+      return (await search(`p${ts.replace('.', '')}`)).map(m => ({ channel: m.channel?.name || m.channel?.id || '', author: m.username || m.user || '', permalink: m.permalink ?? '' }))
+    }
+    const headline = (u: RenderedReply, variant: string): string => (variant === 'sender' ? u.username : u.body.split('\n', 1)[0])
+    const notes = !rs.edit.length && rs.post.length && Object.keys(old.posted ?? {}).length
+      ? [`no reply is edited in place: no ${to} reply's sender matches a ${frm} reply's (Slack can't change a message's sender)`] : []
+    const del: SwitchPlan['delete'] = []
+    for (const [key, ts] of rs.delete) del.push({ key, ts, ...(lost.get(ts) ?? {}), links: await links(ts) })
+    return {
+      digest_switch: SWITCH_PLAN_VERSION, month, channel: this.d.channel, from: frm, to,
+      edit: rs.edit.map(([key, ts, u]) => ({ key, ts, to: u.key, scan: u.scan, was: headline(oldUnits.get(key)!, frm), headline: headline(u, to) })),
+      post: rs.post.map(u => ({ key: u.key, scan: u.scan, headline: headline(u, to) })),
+      delete: del, thread_read: msgs !== null, links_checked: search !== null,
+      reorder: moved.map(m => ({ ts: m.ts, user: m.user ?? '' })), notes,
+      at: this.d.now().toISOString().replace(/\.\d+Z$/, '+00:00'),
+    }
   }
 
   /** `digest_switch._retire`: a retiring state's `stale` replies deleted (only reviewed ones), then the state marked

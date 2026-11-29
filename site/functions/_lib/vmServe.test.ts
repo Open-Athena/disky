@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { fakeVmd, VM_ENV as ON } from './testVmd'
-import type { VmAnswer, VmPins } from './vmAdapter'
+import type { VmAnswer, VmPins, VmSeries } from './vmAdapter'
 import {
   beOf, beOfResponse, BeTrack, pinCookie, pinOf, resetVmd, stampBe, stampKind, VM_OFF_NOTE, vmDiffBody, VMD, type VmdStatus,
-  vmKey, vmReady, vmShare, vmView, vmWhyNot,
+  vmKey, vmReady, vmSeries, vmSeriesWhyNot, vmShare, vmView, vmWhyNot,
 } from './vmServe'
 
 const req = (qs = '', cookie?: string, proto = 'https') => new Request(`${proto}://site.test/api/subtree${qs}`, cookie ? { headers: { cookie } } : {})
@@ -136,6 +136,22 @@ describe('what answered', () => {
     ])
   })
 
+  it('which series `vmd` takes: a path\'s plain series; not a filter\'s match roots or a class scope', () => {
+    expect([
+      vmSeriesWhyNot({ primary: true }),
+      vmSeriesWhyNot({ primary: false, store: 'meta', classes: new Set(['1']) }),
+      vmSeriesWhyNot({ primary: true, owner: 'owned', paths: true }),
+      vmSeriesWhyNot({ primary: true, paths: true }),
+      vmSeriesWhyNot({ primary: true, classes: new Set(['1']) }),
+    ]).toEqual([
+      null,
+      { why: 'store \'meta\' has no vmd tenant', outside: true },
+      { why: 'owner scope (lens, o, by): vmd doesn\'t fold the live ledger yet (specs/vm-mode.md 2.1)' },
+      { why: 'match roots (paths=): vmd\'s series sums one path' },
+      { why: 'class scope (cl=): vmd has no class-scoped series yet (specs/vm-mode.md 4.5)' },
+    ])
+  })
+
   it('the middleware stamps the map answers no route did', () => {
     const at = (path: string, cookie?: string) => new Request(`https://site.test${path}`, cookie ? { headers: { cookie } } : {})
     const s = (r: Response) => [r.headers.get('server-timing'), r.headers.get('x-disky-be-note')]
@@ -147,7 +163,7 @@ describe('what answered', () => {
       s(stampKind(new Response('{}'), at('/api/largest', 'disky_be=vm'), ON)),
       s(stampKind(new Response('{}'), at('/api/series', 'disky_be=vm'), {})),
     ]).toEqual([
-      ['be;desc="idx-fallback"', 'size over time: vmd has no series yet'],
+      ['be;desc="idx-fallback"', 'answered by the index reader before the backend choice'],
       ['be;desc="idx-fallback"', 'search summary: vmd has no name summary yet'],
       ['be;desc="idx"', null],
       ['be;desc="vm"', null],
@@ -239,7 +255,7 @@ describe('the vmd client', () => {
     let reply: { status: number; body: unknown } = { status: 400, body: { error: 'bad-request', message: 'class 5: this store\'s classes are 1, 2, 3, 4' } }
     const { views: bodies } = fakeVmd({ view: () => reply })
     expect(await vmView(ON, { ...VIEW, classes: new Set(['5']) }, PINS)).toEqual({ why: 'vmd 400: bad-request: class 5: this store\'s classes are 1, 2, 3, 4' })
-    expect(bodies).toEqual([{ pins: PINS, scan: VIEW.date, path: '', classes: [5], cell: { share_log2: 10, atten_log2: 1 }, deadline_ms: VMD.deadlineMs }])
+    expect(bodies).toEqual([{ pins: PINS, scan: VIEW.date, path: '', classes: [5], cell: { share_log2: 10, atten_log2: 1, max_nodes: VMD.maxNodes }, deadline_ms: VMD.deadlineMs }])
     reply = { status: 503, body: { error: 'loading', message: 'a new pack is loading' } }
     expect(await vmView(ON, VIEW, PINS)).toEqual({ why: 'vmd 503: loading: a new pack is loading' })
     expect(await vmView(ON, { ...VIEW, atten: 3 }, PINS)).toEqual({ why: 'atten 3: VM mode takes a power of 2' })
@@ -247,16 +263,45 @@ describe('the vmd client', () => {
     expect(await vmView(ON, VIEW, PINS)).toEqual({ why: 'vmd: the reply\'s signature isn\'t the tenant key\'s' })
   })
 
+  it('a view\'s bytes on the wire are its reply\'s `content-length`, when it has one', async () => {
+    fakeVmd({ view: () => ({ status: 200, body: answer(PINS) }), wireBytes: 1234 })
+    expect(await vmView(ON, VIEW, PINS)).toEqual({ answer: answer(PINS), bytes: 1234 })
+    fakeVmd({ view: () => ({ status: 200, body: answer(PINS) }) })
+    expect(await vmView(ON, VIEW, PINS)).toEqual({ answer: answer(PINS) })
+  })
+
+  it('asks a series at the pins (a `409 pins` once more at vmd\'s); an answer naming other scans is a reason', async () => {
+    const series = (pins: VmPins, scans: string[]): VmSeries => ({
+      v: 1, tenant: 't1', pins, path: 'bk', scans, bytes: scans.map(() => 10), objects: scans.map(() => 1), timing: { pass_ms: 1, total_ms: 1.2, rows: 2, shards: 1 },
+    })
+    let scans = ['2026-11-01T0000', '2026-11-02T0000']
+    const { calls, series: asked } = fakeVmd({
+      status: () => hot(),
+      series: b => ((b.pins as VmPins).manifest === NEW.manifest ? { status: 200, body: series(NEW, scans) } : { status: 409, body: { error: 'pins', message: 'the loaded pack\'s pins differ', have: NEW } }),
+    })
+    const o = { path: 'bk/', scans: ['2026-11-01T0000', '2026-11-02T0000'] }
+    expect(await vmSeries(ON, o, PINS)).toEqual({ answer: series(NEW, o.scans) })
+    expect(asked).toEqual([
+      { pins: PINS, path: 'bk', scans: o.scans, deadline_ms: VMD.deadlineMs },
+      { pins: NEW, path: 'bk', scans: o.scans, deadline_ms: VMD.deadlineMs },
+    ])
+    expect(await vmSeries(ON, { path: '', scans: o.scans, roots: true }, NEW)).toEqual({ answer: series(NEW, o.scans) })
+    expect(asked[2]).toEqual({ pins: NEW, path: '', scans: o.scans, roots: true, deadline_ms: VMD.deadlineMs })
+    scans = ['2026-11-01T0000']
+    expect(await vmSeries(ON, o, NEW)).toEqual({ why: 'vmd\'s series names other scans than asked' })
+    expect(calls).toEqual(['POST /v1/series', 'POST /v1/series', 'POST /v1/series', 'POST /v1/series'])
+  })
+
   it('a member read asks under the composite\'s floor', async () => {
     const { views: bodies } = fakeVmd({ view: () => ({ status: 200, body: answer(PINS) }) })
     await vmView(ON, { ...VIEW, floorBytes: 1000.5 }, PINS)
-    expect(bodies).toEqual([{ pins: PINS, scan: VIEW.date, path: '', cell: { atten_log2: 1, floor_bytes: 1001, depth: 11 }, deadline_ms: VMD.deadlineMs }])
+    expect(bodies).toEqual([{ pins: PINS, scan: VIEW.date, path: '', cell: { atten_log2: 1, floor_bytes: 1001, depth: 11, max_nodes: VMD.maxNodes }, deadline_ms: VMD.deadlineMs }])
   })
 })
 
 describe('caching and bodies', () => {
   it('a `vm` key is the index reader\'s plus the backend and the pins', () => {
-    expect(vmKey(new Request('https://subtree.cache/v14/d/?w=1&head=0'), PINS).url).toEqual('https://subtree.cache/v14/d/?w=1&head=0&be=vm&vv=3&vp=g1%2Fm1.json')
+    expect(vmKey(new Request('https://subtree.cache/v14/d/?w=1&head=0'), PINS).url).toEqual('https://subtree.cache/v14/d/?w=1&head=0&be=vm&vv=5&vp=g1%2Fm1.json')
   })
 
   it('a diff body: rows cut as the index reader\'s, none for a summary', () => {
@@ -283,6 +328,11 @@ describe('caching and bodies', () => {
     })
     expect(vmDiffBody(a, { from: 'a', to: 'b', path: 'bk', top: 500, summary: true })).toEqual({
       prev: 'a', curr: 'b', path: 'bk', rows: [], ...totals, expansions: 0, truncated: false, threshold: 19, ...meta,
+    })
+    // Capped (`VMD.maxNodes`): the threshold is the tighter rule's (300 B / 2^3), and the body says so.
+    const capped: VmAnswer = { ...a, cell: { share_log2: 3, atten_log2: 1, depth: 5, max_nodes: VMD.maxNodes }, capped: true }
+    expect(vmDiffBody(capped, { from: 'a', to: 'b', path: 'bk', top: 500, summary: true })).toEqual({
+      prev: 'a', curr: 'b', path: 'bk', rows: [], ...totals, expansions: 0, truncated: false, threshold: 38, ...meta, vm: { ...meta.vm, capped: true },
     })
   })
 })
