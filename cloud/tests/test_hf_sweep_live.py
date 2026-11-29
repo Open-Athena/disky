@@ -37,9 +37,12 @@ def fixtures():
     api = HfApi(token=TOKEN)
     name = f"disky-sweep-test-{time.strftime('%Y%m%d-%H%M%S')}"
     repo, bucket = f"{NS}/{name}", f"{NS}/{name}"
-    api.create_repo(repo, private=True)
-    api.create_bucket(bucket, private=True)
+    made = []
     try:
+        api.create_repo(repo, private=True)
+        made.append(lambda: api.delete_repo(repo))
+        api.create_bucket(bucket, private=True)
+        made.append(lambda: api.delete_bucket(bucket))
         up = lambda data, path, rev="main": api.upload_file(path_or_fileobj=data, path_in_repo=path, repo_id=repo, revision=rev)
         up(blob("A"), "a.bin")
         up(blob("B"), "b.bin")
@@ -53,8 +56,8 @@ def fixtures():
         api.batch_bucket_files(bucket, add=[(blob("X"), "x.bin"), (blob("Y"), "y.bin")])
         yield name
     finally:
-        api.delete_repo(repo)
-        api.delete_bucket(bucket)
+        for undo in reversed(made):
+            undo()
 
 
 def cli_run(run_dir, reviewed, *args) -> dict:
@@ -120,4 +123,4 @@ def test_live_dry_run_then_execute(fixtures, tmp_path):
     assert (
         sorted(new_main), set(after.refs(unit)) - {"main"}, main["a.bin"] in stored, step2["d.bin"] in stored,
         sorted(after.bucket_versions(name, ["x.bin", "y.bin"])),
-    ) == (["b.bin", "keep.bin"], {"step-1"}, True, False, ["y.bin"])
+    ) == ([".gitattributes", "b.bin", "keep.bin"], {"step-1"}, True, False, ["y.bin"])  # `.gitattributes`: every new repo has it

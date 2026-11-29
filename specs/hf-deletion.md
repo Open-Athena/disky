@@ -1,6 +1,6 @@
 # hf deletion: staged deletes on the Hub, dispatched by an admin
 
-**Status:** proposed 2026-11-27 (Ryan: "a hf deletion executor is worth building … It should not try to execute automatically"). Go on the plan (Ryan, 2026-11-28): phase 1 (staging, dev first), then phase 2 (the executor, against a test namespace), then phase 0 (the store's object versions). Phase 1 built, on the dev stack; phase 0 done (2026-11-29); phase 2 built (review source, run summary), its live test waiting on the test token.
+**Status:** proposed 2026-11-27 (Ryan: "a hf deletion executor is worth building … It should not try to execute automatically"). Go on the plan (Ryan, 2026-11-28): phase 1 (staging, dev first), then phase 2 (the executor, against a test namespace), then phase 0 (the store's object versions). Phase 1 built, on the dev stack; phase 0 done (2026-11-29); phase 2 built (review source, run summary) and its live test passing against the test namespace (2026-11-29).
 
 Order of work: 1 → 2 → 0 → 3 → 4. Phase 1 is config plus a shared refusal rule; phase 2 is built and tested against a namespace of our own before anything touches the org; phase 0 is a store migration whose pointer move is proposed separately (a store change: dev first, benchmarked).
 
@@ -66,6 +66,8 @@ As built (2026-11-28):
 
 The executor is built and its real runs rehearsed against Ryan's own Hugging Face user namespace (his OA account; Ryan, 2026-11-28), never the org, until phase 4:
 - A fine-grained token with write on his user's repos only and no org permissions (Ryan mints it; `HF_TEST_TOKEN` in the worktree's `.envrc`). Before any use, `whoami-v2` must list that user as the token's only entity, values never printed.
+- As minted (2026-11-29): `disky-sweep-test`, one permission, `repo.contribute.write` ("Create repos and read/write/manage repos created by this token"): it can't read or write any repo it didn't create, and it covers the Storage Buckets it creates too. `check-token` passes (scoped to the user alone, no global permissions).
+- The live test (`test_hf_sweep_live.py`, 2026-11-29): a repo (main + `step-1` / `step-2`, a shared LFS object, an old version) and a bucket, `hf-sweep run` dry then `-x` on a site-shaped `plan.json`. Both summaries are as expected, the dry run wrote nothing, and after the real run main's tree is `.gitattributes`, `b.bin`, `keep.bin`, `step-2` is gone, `a.bin`'s object stays (held by `step-1`), `d.bin`'s is purged, the bucket keeps `y.bin` only. Fixtures deleted after; nothing left behind. Not exercised: a stale `parentCommit` (the Open question below).
 - The executor takes its namespace as an argument and refuses any path outside it.
 - Fixtures there: a bucket with a few files; a model repo with two branches sharing one LFS file and a second LFS file only one branch holds; old LFS versions on `main`.
 - No hf.rbw.sh demo for this: the tests need the namespace, not a deployment. At most a scratch scan of it (`hf-scratch.yml`'s shape over `hf://<user>`) to drive list → stage → plan → execute end to end.
