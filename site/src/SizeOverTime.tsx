@@ -509,7 +509,7 @@ export function SizeOverTime({ scans, times, fmt = fmtScan, prefix, user, pool, 
         </>}>
           <span className="info" aria-label="about this chart" tabIndex={0}>ⓘ</span>
         </Tooltip>
-        <XRangeControls domain={xDomain} set={setXDomain} fit={fitTarget ? {
+        <XRangeControls domain={xDomain} set={setXDomain} shown={{ n: total.length, of: fullTotal.length, unit: 'scans' }} fit={fitTarget ? {
           onClick: fitWin, label: 'zoom to the diff window',
           description: 'Zoom to the diff window (with a scan of context each side); the strip under the chart shows where it sits',
         } : undefined} />
@@ -621,7 +621,9 @@ export function SizeOverTime({ scans, times, fmt = fmtScan, prefix, user, pool, 
         {seriesQ.isPlaceholderData && <Busy label="loading series…" />}
         </div>
       ) : (
-        <SeriesEmpty err={refused ?? (seriesQ.isError ? seriesQ.error : undefined)} loading={seriesQ.isLoading} onRetry={() => void seriesQ.refetch()} />
+        // Loading too while the last path's series stands in for this one's (`keepPreviousData`): a drill from a path
+        // with one scan would otherwise say this path has fewer than two until its own series lands
+        <SeriesEmpty err={refused ?? (seriesQ.isError ? seriesQ.error : undefined)} loading={seriesQ.isLoading || seriesQ.isPlaceholderData} onRetry={() => void seriesQ.refetch()} />
       )}
       {gaps.note && !tooMany && <p className="gap-note">{gaps.note}</p>}
       {/* A union's points before some member's first scan: partial totals, named — never a zero for it. */}

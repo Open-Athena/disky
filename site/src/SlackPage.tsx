@@ -316,9 +316,16 @@ function ThreadStyle({ b }: { b: PreviewBundle }) {
   const row = useQuery({ queryKey: key, queryFn: () => getJson<{ thread: Thread | null }>(`/api/digest-threads?channel=${b.channel}&month=${b.month}`) })
   const pre = useRun(preview)
   const done = useRun(real)
+  // A preview the site does itself (`DIGEST_CFN = "1"`) comes back with its Slack job, which the page steps until done.
   const dry = useMutation({
-    mutationFn: () => send<{ run: Run }>('/api/digest-reapply', 'POST', { month: b.month, channel: b.channel, target: 'thread', dry_run: true, variant: to }),
-    onSuccess: ({ run }) => { setPreview(run.job_id); setReal(null) },
+    mutationFn: async () => {
+      const res = await send<{ run: Run; job?: SlackJob }>('/api/digest-reapply', 'POST', { month: b.month, channel: b.channel, target: 'thread', dry_run: true, variant: to })
+      setPreview(res.run.job_id)
+      setReal(null)
+      if (res.job) await driveJob(async () => res.job!, () => qc.invalidateQueries({ queryKey: ['digest-reapply', res.run.job_id] }))
+      return res
+    },
+    onSuccess: ({ run }) => { qc.invalidateQueries({ queryKey: ['digest-reapply', run.job_id] }) },
   })
   const plan = pre.data?.status === 'SUCCEEDED' ? pre.data.switch : null
   const edits = plan?.edit ?? []
@@ -449,16 +456,23 @@ function Reapply({ b, form }: { b: PreviewBundle; form: Form }) {
     refetchInterval: q => (q.state.data && DONE.includes(q.state.data.status ?? '') ? false : 5000),
   })
   const go = useMutation({
-    mutationFn: (dry: boolean) => send<{ run: Run }>('/api/digest-reapply', 'POST', {
-      month: b.month, channel, target, dry_run: dry, ...(underForm ? { params: form.params, quota_marks: form.quota_marks } : {}),
-    }),
-    onSuccess: ({ run }) => { setJob(run.job_id); qc.invalidateQueries({ queryKey: ['digest-reapply'] }) },
+    // A dry run the site does itself (`DIGEST_CFN = "1"`) comes back with its Slack job, which the page steps until done.
+    mutationFn: async (dry: boolean) => {
+      const res = await send<{ run: Run; job?: SlackJob }>('/api/digest-reapply', 'POST', {
+        month: b.month, channel, target, dry_run: dry, ...(underForm ? { params: form.params, quota_marks: form.quota_marks } : {}),
+      })
+      setJob(res.run.job_id)
+      qc.invalidateQueries({ queryKey: ['digest-reapply'] })
+      if (res.job) await driveJob(async () => res.job!, () => qc.invalidateQueries({ queryKey: ['digest-reapply', res.run.job_id] }))
+      return res
+    },
+    onSuccess: ({ run }) => { qc.invalidateQueries({ queryKey: ['digest-reapply', run.job_id] }) },
   })
   const days = { min: `${b.month}-01`, max: `${b.month}-31` }
   return (
     <section className="slack-act">
       <h2>Re-apply</h2>
-      <p className="dim">Re-renders exactly the chosen messages of {b.month}'s thread (no new replies, no alert) as a Batch job (~2 min), then lists them for review below: pick the edits to apply, each re-checked against the message first. A whole-thread run converges as the cron does.</p>
+      <p className="dim">Re-renders exactly the chosen messages of {b.month}'s thread (no new replies, no alert) (a dry run in the site where it converges the digest, else a Batch job, ~2 min), then lists them for review below: pick the edits to apply, each re-checked against the message first. A whole-thread run converges as the cron does.</p>
       <div className="slack-controls">
         <label>channel <input className="wide" value={channel} onChange={e => setChannel(e.target.value.trim())} /></label>
         <label>what <select value={kind} onChange={e => setKind(e.target.value as typeof kind)}>
@@ -548,7 +562,7 @@ function Bundle({ b, cands, setCands }: { b: PreviewBundle; cands: string[]; set
   </>
 }
 
-interface AuditLine { what: string; ts: string; same: boolean; live?: string; want?: string }
+interface AuditLine { what: string; ts: string; same: 'same' | 'slugs' | 'differs'; live?: string; want?: string }
 interface SlackJob {
   id: string; kind: string; key: string; args: { month: string; current: boolean }; state: string; shadow: boolean; done: boolean
   report: { month: string; variant: string; op_ts?: string | null; audit?: AuditLine[]; writes?: { method: string; ts: string | null; text?: string }[]; create_only_refused?: boolean | null } | null
@@ -589,12 +603,13 @@ function SlackJobs() {
       <p className="dim">The digest converged by the site itself, a step at a time. A <b>shadow</b> (the dev stack) writes nothing: it renders the thread and compares each message with Slack's copy, the gate for moving a deployment's converge into the site.</p>
       {jobs.data.jobs.map(j => {
         const audit = j.report?.audit ?? []
-        const bad = audit.filter(a => !a.same)
+        const bad = audit.filter(a => a.same === 'differs')
+        const slugs = audit.filter(a => a.same === 'slugs').length
         return (
           <details key={j.id} open={!j.done || bad.length > 0}>
             <summary>
               {j.args.month} · {j.shadow ? 'shadow' : 'live'} · <b className={j.state === 'failed' ? 'err' : undefined}>{j.state}</b> · {j.steps} step{j.steps === 1 ? '' : 's'}, {j.calls} Slack calls · {new Date(j.updated_at).toISOString().slice(0, 16).replace('T', ' ')}Z
-              {j.shadow && j.state === 'done' && <> · {audit.length - bad.length}/{audit.length} as rendered</>}
+              {j.shadow && j.state === 'done' && <> · {audit.length - bad.length}/{audit.length} as rendered{slugs ? ` (${slugs} up to their links' slug forms)` : ''}</>}
               {!j.done && <> <button disabled={step.isPending} onClick={e => { e.preventDefault(); step.mutate(j.id) }}>resume</button></>}
             </summary>
             {j.error && <p className={j.state === 'failed' ? 'err' : 'dim'}>{j.error}</p>}

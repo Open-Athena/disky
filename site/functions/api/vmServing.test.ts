@@ -1,12 +1,14 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Env } from '../_lib/auth'
+import { classKey } from '../_lib/scope'
 import { sqliteD1 } from '../_lib/testD1'
-import { type D1Variant, readJson, seedGeneration } from '../_lib/testStore'
-import { A as UA, C as UC, unionDeployment } from '../_lib/testUnion'
-import { fakeVmd, type FakeVmd, VM_ENV } from '../_lib/testVmd'
+import { type D1Variant, fixtureR2, readJson, seedGeneration } from '../_lib/testStore'
+import { A as UA, C as UC, unionDeployment, Z as UZ } from '../_lib/testUnion'
+import { deltaAnswer, fakeVmd, type FakeVmd, seriesOver, type Sides, sidesAt, VM_ENV } from '../_lib/testVmd'
 import { subtreeBody, type VmAnswer, type VmPins } from '../_lib/vmAdapter'
 import { beOfResponse, resetVmd, VM_NODE_NOTE, VM_OFF_NOTE, vmDiffBody, VMD, type VmdStatus, vmMeta } from '../_lib/vmServe'
 import { onRequestGet as diff } from './diff'
+import { onRequestGet as series } from './series'
 import { onRequestGet as subtree } from './subtree'
 
 vi.mock('@rdub/file-tree/stores/s3', async () => ({ S3Store: (await import('../_lib/testStore')).S3Store }))
@@ -14,6 +16,7 @@ vi.mock('@rdub/file-tree/stores/s3', async () => ({ S3Store: (await import('../_
 // VM mode beside the indexes (specs/vm-pilot.md step 4) through the routes, over `fixtures/v2-diff/`'s two scans of
 // bucket `bk` and a fake `vmd` (`testVmd.ts`): a session pinned `vm` is answered by `vmd` and says so; an `idx` one by
 // the index reader, never from a `vm` answer's cache entry; a `vm` session `vmd` can't answer falls back, saying why.
+// A series from `vmd` is the index reader's body, byte for byte.
 
 const A = '2026-09-28T0001'
 const B = '2026-09-29T0001'
@@ -74,13 +77,28 @@ describe('/api/subtree', () => {
     expect(vmd.calls).toEqual([])
 
     expect(await read(await get(subtree, MAP, { cookie: 'disky_be=vm' }))).toEqual({ status: 200, be: 'vm', note: VM_NODE_NOTE, body: MAP_VM })
-    expect(vmd.views).toEqual([{ pins: PINS, scan: A, path: '', cell: { share_log2: 17, atten_log2: 1 }, deadline_ms: VMD.deadlineMs }])
+    expect(vmd.views).toEqual([{ pins: PINS, scan: A, path: '', cell: { share_log2: 17, atten_log2: 1, max_nodes: VMD.maxNodes }, deadline_ms: VMD.deadlineMs }])
 
     // Each session again, both answers now in the cache: the `idx` session still gets the index reader's, and the `vm`
     // one `vmd`'s from its own entry (no second view).
     expect(await read(await get(subtree, MAP))).toEqual({ ...plain, be: 'idx' })
     expect(await read(await get(subtree, `${MAP}&be=vm`))).toEqual({ status: 200, be: 'vm', note: VM_NODE_NOTE, body: MAP_VM })
     expect(vmd.calls).toEqual(['GET /v1/status', 'POST /v1/view'])
+  })
+
+  it('`Server-Timing` carries the bytes vmd\'s reply took on the wire, when it says', async () => {
+    const bytes = (r: Response) => (r.headers.get('server-timing') ?? '').split(/,\s*/).filter(e => e.startsWith('vmd-bytes;'))
+    vmd = fakeVmd({ status: () => HOT, view: () => ({ status: 200, body: VIEW }), wireBytes: 5120 })
+    expect(bytes(await get(subtree, MAP, { cookie: 'disky_be=vm' }))).toEqual(['vmd-bytes;dur=5120'])
+    resetVmd()
+    kv.clear()
+    // A large reply the tunnel re-chunked: no `content-length`, `vmd`'s `x-disky-bytes`.
+    vmd = fakeVmd({ status: () => HOT, view: () => ({ status: 200, body: VIEW }), sentBytes: 40960 })
+    expect(bytes(await get(subtree, MAP, { cookie: 'disky_be=vm' }))).toEqual(['vmd-bytes;dur=40960'])
+    resetVmd()
+    kv.clear()
+    vmd = fakeVmd({ status: () => HOT, view: () => ({ status: 200, body: VIEW }) })
+    expect(bytes(await get(subtree, MAP, { cookie: 'disky_be=vm' }))).toEqual([])
   })
 
   it('a `vm` session vmd can\'t answer falls back, saying why', async () => {
@@ -103,11 +121,11 @@ describe('/api/diff', () => {
   const D = `from=${A}&to=${B}&path=bk&w=1280&h=768&dm=max`
 
   it('a `vm` session\'s diff and its summary come from vmd', async () => {
-    expect(await read(await get(diff, D, { cookie: 'disky_be=vm' }))).toEqual({ status: 200, be: 'vm', body: vmDiffBody(DIFF, { from: A, to: B, path: 'bk', top: 500, summary: false }) })
-    expect(await read(await get(diff, `${D}&summary=1`, { cookie: 'disky_be=vm' }))).toEqual({ status: 200, be: 'vm', body: vmDiffBody(DIFF, { from: A, to: B, path: 'bk', top: 500, summary: true }) })
+    expect(await read(await get(diff, D, { cookie: 'disky_be=vm' }))).toEqual({ status: 200, be: 'vm', body: await vmDiffBody(DIFF, { from: A, to: B, path: 'bk', top: 500, summary: false }) })
+    expect(await read(await get(diff, `${D}&summary=1`, { cookie: 'disky_be=vm' }))).toEqual({ status: 200, be: 'vm', body: await vmDiffBody(DIFF, { from: A, to: B, path: 'bk', top: 500, summary: true }) })
     expect(vmd.views).toEqual([
-      { pins: PINS, from: A, to: B, path: 'bk', cell: { share_log2: 17, atten_log2: 1 }, deadline_ms: VMD.deadlineMs },
-      { pins: PINS, from: A, to: B, path: 'bk', cell: { share_log2: 17, atten_log2: 1, depth: 1 }, deadline_ms: VMD.deadlineMs },
+      { pins: PINS, from: A, to: B, path: 'bk', cell: { share_log2: 17, atten_log2: 1, max_nodes: VMD.maxNodes }, deadline_ms: VMD.deadlineMs },
+      { pins: PINS, from: A, to: B, path: 'bk', cell: { share_log2: 17, atten_log2: 1, depth: 1, max_nodes: VMD.maxNodes }, deadline_ms: VMD.deadlineMs },
     ])
   })
 
@@ -116,6 +134,44 @@ describe('/api/diff', () => {
     expect([plain.status, (plain.body.rows as unknown[]).length > 0]).toEqual([200, true])
     await get(diff, D, { cookie: 'disky_be=vm' })
     expect(await read(await get(diff, D))).toEqual({ ...plain, be: 'idx' })
+  })
+})
+
+describe('/api/diff, the Δ map (`dm=delta`) where the index reader answers it by descent', () => {
+  // The interval store's `g2` (the descent's fixture), `DIFF_DESCENT` on: a `vm` session's Δ map is `vmd`'s (the fake
+  // draws it by the rule's reference, `deltaAnswer`), never the index reader's.
+  const [F, T] = ['2026-09-30T0008', '2026-09-30T0009']
+  const IV_PINS: VmPins = { gen: 'g2', manifest: 'm.json' }
+  let iv: Env
+  let sides: [Sides, Sides]
+  beforeAll(async () => {
+    iv = { ...base, PATH_STORE: 'intervals', INTERVAL_STORE_GEN: 'g2', INDEX_R2: fixtureR2('iv'), DIFF_DESCENT: '1' } as Env
+    sides = [await sidesAt(iv, F), await sidesAt(iv, T)]
+  })
+  const at = (qs: string, cookie?: string, env?: Env) =>
+    diff({ request: new Request(`http://localhost/api/diff?${qs}`, cookie ? { headers: { cookie } } : {}), env: { ...(env ?? iv), CACHE_KV: envOf(true).CACHE_KV, ...VM_ENV } })
+  const Q = `from=${F}&to=${T}&path=bk&w=128&h=128&minArea=16`
+  // 128 · 128 / 16 = 2^10: the share is the descent's floor exactly.
+  const CELL = { share_log2: 10, atten_log2: 1, max_nodes: VMD.maxNodes, measure: 'delta' as const }
+
+  it('a `vm` session\'s Δ map and its first paint are vmd\'s delta rule, drawn as the descent\'s rows', async () => {
+    vmd = fakeVmd({ status: () => ({ ...HOT, current: { ...HOT.current!, pins: IV_PINS, newest: T } }), view: b => ({ status: 200, body: deltaAnswer(...sides, b as Parameters<typeof deltaAnswer>[2]) }) })
+    const want = async (depth?: number) =>
+      vmDiffBody(deltaAnswer(...sides, { pins: IV_PINS, from: F, to: T, path: 'bk', cell: { ...CELL, ...(depth ? { depth } : {}) } }), { from: F, to: T, path: 'bk', top: 500, summary: false, ...(depth ? { depth } : {}) })
+    expect(await read(await at(`${Q}&dm=delta`, 'disky_be=vm'))).toEqual({ status: 200, be: 'vm', body: await want() })
+    expect(await read(await at(`${Q}&dm=delta&depth=1`, 'disky_be=vm'))).toEqual({ status: 200, be: 'vm', body: await want(1) })
+    expect(vmd.views).toEqual([
+      { pins: IV_PINS, from: F, to: T, path: 'bk', cell: CELL, deadline_ms: VMD.deadlineMs },
+      { pins: IV_PINS, from: F, to: T, path: 'bk', cell: { ...CELL, depth: 1 }, deadline_ms: VMD.deadlineMs },
+    ])
+  })
+
+  it('a plain diff (`dm=max`), or a Δ map the index reader draws by its walk (`DIFF_DESCENT` off), asks vmd\'s plain rule', async () => {
+    vmd = fakeVmd({ status: () => ({ ...HOT, current: { ...HOT.current!, pins: IV_PINS, newest: T } }), view: () => ({ status: 503, body: { error: 'loading', message: 'test' } }) })
+    await at(`${Q}&dm=max`, 'disky_be=vm')
+    await at(`${Q}&dm=delta`, 'disky_be=vm', { ...iv, DIFF_DESCENT: undefined } as unknown as Env)
+    const plain = { pins: IV_PINS, from: F, to: T, path: 'bk', cell: { share_log2: 10, atten_log2: 1, max_nodes: VMD.maxNodes }, deadline_ms: VMD.deadlineMs }
+    expect(vmd.views).toEqual([plain, plain])
   })
 })
 
@@ -129,6 +185,70 @@ describe('a union root', () => {
     const total = (plain.body.tree as { bytes: number }).bytes
     const r = await read(await at('disky_be=vm'))
     expect([r.status, r.be, r.note]).toEqual([200, 'vm', `${VM_NODE_NOTE}; store 'meta' has no vmd tenant`])
-    expect(vmd.views).toEqual([{ pins: PINS, scan: UA, path: '', cell: { atten_log2: 1, floor_bytes: Math.ceil(total * 12 / (1280 * 768)), depth: 18 }, deadline_ms: VMD.deadlineMs }])
+    expect(vmd.views).toEqual([{ pins: PINS, scan: UA, path: '', cell: { atten_log2: 1, floor_bytes: Math.ceil(total * 12 / (1280 * 768)), depth: 18, max_nodes: VMD.maxNodes }, deadline_ms: VMD.deadlineMs }])
+  })
+})
+
+describe('/api/series', () => {
+  const MiB = 1 << 20
+  // The fixture's objects (`fixtures/gen.py` `DIFF_ROWS`): what `vmd`'s pack would hold of the two scans.
+  const OBJECTS: Record<string, [string, number][]> = {
+    [A]: [['del/x/p/1', 256], ['del/x/p/2', 256], ['del/x/q/1', 256], ['del/y', 128], ['shrink/a', 100], ['shrink/b', 100], ['keep/k', 300], ['deep/d1/big', 400], ['deep/d1/stay', 200], ['tiny/t', 1]].map(([k, m]) => [`bk/${k}`, (m as number) * MiB]),
+    [B]: [['shrink/a', 8], ['keep/k', 300], ['deep/d1/stay', 200], ['new1', 64], ['tiny/t', 1]].map(([k, m]) => [`bk/${k}`, (m as number) * MiB]),
+  }
+  const text = async (r: Response) => ({ status: r.status, ...beOfResponse(r), text: await r.text() })
+  const asked = (path: string, roots = false) => ({ pins: PINS, path, scans: [A, B], ...(roots ? { roots: true } : {}), deadline_ms: VMD.deadlineMs })
+  beforeEach(() => {
+    vmd = fakeVmd({ status: () => HOT, series: seriesOver(OBJECTS, PINS) })
+  })
+
+  it('a `vm` session\'s series is vmd\'s, its body the index reader\'s byte for byte', async () => {
+    const cases: [string, boolean][] = [['bk', false], ['bk/del', false], ['bk/shrink/a', false], ['bk/deep/d1', false], ['bk/nope', false], ['', false], ['', true]]
+    for (const [path, roots] of cases) {
+      const qs = `path=${encodeURIComponent(path)}${roots ? '&split=roots' : ''}`
+      const idx = await text(await get(series, qs, { vm: false }))
+      expect([qs, idx.status, idx.be, idx.note]).toEqual([qs, 200, undefined, undefined])
+      expect([qs, await text(await get(series, qs, { cookie: 'disky_be=vm' }))]).toEqual([qs, { status: 200, be: 'vm', text: idx.text }])
+    }
+    expect(vmd.series).toEqual(cases.map(([path, roots]) => asked(path, roots)))
+    // What the cases read, spelled out: `bk/del` is gone at B (no point there), the roots' one bucket.
+    const body = async (qs: string) => JSON.parse((await text(await get(series, qs, { cookie: 'disky_be=vm' }))).text) as unknown
+    expect(await body('path=bk%2Fdel')).toEqual({ path: 'bk/del', points: [{ date: A, bytes: 896 * MiB, objects: 4 }] })
+    expect(await body('path=&split=roots')).toEqual({
+      path: '',
+      points: [{ date: A, bytes: 1997 * MiB, objects: 10 }, { date: B, bytes: 573 * MiB, objects: 5 }],
+      roots: [{ path: 'bk', points: [{ date: A, bytes: 1997 * MiB, objects: 10 }, { date: B, bytes: 573 * MiB, objects: 5 }] }],
+    })
+  })
+
+  it('kept under the pack\'s pins: the next `vm` read is the cache\'s, an `idx` session never reads it', async () => {
+    const idx = await text(await get(series, 'path=bk', { vm: false }))
+    expect(await text(await get(series, 'path=bk', { cookie: 'disky_be=vm' }))).toEqual({ status: 200, be: 'vm', text: idx.text })
+    expect(await text(await get(series, 'path=bk&be=vm'))).toEqual({ status: 200, be: 'vm', text: idx.text })
+    expect(await text(await get(series, 'path=bk'))).toEqual({ ...idx, be: 'idx' })
+    expect(vmd.calls).toEqual(['GET /v1/status', 'POST /v1/series'])
+  })
+
+  it('a scope vmd\'s series doesn\'t take, a pack without the scans, or vmd down: the index reader\'s, saying why', async () => {
+    const at = async (qs: string, note: string) => {
+      const idx = await text(await get(series, qs, { vm: false }))
+      expect([qs, await text(await get(series, qs, { cookie: 'disky_be=vm' }))]).toEqual([qs, { ...idx, be: 'idx-fallback', note }])
+    }
+    // class 1 is every deployment's (its letter is the branch's: `s` on cloud, `p` on hf)
+    await at(`path=bk&cl=${classKey(new Set(['1'] as const))}`, 'class scope (cl=): vmd has no class-scoped series yet (specs/vm-mode.md 4.5)')
+    expect(vmd.calls).toEqual([])
+    vmd = fakeVmd({ status: () => HOT, series: seriesOver({ [B]: OBJECTS[B] }, PINS) })
+    await at('path=bk/keep', `vmd 400: bad-request: no scan ${A}`)
+    resetVmd()
+    VMD.fetch = async () => { throw new Error('connect refused') }
+    await at('path=bk/tiny', 'vmd unreachable: connect refused')
+  })
+
+  it('a union root: the primary\'s series from vmd, the store without a tenant\'s from the index reader', async () => {
+    const env = { ...(await unionDeployment())(), CACHE_KV: envOf(true).CACHE_KV, ...VM_ENV }
+    vmd = fakeVmd({ status: () => ({ ...HOT, current: { ...HOT.current!, newest: UC } }), series: seriesOver({ [UZ]: [], [UA]: [], [UC]: [] }, PINS) })
+    const r = await text(await series({ request: new Request('http://localhost/api/series?path=', { headers: { cookie: 'disky_be=vm' } }), env }))
+    expect([r.status, r.be, r.note]).toEqual([200, 'vm', 'store \'meta\' has no vmd tenant'])
+    expect(vmd.series).toEqual([{ pins: PINS, path: '', scans: [UZ, UA, UC], deadline_ms: VMD.deadlineMs }])
   })
 })
