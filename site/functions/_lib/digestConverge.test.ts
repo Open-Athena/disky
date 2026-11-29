@@ -2,9 +2,12 @@
  * resumed after a step's budget runs out, and run as a shadow, over an in-memory store and a fake Slack. */
 import { describe, expect, it } from 'vitest'
 import type { SlackClient } from '@open-athena/thrds'
-import { Converger, type ConvergeConfig, type ConvergeDeps, dataBase, leaseKey, relinkText, stateKey, type ThreadState } from './digestConverge'
+import { Converger, type ConvergeConfig, type ConvergeDeps, dataBase, leaseKey, relinkText, resolvedAlert, stateKey, type ThreadState } from './digestConverge'
+import { toSlack } from './digestWire'
+import { alertBody, provisionalReply } from '../../src/digest/index'
 import type { SnapshotStore } from './digestStore'
 import type { QuotaRows, QuotaScan } from '../../src/digest/quota'
+import type { CostRows } from '../../src/digest/cost'
 import { Budget, daySlugs, OutOfBudget } from './slackJobs'
 
 /** r2's converge config (`dt-cloud digest-config -T quota -C job/digest.yml`), its buckets cut to two. */
@@ -83,6 +86,60 @@ describe('the Workers digest converge', () => {
       .toEqual(['digest/r2/C1/weekly/2026-12.json', 'digest/r2/C1/2026-12.lease.json', 'digest/r2/C1/body/2026-12.json', 'x'])
   })
 
+  it('converges a cost month: the OP, then a reply a day under its size headline, keyed by its day', async () => {
+    const C: ConvergeConfig = {
+      ...CFG, template: 'cost', variant: 'sender', variants: ['sender', 'weekly'], edited_variants: ['weekly'], track_scan: false,
+      cfg: { ...CFG.cfg, template: 'cost', title: 'GCS usage', prices: { 1: 0.02, 2: 0.01, 3: 0.004, 4: 0.0012 } },
+    }
+    const day = (date: string, prev: string, tb: number, dtb: number) =>
+      ({ date, slug: null, tb, cost: Math.round(tb * 20.48), dtb, dcost: 20, std: tb, near: 0, cold: 0, arch: 0, prev })
+    const month: CostRows = { template: 'cost', pre: [], rows: [day('2026-12-01T0702', '2026-11-30T0702', 1000, 1), day('2026-12-02T0702', '2026-12-01T0702', 1002, 2)] }
+    const store = memStore()
+    const slack = fakeSlack()
+    await new Converger(C, deps(store, slack)).converge('2026-12', 'sender', false, month)
+    expect(writes(slack.calls)).toEqual([
+      ['chat.postMessage', null, 'Open Athena R2 — December 2026'],
+      ['chat.postMessage', '100.000001', '12/1 — 1,000 TiB (+1.0, 0.1%)'],
+      ['chat.postMessage', '100.000001', '12/2 — 1,002 TiB (+2.0, 0.2%)'],
+    ])
+    expect(store.objects.get(stateKey(C, 'C1', 'sender', '2026-12'))!.value).toEqual({
+      variant: 'sender', op_ts: '100.000001', posted: { '2026-12-01': '100.000002', '2026-12-02': '100.000003' },
+    })
+  })
+
+  it('mirrors a month to Discord: the OP with its plot, a thread off it, each day reply posted once', async () => {
+    const C: ConvergeConfig = {
+      ...CFG, template: 'cost', variant: 'sender', variants: ['sender', 'weekly'], edited_variants: ['weekly'], track_scan: false,
+      discord: true, discord_state: 'digest/discord/{webhook}', cfg: { ...CFG.cfg, template: 'cost', prices: { 1: 0.02 } },
+    }
+    const day = (date: string, prev: string, tb: number, dtb: number) =>
+      ({ date, slug: null, tb, cost: Math.round(tb * 20.48), dtb, dcost: 20, std: tb, near: 0, cold: 0, arch: 0, prev })
+    const d1 = day('2026-12-01T0702', '2026-11-30T0702', 1000, 1), d2 = day('2026-12-02T0702', '2026-12-01T0702', 1002, 2), d3 = day('2026-12-03T0702', '2026-12-02T0702', 1003, 1)
+    const calls: unknown[][] = []
+    let n = 0
+    const hook = {
+      info: async () => ({ id: '42', channel_id: 'C9' }),
+      post: async (_: string, o: { threadId?: string; username?: string; file?: { name: string } }) => { calls.push(['post', o.threadId ?? null, o.username ?? null, o.file?.name ?? null]); return `m${++n}` },
+      edit: async (id: string, _: string, o: { file?: { name: string } }) => { calls.push(['edit', id, o.file?.name ?? null]) },
+    }
+    const bot = { createThread: async (ch: string, id: string, name: string) => { calls.push(['thread', ch, id, name]); return 'T1' }, appEmojis: async () => ({}) }
+    const discord = { hook, bot } as unknown as Parameters<Converger['convergeDiscord']>[1]
+    const store = memStore()
+    const dep = () => deps(store, fakeSlack(), { fetchBytes: async () => new Uint8Array(5) })
+    await new Converger(C, dep()).convergeDiscord('2026-12', discord, { template: 'cost', pre: [], rows: [d1, d2] })
+    expect(calls).toEqual([
+      ['post', null, 'Open Athena R2 — December 2026', 'digest-2026-12.png'],
+      ['thread', 'C9', 'm1', 'Open Athena R2 — December 2026'],
+      ['post', 'T1', '12/1 — 1,000 TiB (+1.0, 0.1%)', null],
+      ['post', 'T1', '12/2 — 1,002 TiB (+2.0, 0.2%)', null],
+    ])
+    expect(store.objects.get('digest/discord/42/2026-12.json')!.value).toEqual({ op_id: 'm1', thread_id: 'T1', posted: { '2026-12-01': 'm2', '2026-12-02': 'm3' } })
+    // the next day: the OP edited with its new plot, only the new day posted
+    calls.length = 0
+    await new Converger(C, dep()).convergeDiscord('2026-12', discord, { template: 'cost', pre: [], rows: [d1, d2, d3] })
+    expect(calls).toEqual([['edit', 'm1', 'digest-2026-12.png'], ['post', 'T1', '12/3 — 1,003 TiB (+1.0, 0.1%)', null]])
+  })
+
   it('posts the OP and a weekly reply, then edits only what a new scan changes', async () => {
     const store = memStore()
     let slack = fakeSlack()
@@ -124,6 +181,64 @@ describe('the Workers digest converge', () => {
       variant: 'weekly', op_ts: '100.000001', posted: { 'wk-2026-11-30': { ts: '100.000002', scan: '2026-12-02T0702' } },
     })
     await expect(conv.selected('2026-11', 'weekly', true, [], rows(2))).rejects.toThrow('digest: 2026-11 has no OP in C1 yet (converge posts it)')
+  })
+
+  it('posts the quota alert to the thread and the channel, edits it, and strikes it through once resolved', async () => {
+    const at = (pct: number): ConvergeConfig => ({
+      ...CFG, reply: { ...CFG.reply, alert_pct: pct },
+      cfg: { ...CFG.cfg, buckets: { ...CFG.cfg.buckets, 'marin-na': { ...CFG.cfg.buckets['marin-na'], quotas: [{ bytes: 300e12, name: '300 TB', short: '300T', classes: [] }] } } },
+    })
+    const store = memStore()
+    let slack = fakeSlack()
+    await new Converger(at(90), deps(store, slack)).converge('2026-12', 'weekly', false, rows(2))
+    const alert = slack.calls.find(c => c.body['username'] === 'Open Athena R2: quota alert')!
+    expect([writes(slack.calls), alert.body['reply_broadcast'], alert.body['icon_emoji']]).toEqual([[
+      ['chat.postMessage', null, 'Open Athena R2 — December 2026'],
+      ['chat.postMessage', '100.000001', 'wk of 11/30'],
+      ['chat.postMessage', '100.000001', 'Open Athena R2: quota alert'],
+    ], true, ':warning:'])
+    expect((store.objects.get(KEY)!.value as ThreadState).alert).toEqual({ ts: '100.000003', body: alertBody(rows(2), at(90).cfg, { ...at(90).reply, triggers: {} }) })
+    // a third scan: its numbers move, so the alert is edited in place
+    slack = fakeSlack(undefined, 3)
+    await new Converger(at(90), deps(store, slack)).converge('2026-12', 'weekly', false, rows(3))
+    expect(writes(slack.calls)).toEqual([['chat.update', '100.000001', null], ['chat.update', '100.000002', null], ['chat.update', '100.000003', null]])
+    const edited = (store.objects.get(KEY)!.value as ThreadState).alert!.body
+    // every quota back under the threshold: struck through, a line at a time, with when it resolved; the state forgets it
+    slack = fakeSlack(undefined, 3)
+    await new Converger(at(99), deps(store, slack)).converge('2026-12', 'weekly', false, rows(3))
+    const resolve = slack.calls.find(c => c.method === 'chat.update' && c.body['ts'] === '100.000003')!
+    expect([resolve.body['text'], (store.objects.get(KEY)!.value as ThreadState).alert])
+      .toEqual([toSlack(resolvedAlert(edited, ':white_check_mark: Resolved as of 12/3 07:02Z: every quota is back under 99%.')), undefined])
+    expect(resolvedAlert('a\n\nb', 'n')).toEqual('~a~\n\n~b~\nn')
+  })
+
+  it('posts the open day\'s provisional reply, edits it as its scans land, and deletes it once the day\'s reply posts', async () => {
+    // scans at 07Z and 11Z, before `reply_hour`: a day's reply waits for the next day, its earlier scans post `so far`
+    const P: ConvergeConfig = { ...CFG, variant: 'sender', reply: { ...CFG.reply, provisional: true, reply_hour: 12 } }
+    const SK = stateKey(P, 'C1', 'sender', '2026-12')
+    const plus = (r: QuotaRows, s: QuotaScan): QuotaRows => ({ ...r, rows: [...r.rows, s].sort((a, b) => a.scan.localeCompare(b.scan)) })
+    const late = scan('2026-12-02T1102', 281)
+    const at = (slack: ReturnType<typeof fakeSlack>) => writes(slack.calls).map(([m, ts]) => [m, ts])
+    const store = memStore()
+    let slack = fakeSlack()
+    await new Converger(P, deps(store, slack)).converge('2026-12', 'sender', false, rows(2))
+    const open = provisionalReply(rows(2), P.cfg, { ...P.reply, triggers: {} }, 'sender')!
+    expect([at(slack), slack.calls.at(-1)!.body['username'], open.key]).toEqual([
+      [['chat.postMessage', null], ['chat.postMessage', '100.000001'], ['chat.postMessage', '100.000001']], open.username, '2026-12-02'])
+    expect((store.objects.get(SK)!.value as ThreadState).provisional).toEqual({ '2026-12-02': { ts: '100.000003', scan: '2026-12-02T0702' } })
+    // a later scan the same day, still before the reply hour: the provisional reply is edited to it
+    slack = fakeSlack(undefined, 3)
+    await new Converger(P, deps(store, slack)).converge('2026-12', 'sender', false, plus(rows(2), late))
+    expect(at(slack)).toEqual([['chat.update', '100.000001'], ['chat.update', '100.000003']])
+    // the next day: 12/2's reply posts (its last scan stands in), its provisional one goes, 12/3's is posted
+    slack = fakeSlack(undefined, 3)
+    await new Converger(P, deps(store, slack)).converge('2026-12', 'sender', false, plus(rows(3), late))
+    expect(at(slack)).toEqual([['chat.update', '100.000001'], ['chat.postMessage', '100.000001'], ['chat.delete', '100.000003'], ['chat.postMessage', '100.000001']])
+    const st = store.objects.get(SK)!.value as ThreadState
+    expect([st.posted, st.provisional]).toEqual([
+      { '2026-12-01': { ts: '100.000002', scan: '2026-12-01T0702' }, '2026-12-02': { ts: '100.000004', scan: '2026-12-02T1102' } },
+      { '2026-12-03': { ts: '100.000005', scan: '2026-12-03T0702' } },
+    ])
   })
 
   it('a step out of budget resumes where it stopped, posting nothing twice', async () => {
