@@ -82,6 +82,8 @@ GCP_PROJECT = "oa-internal-450019"
 BATCH_REGION = "us-east1"  # beside the data bucket: the sweep executor and digest jobs mount it
 META_TREE_URL = "https://cw.oa.dev/meta"  # /scans outputs link into the meta tree
 SWEEP_IMAGE = "us-central1-docker.pkg.dev/oa-internal-450019/cw-s3-usage/scan:latest"
+SWEEP_SITE_TOKEN_SECRET = "cw-s3-job-grant"   # Secret Manager name: the plan-sweep / undo jobs' $SITE_TOKEN (the job grant)
+SWEEP_S3_SECRETS = '{"AWS_ACCESS_KEY_ID":"cw-s3-access-key-id","AWS_SECRET_ACCESS_KEY":"cw-s3-secret-access-key"}'  # Secret Manager names: the CoreWeave keys the executor acts with
 # History jobs build new immutable generations; environment adoption is a separate CAS.
 HISTORY_CURRENT_KEY = "history/environments/prod/CURRENT.json"
 HISTORY_IMAGE = "us-central1-docker.pkg.dev/oa-internal-450019/cw-s3-usage/scan@sha256:8a2b55e5c70380443494f7686269d10296901f625344ca413c98fa8de07d8031"
@@ -243,6 +245,8 @@ GCP_PROJECT = "oa-internal-450019"
 BATCH_REGION = "us-east1"  # beside the data bucket: the sweep executor and digest jobs mount it
 META_TREE_URL = "https://cw.oa.dev/meta"  # /scans outputs link into the meta tree
 SWEEP_IMAGE = "us-central1-docker.pkg.dev/oa-internal-450019/cw-s3-usage/scan:latest"
+SWEEP_SITE_TOKEN_SECRET = "cw-s3-job-grant"   # Secret Manager name: the plan-sweep / undo jobs' $SITE_TOKEN (the job grant)
+SWEEP_S3_SECRETS = '{"AWS_ACCESS_KEY_ID":"cw-s3-access-key-id","AWS_SECRET_ACCESS_KEY":"cw-s3-secret-access-key"}'  # Secret Manager names: the CoreWeave keys the executor acts with
 # History jobs build new immutable generations; environment adoption is a separate CAS.
 HISTORY_CURRENT_KEY = "history/environments/dev/CURRENT.json"
 HISTORY_IMAGE = "us-central1-docker.pkg.dev/oa-internal-450019/cw-s3-usage/scan@sha256:8a2b55e5c70380443494f7686269d10296901f625344ca413c98fa8de07d8031"
