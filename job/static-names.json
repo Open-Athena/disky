@@ -46,8 +46,7 @@
  "keep": 1024,
  "standard_stages": [
   "anchors",
-  "compact",
-  "drill"
+  "compact"
  ],
  "drill_checkpoint": "oa-gcs-usage-scratch",
  "record_secrets": {
