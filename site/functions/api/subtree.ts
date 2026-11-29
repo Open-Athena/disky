@@ -36,6 +36,7 @@ import { filterThreshold } from '../_lib/filter.js'
 import { isPrimary, type UnionView } from '../_lib/stores.js'
 import { BeTrack, beOf, stampBe, VM_NODE_NOTE, vmMeta, vmServe, vmWhyNot } from '../_lib/vmServe.js'
 import { subtreeBody } from '../_lib/vmAdapter.js'
+import { vmOwnerScope } from '../_lib/vmRegions.js'
 
 
 type SubtreeCtx = { request: Request; env: Env; waitUntil?: (p: Promise<unknown>) => void }
@@ -242,8 +243,10 @@ async function subtreeGated(
         const r = await vmServe(ctx, st, {
           scans: [date],
           view: { date, path, w, h, minArea, atten, maxDepth: depth, classes, ...(ast ? { query: ast } : {}), ...(member?.threshold !== undefined ? { floorBytes: member.threshold } : {}) },
+          // A lens or an owner pool: its selection and the live ledger's regions under the view (`vmRegions.ts`).
+          ...(lens || owner ? { scope: () => vmOwnerScope(ctx.env, { path, lens: lens?.key, owner, by }) } : {}),
           idxKey: cacheKey,
-          body: a => ({ ...subtreeBody(a, { date, w, h, minArea, atten, rootLabel: ctx.env.ROOT_LABEL ?? 'all buckets', ...(ast ? { query: { q: qRaw, ast } } : {}) }), vm: vmMeta(a) }),
+          body: a => ({ ...subtreeBody(a, { date, w, h, minArea, atten, rootLabel: ctx.env.ROOT_LABEL ?? 'all buckets', ...(ast ? { query: { q: qRaw, ast } } : {}) }), ...(lens ? { lens: lensTag } : {}), ...(owner ? { owner } : {}), vm: vmMeta(a) }),
         })
         if (r instanceof Response) {
           be.vm(VM_NODE_NOTE)

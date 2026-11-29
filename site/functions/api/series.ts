@@ -398,7 +398,7 @@ async function seriesAt(ctx: SeriesCtx, gate: (ctx: SeriesCtx) => Promise<Identi
       const r = await vmServeWith(ctx, st, {
         scans: dates,
         idxKey: cacheKey,
-        ask: pins => vmSeries(env, { path, scans: dates, roots: !!split }, pins),
+        ask: pins => vmSeries(env, { path, scans: dates, roots: !!split, ...(classes ? { classes } : {}) }, pins),
         body: a => {
           const got = seriesPoints(a, !!split)
           return bodyOf(got.points, got.roots, [], [])

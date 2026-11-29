@@ -7,6 +7,7 @@ import type { QueryAst } from './queryAst.js'
 import type { OwnerScope } from './scope.js'
 import type { Pt, RootRow } from './series.js'
 import { ATTEN_DEFAULT, type Diff, type DiffRow, matchLists, type View, type ViewNode } from './view.js'
+import type { VmRegion } from './vmRegions.js'
 
 const { ceil, log2, max, min, round } = Math
 
@@ -40,12 +41,17 @@ export interface VmViewRequest {
   path: string
   q?: QueryAst
   owners?: VmOwners
+  /** The live ledger's effective bands under the folder (specs/vm-mode.md §2.1, `vmRegions.ts`): which owner a file's
+   *  bytes are under in `owners`' selection. */
+  owner_regions?: VmRegion[]
   classes?: number[]
   staged?: string[]
   cell: VmCell
   deadline_ms?: number
   /** A view's: each node's `mtime` and `last_read` too (a diff's rows carry none, as the index reader's). */
   ages?: true
+  /** A view's: each node's `owners`, `class_bytes` and, under a class scope, `cl_objects` too (specs/vm-mode.md §7.2). */
+  breakdown?: true
 }
 
 /** `/v1/view`'s tree: `ViewNode`'s shape, a diff's with the `to` side. */
@@ -66,6 +72,12 @@ export interface VmNode {
    *  its live object versions), and its own read day (epoch days). Absent: none; never on an `(other)`. */
   mtime?: number
   last_read?: number
+  /** A view's breakdowns (`breakdown`; specs/vm-mode.md §7.2), as the index reader's `display` names them: the named
+   *  owners' bytes in the scope, largest first; the classes' after class 1 (class id → bytes); and under a class scope
+   *  its objects as the index reader counts them there (`classRow`), which the adapter gives as its `objects`. */
+  owners?: [string, number][]
+  class_bytes?: Record<string, number>
+  cl_objects?: number
 }
 
 export interface VmAnswer {
@@ -148,6 +160,10 @@ export interface VmViewOpts {
   query?: QueryAst
   owner?: OwnerScope
   lens?: string
+  /** The owner selection itself, when the route resolved it (`vmRegions.ts` `vmOwnerScope`: a lens under its canonical
+   *  id too), in place of `owner` / `lens`'s; and the ledger's regions under the folder. */
+  owners?: VmOwners
+  regions?: VmRegion[]
   /** Storage-class ids (any deployment's `ClassScope` fits): sent as sorted numbers. */
   classes?: ReadonlySet<string>
   staged?: string[]
@@ -178,18 +194,19 @@ export function vmRequest(o: VmViewOpts): VmViewRequest {
   const cell: VmCell = o.floorBytes !== undefined
     ? { atten_log2: a, floor_bytes: ceil(o.floorBytes), ...rest }
     : { share: exactShare(o.w, o.h, o.minArea), atten_log2: a, ...rest }
-  const owners = vmOwners(o)
+  const owners = o.owners ?? vmOwners(o)
   return {
     pins: o.pins,
     ...(o.date ? { scan: o.date } : { from: o.from, to: o.to }),
     path: o.path.replace(/\/+$/, ''),
     ...(o.query ? { q: o.query } : {}),
     ...(owners ? { owners } : {}),
+    ...(owners && o.regions?.length ? { owner_regions: o.regions } : {}),
     ...(o.classes ? { classes: [...o.classes].map(Number).sort((x, y) => x - y) } : {}),
     ...(o.staged ? { staged: o.staged } : {}),
     cell,
     ...(o.deadlineMs ? { deadline_ms: o.deadlineMs } : {}),
-    ...(o.date ? { ages: true as const } : {}),
+    ...(o.date ? { ages: true as const, breakdown: true as const } : {}),
   }
 }
 
@@ -207,12 +224,22 @@ const ages = (n: VmNode): Pick<ViewNode, 'mtime' | 'last_read'> => ({
   ...(n.last_read != null ? { last_read: n.last_read } : {}),
 })
 
+/** A node's breakdowns as the index reader's `display` gives them: `class_bytes` and `owners` where it has any. */
+const breakdown = (n: VmNode): Pick<ViewNode, 'class_bytes' | 'owners'> => ({
+  ...(n.class_bytes && Object.keys(n.class_bytes).length ? { class_bytes: n.class_bytes } : {}),
+  ...(n.owners?.length ? { owners: n.owners } : {}),
+})
+
+/** A view's node as the index reader's: under a class scope its objects as the index reader counts them there
+ *  (`cl_objects`: each owner slice's objects scaled by its bytes in the classes; an `(other)`'s, its parent's less its
+ *  drawn children's). */
 const viewNode = (n: VmNode, parent?: VmNode): ViewNode => ({
   name: n.name,
   kind: n.kind,
   bytes: n.bytes,
-  objects: n.objects,
+  objects: n.cl_objects ?? n.objects,
   ...ages(parent && isOther(n) ? parent : n),
+  ...breakdown(n),
   ...(kidsOf(n).length ? { children: kidsOf(n).map(c => viewNode(c, n)) } : {}),
   ...(n.folded !== undefined ? { folded: n.folded } : {}),
   ...(n.matched ? { matched: true as const } : {}),
@@ -349,6 +376,8 @@ export interface VmSeriesRequest {
   path: string
   scans: string[]
   roots?: true
+  /** A class scope (class ids, sorted): the path's bytes in them, and its objects as the index reader counts them there. */
+  classes?: number[]
   deadline_ms?: number
 }
 
@@ -362,27 +391,35 @@ export interface VmSeries {
   scans: string[]
   bytes: number[]
   objects: number[]
+  /** A class scope's: the objects as the index reader counts them in it (`classRow`), and the live files of any class
+   *  (the path is in the scan where nonzero). */
+  cl_objects?: number[]
+  live?: number[]
   roots?: { name: string; bytes: number[]; objects: number[] }[]
   timing: { pass_ms: number; total_ms: number; rows: number; shards: number }
 }
 
-export const vmSeriesRequest = (o: { pins: VmPins; path: string; scans: readonly string[]; roots?: boolean; deadlineMs?: number }): VmSeriesRequest => ({
+export const vmSeriesRequest = (o: { pins: VmPins; path: string; scans: readonly string[]; roots?: boolean; classes?: ReadonlySet<string>; deadlineMs?: number }): VmSeriesRequest => ({
   pins: o.pins,
   path: o.path.replace(/\/+$/, ''),
   scans: [...o.scans],
   ...(o.roots ? { roots: true as const } : {}),
+  ...(o.classes ? { classes: [...o.classes].map(Number).sort((x, y) => x - y) } : {}),
   ...(o.deadlineMs ? { deadline_ms: o.deadlineMs } : {}),
 })
 
 /** `/api/series`' points from a series' answer, as the index reader reads them (`readRootAgg`, `readRootRows`): a scan
  *  where the path holds no object has no point (the path isn't in that scan). With `split` (`split=roots`, the store
- *  root's), every scan has one, the sum of its roots, and its roots are those holding an object then. */
+ *  root's), every scan has one, the sum of its roots, and its roots are those holding an object then. A class scope's
+ *  (`cl_objects`): a point wherever the path holds a file of any class (`live`), its objects counted as the index reader
+ *  counts them there. */
 export function seriesPoints(a: VmSeries, split: boolean): { points: Pt[]; roots: Map<string, RootRow[]> } {
   const points: Pt[] = []
   const roots = new Map<string, RootRow[]>()
   a.scans.forEach((date, i) => {
     if (split) roots.set(date, (a.roots ?? []).filter(r => r.objects[i] > 0).map(r => ({ path: r.name, b: r.bytes[i], o: r.objects[i] })))
-    if (split || a.objects[i] > 0) points.push({ date, b: a.bytes[i], o: a.objects[i] })
+    const there = a.live ? a.live[i] > 0 : a.objects[i] > 0
+    if (split || there) points.push({ date, b: a.bytes[i], o: a.cl_objects ? a.cl_objects[i] : a.objects[i] })
   })
   return { points, roots }
 }

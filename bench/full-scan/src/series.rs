@@ -199,6 +199,10 @@ pub struct SeriesReq {
     pub scans: Option<Vec<String>>,
     #[serde(default)]
     pub roots: bool,
+    /// A class scope (class ids the pack holds): the path's bytes in them, and its objects as the index reader counts
+    /// them there (`brk::class_series`). Not with `roots`.
+    #[serde(default)]
+    pub classes: Option<Vec<u8>>,
     #[serde(default)]
     pub deadline_ms: Option<u64>,
 }
@@ -236,7 +240,12 @@ pub fn serve(srv: &Server, tenant: &str, body: &[u8]) -> Reply {
     };
     let path = rq.path.trim_end_matches('/');
     let t_pass = Instant::now();
-    let s = match series(&l.parts, path, rq.scans.as_deref(), rq.roots, &srv.pool) {
+    let s = match &rq.classes {
+        Some(_) if rq.roots => Err("a class-scoped series has no per-root split (`split=roots` is the unscoped root's)".into()),
+        Some(cl) => crate::brk::class_series(&l.parts, path, rq.scans.as_deref(), cl, &srv.pool).map(|s| (serde_json::to_value(&s).unwrap(), s.rows)),
+        None => series(&l.parts, path, rq.scans.as_deref(), rq.roots, &srv.pool).map(|s| (serde_json::to_value(&s).unwrap(), s.rows)),
+    };
+    let (s, rows): (serde_json::Value, u64) = match s {
         Ok(s) => s,
         Err(e) => return error(400, "bad-request", e.to_string()),
     };
@@ -248,10 +257,10 @@ pub fn serve(srv: &Server, tenant: &str, body: &[u8]) -> Reply {
         }
     }
     let mut b = json!({"v": 1, "tenant": tenant, "pins": l.pins, "path": path});
-    for (k, v) in serde_json::to_value(&s).unwrap().as_object().unwrap() {
+    for (k, v) in s.as_object().unwrap() {
         b[k] = v.clone();
     }
-    b["timing"] = json!({"pass_ms": pass_ms, "total_ms": total_ms, "rows": s.rows, "shards": l.shards});
+    b["timing"] = json!({"pass_ms": pass_ms, "total_ms": total_ms, "rows": rows, "shards": l.shards});
     Reply { status: 200, body: b, headers: Vec::new() }
 }
 

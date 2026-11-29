@@ -1,6 +1,5 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Env } from '../_lib/auth'
-import { classKey } from '../_lib/scope'
 import { sqliteD1 } from '../_lib/testD1'
 import { type D1Variant, fixtureR2, readJson, seedGeneration } from '../_lib/testStore'
 import { A as UA, C as UC, unionDeployment, Z as UZ } from '../_lib/testUnion'
@@ -77,7 +76,7 @@ describe('/api/subtree', () => {
     expect(vmd.calls).toEqual([])
 
     expect(await read(await get(subtree, MAP, { cookie: 'disky_be=vm' }))).toEqual({ status: 200, be: 'vm', note: VM_NODE_NOTE, body: MAP_VM })
-    expect(vmd.views).toEqual([{ pins: PINS, scan: A, path: '', cell: { share: [12, 983_040], atten_log2: 1, max_nodes: VMD.maxNodes }, deadline_ms: VMD.deadlineMs, ages: true }])
+    expect(vmd.views).toEqual([{ pins: PINS, scan: A, path: '', cell: { share: [12, 983_040], atten_log2: 1, max_nodes: VMD.maxNodes }, deadline_ms: VMD.deadlineMs, ages: true, breakdown: true }])
 
     // Each session again, both answers now in the cache: the `idx` session still gets the index reader's, and the `vm`
     // one `vmd`'s from its own entry (no second view).
@@ -211,7 +210,7 @@ describe('a union root', () => {
     const total = (plain.body.tree as { bytes: number }).bytes
     const r = await read(await at('disky_be=vm'))
     expect([r.status, r.be, r.note]).toEqual([200, 'vm', `${VM_NODE_NOTE}; store 'meta' has no vmd tenant`])
-    expect(vmd.views).toEqual([{ pins: PINS, scan: UA, path: '', cell: { atten_log2: 1, floor_bytes: Math.ceil(total * 12 / (1280 * 768)), depth: 18, max_nodes: VMD.maxNodes }, deadline_ms: VMD.deadlineMs, ages: true }])
+    expect(vmd.views).toEqual([{ pins: PINS, scan: UA, path: '', cell: { atten_log2: 1, floor_bytes: Math.ceil(total * 12 / (1280 * 768)), depth: 18, max_nodes: VMD.maxNodes }, deadline_ms: VMD.deadlineMs, ages: true, breakdown: true }])
   })
 })
 
@@ -260,8 +259,7 @@ describe('/api/series', () => {
       const idx = await text(await get(series, qs, { vm: false }))
       expect([qs, await text(await get(series, qs, { cookie: 'disky_be=vm' }))]).toEqual([qs, { ...idx, be: 'idx-fallback', note }])
     }
-    // class 1 is every deployment's (its letter is the branch's: `s` on cloud, `p` on hf)
-    await at(`path=bk&cl=${classKey(new Set(['1'] as const))}`, 'class scope (cl=): vmd has no class-scoped series yet (specs/vm-mode.md 4.5)')
+    await at('path=bk&o=owned', 'owner scope (lens, o): vmd has no owner-scoped series yet (specs/vm-mode.md 4.5)')
     expect(vmd.calls).toEqual([])
     vmd = fakeVmd({ status: () => HOT, series: seriesOver({ [B]: OBJECTS[B] }, PINS) })
     await at('path=bk/keep', `vmd 400: bad-request: no scan ${A}`)

@@ -16,6 +16,12 @@
 //! more column on the rows, nothing on the directories. A search's match roots carry none (the index reader's
 //! `matched` list has bytes and objects only).
 //!
+//! Under an owner selection, **owner regions** (`Query::owner_regions`, `brk::regions`: the live ledger's bands as
+//! disjoint row spans, each one owner's) decide a row's owner where they hold it: `flat` sums each region's rows with
+//! the owner decided once (only the class scope splits them; a region the selection drops is skipped unread), `filtered`
+//! (row by row) finds a row's region by a cursor (`assigned_at`). A view's breakdowns (`brk::apply`) run after the
+//! merge; under a search, the pass hands them its roots' and excluded paths' rows (`ShardAnswer::hits`).
+//!
 //! A search also names its **match roots** (`query.rs` `Search::pos_lut`: the outermost paths the query matches) with
 //! each one's sums, and its **excluded** paths (the outermost paths under a root its negatives hold) with their live
 //! objects. The current path's root is kept per depth as its prefixes are entered (`Chunk::rk`); a root's rows are
@@ -29,12 +35,13 @@ use std::time::Instant;
 use rayon::prelude::*;
 use serde::Serialize;
 
+use crate::brk;
 use crate::cell::Cut;
 use crate::index::{CLS_SHIFT, COMPLEX};
 use crate::merge::{merge, Tree};
 use crate::query::{compile_classes, compile_owners, compile_search, Query, Search};
 use crate::scan::{Answer, Timing};
-use crate::shard::{cmp_path, Floor, SNode, SRoot, ShardAnswer};
+use crate::shard::{cmp_path, Floor, Hits, SNode, SRoot, ShardAnswer};
 use crate::slim::SlimIndex;
 use crate::util::{err, Result};
 
@@ -90,6 +97,14 @@ pub struct SCompiled {
     pub staged: Option<Vec<(u32, u32)>>,
     /// A view's ages (`Query::ages`; never a diff's).
     pub ages: bool,
+    /// The owner table `owners` is over: the pack's owners, then each owner region's owner the pack doesn't name
+    /// (`brk::regions`).
+    pub owner_names: Vec<String>,
+    /// The owner regions' rows (`Query::owner_regions`): disjoint sorted `[a, b)` spans, each wholly one owner's (an
+    /// `owner_names` id); rows outside every span keep their own slices.
+    pub assigned: brk::Assigned,
+    /// A view's breakdowns (`Query::breakdown`, `brk.rs`; never a diff's).
+    pub breakdown: bool,
 }
 
 impl SCompiled {
@@ -151,6 +166,12 @@ pub fn compile(ix: &SlimIndex, q: &Query, parts: usize) -> Result<SCompiled> {
         }
         out
     });
+    // The owner regions over this pack's rows, and the owner table a selection is over.
+    let (owner_names, assigned) = match &q.owner_regions {
+        Some(rs) => brk::regions(ix, rs),
+        None => (ix.owners.clone(), Vec::new()),
+    };
+    let owners = q.owners.as_ref().map(|sel| compile_owners(&owner_names, sel));
     Ok(SCompiled {
         sa,
         sb,
@@ -163,11 +184,14 @@ pub fn compile(ix: &SlimIndex, q: &Query, parts: usize) -> Result<SCompiled> {
         cut,
         search,
         dec,
-        owners: q.owners.as_ref().map(|sel| compile_owners(&ix.owners, sel)),
-        own_u8: q.owners.as_ref().map(|sel| compile_owners(&ix.owners, sel).iter().map(|&b| b as u8).collect()),
+        own_u8: owners.as_ref().map(|o| o.iter().map(|&b| b as u8).collect()),
+        owners,
         classes: q.classes.as_ref().map(|v| compile_classes(&ix.classes, v)).transpose()?,
         staged,
         ages: q.ages && sb.is_none(),
+        owner_names,
+        assigned,
+        breakdown: q.breakdown && sb.is_none(),
     })
 }
 
@@ -376,6 +400,8 @@ struct Chunk<'a, const SEARCH: bool, const DIFF: bool, const FILT: bool, const A
     nm: [u32; 257],
     /// The root the latest rows were summed into (`NOROOT`: none): flushed to `out.roots` when another starts.
     rcur: RootOut,
+    /// `assigned_at`'s cursor into the owner regions' spans.
+    rp: usize,
 }
 
 #[inline(never)]
@@ -676,6 +702,21 @@ impl<'a, const SEARCH: bool, const DIFF: bool, const FILT: bool, const AGE: bool
         }
         let k = self.k;
         let f = k.cls[r];
+        // A file in an owner region is wholly its owner's: the selection keeps it or not, the class scope alone splits it.
+        if let Some(x) = self.assigned_at(r) {
+            if !c.owners.as_ref().map_or(true, |o| o[x as usize]) {
+                return (0, 0);
+            }
+            if f & COMPLEX == 0 {
+                return if c.classes.map_or(true, |m| m >> ((f >> CLS_SHIFT) & 3) & 1 != 0) { (k.size[r], 1) } else { (0, 0) };
+            }
+            let cx = ix.complex_of(r);
+            return match c.classes {
+                None => (k.size[r], 1),
+                Some(m) if cx.cls_mask & m != 0 => ((0..4).filter(|j| m >> j & 1 != 0 && cx.cls_mask >> j & 1 != 0).map(|j| cx.cls[j]).sum(), 1),
+                Some(_) => (0, 0),
+            };
+        }
         if f & COMPLEX == 0 {
             let own = c.owners.as_ref().map_or(true, |o| o[k.owner[r] as usize]);
             let cls = c.classes.map_or(true, |m| m >> ((f >> CLS_SHIFT) & 3) & 1 != 0);
@@ -709,6 +750,25 @@ impl<'a, const SEARCH: bool, const DIFF: bool, const FILT: bool, const AGE: bool
             }
         };
         if own_pass && cls_pass { (bytes, 1) } else { (0, 0) }
+    }
+
+    /// The owner region row `r` is in under an owner selection (`brk::Assigned`), as its owner's id; `None` outside
+    /// every region, or with no selection (a region changes nothing else the pass sums). Rows come in order within a
+    /// chunk, so a cursor (`rp`) finds it; a row before the cursor's span looks it up again.
+    #[inline]
+    fn assigned_at(&mut self, r: usize) -> Option<u32> {
+        let c = self.ctx.c;
+        let asg = &c.assigned;
+        if asg.is_empty() || c.owners.is_none() {
+            return None;
+        }
+        if self.rp > 0 && asg[self.rp - 1].1 as usize > r {
+            self.rp = asg.partition_point(|s| (s.1 as usize) <= r);
+        }
+        while self.rp < asg.len() && (asg[self.rp].1 as usize) <= r {
+            self.rp += 1;
+        }
+        (self.rp < asg.len() && asg[self.rp].0 as usize <= r).then(|| asg[self.rp].2)
     }
 
     #[inline(always)]
@@ -761,61 +821,26 @@ impl<'a, const SEARCH: bool, const DIFF: bool, const FILT: bool, const AGE: bool
             return;
         }
         self.out.t.filtered += n;
-        let ix = self.ctx.ix;
-        let cx = ix.complex_rows.partition_point(|&r| (r as usize) < a);
-        if !(cx < ix.complex_rows.len() && (ix.complex_rows[cx] as usize) < b) {
-            // Every row a whole slice: branchless, a staged scope as the row spans it keeps.
-            let own: &[u8] = c.own_u8.as_deref().unwrap_or(&[]);
-            let cm = c.classes.unwrap_or(0);
-            let sum = |lo: usize, hi: usize| -> (Acc, Acc) {
-                match (c.owners.is_some(), c.classes.is_some(), am) {
-                    (true, true, false) => sum_filt::<DIFF, true, true, false>(&k, lo, hi, own, cm, sa, sb),
-                    (true, false, false) => sum_filt::<DIFF, true, false, false>(&k, lo, hi, own, cm, sa, sb),
-                    (false, true, false) => sum_filt::<DIFF, false, true, false>(&k, lo, hi, own, cm, sa, sb),
-                    (false, false, false) => sum_filt::<DIFF, false, false, false>(&k, lo, hi, own, cm, sa, sb),
-                    (true, true, true) => sum_filt::<DIFF, true, true, true>(&k, lo, hi, own, cm, sa, sb),
-                    (true, false, true) => sum_filt::<DIFF, true, false, true>(&k, lo, hi, own, cm, sa, sb),
-                    (false, true, true) => sum_filt::<DIFF, false, true, true>(&k, lo, hi, own, cm, sa, sb),
-                    (false, false, true) => sum_filt::<DIFF, false, false, true>(&k, lo, hi, own, cm, sa, sb),
+        let (mut x, mut y) = (Acc::default(), Acc::default());
+        if c.owners.is_none() || c.assigned.is_empty() {
+            (x, y) = self.flat_piece(a, b, None);
+        } else {
+            // Owner regions: each region's rows wholly its owner's, the others their own slices.
+            let asg = &c.assigned;
+            let mut i = asg.partition_point(|s| (s.1 as usize) <= a);
+            let mut o = a;
+            while o < b {
+                let inside = i < asg.len() && (asg[i].0 as usize) <= o;
+                let e = if inside { (asg[i].1 as usize).min(b) } else if i < asg.len() { (asg[i].0 as usize).min(b) } else { b };
+                let (p, q) = self.flat_piece(o, e, inside.then(|| asg[i].2));
+                x.add(p);
+                y.add(q);
+                if inside {
+                    i += 1;
                 }
-            };
-            let (mut x, mut y) = (Acc::default(), Acc::default());
-            match &c.staged {
-                None => {
-                    let (p, q) = sum(a, b);
-                    x.add(p);
-                    y.add(q);
-                }
-                Some(st) => {
-                    // Only the spans' rows are read.
-                    self.out.t.rows -= n;
-                    self.out.t.filtered -= n;
-                    let mut i = st.partition_point(|s| (s.1 as usize) <= a);
-                    while i < st.len() && (st[i].0 as usize) < b {
-                        let (lo, hi) = ((st[i].0 as usize).max(a), (st[i].1 as usize).min(b));
-                        self.out.t.rows += (hi - lo) as u64;
-                        self.out.t.filtered += (hi - lo) as u64;
-                        let (p, q) = sum(lo, hi);
-                        x.add(p);
-                        y.add(q);
-                        i += 1;
-                    }
-                }
+                o = e;
             }
-            self.st[t].a.add(x);
-            self.run_a += x.bytes;
-            if DIFF {
-                self.st[t].b.add(y);
-                self.run_b += y.bytes;
-            }
-            if SEARCH {
-                self.to_root(rd, x, y);
-            }
-            self.publish(n);
-            return;
         }
-        // Some row's slices are complex: row by row.
-        let (x, y) = self.sum_path(a, b);
         self.st[t].a.add(x);
         self.run_a += x.bytes;
         if DIFF {
@@ -825,7 +850,69 @@ impl<'a, const SEARCH: bool, const DIFF: bool, const FILT: bool, const AGE: bool
         if SEARCH {
             self.to_root(rd, x, y);
         }
-        self.publish((b - a) as u64);
+        self.publish(n);
+    }
+
+    /// `flat`'s filtered rows `[a, b)`, all in one owner region (`who`: its owner) or none: per side, what passes. Every
+    /// row a whole slice: branchless, a staged scope as the row spans it keeps, a region's owner decided once (only the
+    /// class scope splits its rows). Else row by row (`sum_path`).
+    fn flat_piece(&mut self, a: usize, b: usize, who: Option<u32>) -> (Acc, Acc) {
+        let c = self.ctx.c;
+        let n = (b - a) as u64;
+        if who.is_some_and(|x| !c.owners.as_ref().is_some_and(|o| o[x as usize])) {
+            // A region whose owner the selection leaves out: none of its rows count, none is read.
+            self.out.t.rows -= n;
+            self.out.t.filtered -= n;
+            return (Acc::default(), Acc::default());
+        }
+        let ix = self.ctx.ix;
+        let cx = ix.complex_rows.partition_point(|&r| (r as usize) < a);
+        if cx < ix.complex_rows.len() && (ix.complex_rows[cx] as usize) < b {
+            // Some row's slices are complex: row by row.
+            return self.sum_path(a, b);
+        }
+        let k = self.k;
+        let (sa, sb) = (c.sa, c.sb.unwrap_or(0));
+        let am = self.am();
+        let own: &[u8] = c.own_u8.as_deref().unwrap_or(&[]);
+        let cm = c.classes.unwrap_or(0);
+        let own_on = c.owners.is_some() && who.is_none();
+        let sum = |lo: usize, hi: usize| -> (Acc, Acc) {
+            match (own_on, c.classes.is_some(), am) {
+                (true, true, false) => sum_filt::<DIFF, true, true, false>(&k, lo, hi, own, cm, sa, sb),
+                (true, false, false) => sum_filt::<DIFF, true, false, false>(&k, lo, hi, own, cm, sa, sb),
+                (false, true, false) => sum_filt::<DIFF, false, true, false>(&k, lo, hi, own, cm, sa, sb),
+                (false, false, false) => sum_filt::<DIFF, false, false, false>(&k, lo, hi, own, cm, sa, sb),
+                (true, true, true) => sum_filt::<DIFF, true, true, true>(&k, lo, hi, own, cm, sa, sb),
+                (true, false, true) => sum_filt::<DIFF, true, false, true>(&k, lo, hi, own, cm, sa, sb),
+                (false, true, true) => sum_filt::<DIFF, false, true, true>(&k, lo, hi, own, cm, sa, sb),
+                (false, false, true) => sum_filt::<DIFF, false, false, true>(&k, lo, hi, own, cm, sa, sb),
+            }
+        };
+        let (mut x, mut y) = (Acc::default(), Acc::default());
+        match &c.staged {
+            None => {
+                let (p, q) = sum(a, b);
+                x.add(p);
+                y.add(q);
+            }
+            Some(st) => {
+                // Only the spans' rows are read.
+                self.out.t.rows -= n;
+                self.out.t.filtered -= n;
+                let mut i = st.partition_point(|s| (s.1 as usize) <= a);
+                while i < st.len() && (st[i].0 as usize) < b {
+                    let (lo, hi) = ((st[i].0 as usize).max(a), (st[i].1 as usize).min(b));
+                    self.out.t.rows += (hi - lo) as u64;
+                    self.out.t.filtered += (hi - lo) as u64;
+                    let (p, q) = sum(lo, hi);
+                    x.add(p);
+                    y.add(q);
+                    i += 1;
+                }
+            }
+        }
+        (x, y)
     }
 
     /// Rows `[a, b)`: the direct object children (at depth `d`) of an undecided frame at the window's deepest level,
@@ -1401,6 +1488,7 @@ impl Ctx<'_> {
                     rkd: [0; 257],
                     nm: [0; 257],
                     rcur: RootOut::empty(),
+                    rp: 0,
                 }
                 .run()
             }};
@@ -1652,6 +1740,20 @@ fn shard_answer(ix: &SlimIndex, c: &SCompiled, range: (usize, usize), floor: Flo
         stack.push((n.depth, hi, path, opens(&n)));
     }
     out.sort_by(|x, y| cmp_path(&x.path, &y.path));
+    // A view's breakdowns under a search: the rows its roots and excluded paths hold here (`brk.rs`).
+    let hits = (c.breakdown && c.search.is_some()).then(|| {
+        let span = |key: u64| -> (u32, u32) {
+            if key == FOLDER {
+                (c.lo as u32, c.hi as u32)
+            } else if key & OBJ != 0 {
+                let (a, e) = ix.obj_rows((key & !OBJ) as usize);
+                (a as u32, e as u32)
+            } else {
+                (ix.dlo[key as usize], ix.dhi[key as usize])
+            }
+        };
+        Hits { roots: roots.keys().map(|&k| span(k)).collect(), excl: excl.keys().map(|&k| span(k)).collect() }
+    });
     // In no particular order: the merge sums them by path and sorts them once.
     let roots: Vec<SRoot> = roots.into_values().map(|r| SRoot { path: r.path, a: [r.a.bytes, r.a.files], b: [r.b.bytes, r.b.files], x: [r.xa, r.xb] }).collect();
     let excluded: Vec<SRoot> = excl.into_values().map(|r| SRoot { path: r.path, a: [r.a.bytes, r.a.files], b: [r.b.bytes, r.b.files], x: [0, 0] }).collect();
@@ -1664,6 +1766,7 @@ fn shard_answer(ix: &SlimIndex, c: &SCompiled, range: (usize, usize), floor: Flo
         ages: c.ages,
         mtime: ta.m,
         last_read: if c.ages { day(root_read(ix, c)) } else { None },
+        hits,
     }
 }
 
