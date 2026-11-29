@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::cell::Cell;
-use crate::merge::merge;
+use crate::merge::{merge, Tree};
 use crate::pack::Pack;
 use crate::query::{Expr, OwnerSel, Query};
 use crate::shard::{Floor, ShardAnswer};
@@ -301,7 +301,7 @@ fn reply(status: u16, body: Value) -> Reply {
     Reply { status, body, headers: Vec::new() }
 }
 
-fn error(status: u16, code: &str, message: impl Into<String>) -> Reply {
+pub(crate) fn error(status: u16, code: &str, message: impl Into<String>) -> Reply {
     reply(status, json!({"error": code, "message": message.into()}))
 }
 
@@ -316,6 +316,45 @@ pub fn request_string(method: &str, path: &str, tenant: &str, ts: &str, body: &[
 
 pub fn response_string(tenant: &str, ts: &str, body: &[u8]) -> String {
     format!("v1-resp\n{tenant}\n{ts}\n{}", sha256_hex(body))
+}
+
+/// Replies at least this long go out gzipped to a client that accepts it.
+const GZIP_MIN: usize = 1024;
+
+/// Whether an `Accept-Encoding` value takes gzip (a `q=0` refuses it).
+fn takes_gzip(accept: &str) -> bool {
+    accept.split(',').any(|e| {
+        let mut parts = e.split(';').map(str::trim);
+        parts.next().is_some_and(|c| c.eq_ignore_ascii_case("gzip")) && !parts.any(|p| p.replace(' ', "") == "q=0")
+    })
+}
+
+/// The reply's bytes as sent, and whether they are gzipped: a body of `GZIP_MIN` or more to a client that takes gzip
+/// (the Worker's fetch does, and decodes it before reading: `vmd`'s full views were 220–410 KB of JSON, 250–460 ms
+/// through the tunnel for 20–35 ms of compute, 2026-11-28). The signature stays over the uncompressed body.
+pub fn encode(body: &[u8], accept: Option<&str>) -> (Vec<u8>, bool) {
+    use std::io::Write;
+    if body.len() < GZIP_MIN || !accept.is_some_and(takes_gzip) {
+        return (body.to_vec(), false);
+    }
+    let mut z = flate2::write::GzEncoder::new(Vec::with_capacity(body.len() / 4), flate2::Compression::fast());
+    match z.write_all(body).and_then(|_| z.finish()) {
+        Ok(gz) => (gz, true),
+        Err(_) => (body.to_vec(), false),
+    }
+}
+
+/// The reply's bytes as sent (`encode`) and the headers that say what they are: `content-type`, `content-encoding` when
+/// gzipped, and `x-disky-bytes`, their length: what the Worker's `vmd-bytes` timing reads, since a proxy that re-chunks
+/// a reply (the Cloudflare tunnel, on large ones) drops its `content-length`.
+pub fn wire(body: &[u8], accept: Option<&str>) -> (Vec<u8>, Vec<(&'static str, String)>) {
+    let (sent, gz) = encode(body, accept);
+    let mut h = vec![("content-type", "application/json".to_string())];
+    if gz {
+        h.push(("content-encoding", "gzip".to_string()));
+    }
+    h.push(("x-disky-bytes", sent.len().to_string()));
+    (sent, h)
 }
 
 pub fn sign(key: &[u8], s: &str) -> String {
@@ -430,8 +469,11 @@ impl Server {
                 let path = rq.url().split('?').next().unwrap_or("").to_string();
                 let (r, key) = me.handle(&method, &path, tenant.as_deref(), ts.as_deref(), sig.as_deref(), &body);
                 let out = serde_json::to_vec(&r.body).unwrap();
-                let mut resp = tiny_http::Response::from_data(out.clone()).with_status_code(r.status);
-                resp.add_header(tiny_http::Header::from_bytes("content-type", "application/json").unwrap());
+                let (sent, own) = wire(&out, hdr("accept-encoding").as_deref());
+                let mut resp = tiny_http::Response::from_data(sent).with_status_code(r.status);
+                for (k, v) in own {
+                    resp.add_header(tiny_http::Header::from_bytes(k.as_bytes(), v.as_bytes()).unwrap());
+                }
                 for (k, v) in &r.headers {
                     resp.add_header(tiny_http::Header::from_bytes(k.as_bytes(), v.as_bytes()).unwrap());
                 }
@@ -472,6 +514,7 @@ impl Server {
             ("GET", "/v1/status") => self.status(tenant),
             ("POST", "/v1/view") | ("POST", "/v1/shard") => self.view(tenant, body, path == "/v1/shard"),
             ("POST", "/v1/merge") => merge_req(tenant, body),
+            ("POST", "/v1/series") => crate::series::serve(self, tenant, body),
             _ => error(404, "not-found", path),
         };
         (r, Some(key))
@@ -523,7 +566,7 @@ impl Server {
             Ok(q) => q.flatten(),
             Err(Unsupported(m)) => return error(422, "unsupported", m),
         };
-        let query = Query {
+        let mut query = Query {
             id: String::new(),
             scan: rq.scan.clone(),
             from: rq.from.clone(),
@@ -550,6 +593,15 @@ impl Server {
             (true, _) => return error(400, "bad-request", format!("`shard`: 0..{}", l.shards)),
             (false, _) => (0..l.shards).collect(),
         };
+        // A Δ map (`cell.measure: delta`, specs/vm-mode.md §2.3): a totals round first, whose bound the shards cut against.
+        let delta = if one_shard { Ok(None) } else { crate::delta::prepass(&l.parts, l.shards, &mut query, &self.pool, self.threads) };
+        let delta = match delta {
+            Ok(d) => d.map(|(floor, read)| {
+                touched.add(&read);
+                floor
+            }),
+            Err(e) => return error(400, "bad-request", e.to_string()),
+        };
         let mut shared = None;
         for i in which {
             let (ix, range) = if l.parts.len() > 1 {
@@ -566,7 +618,7 @@ impl Server {
                 });
             }
             let c = shared.as_ref().unwrap();
-            let floor = if one_shard { rq.floor.unwrap_or(Floor::Local) } else { Floor::Local };
+            let floor = if one_shard { rq.floor.unwrap_or(Floor::Local) } else { delta.unwrap_or(Floor::Local) };
             match shard_pass(ix, c, range, floor, &self.pool, &ga, &gb) {
                 Ok((a, t, _)) => {
                     touched.add(&t);
@@ -604,11 +656,29 @@ impl Server {
             "timing": {"pass_ms": pass_ms, "merge_ms": merge_ms, "total_ms": t0.elapsed().as_secs_f64() * 1e3, "rows": touched.rows, "dirs": touched.dirs, "shards": l.shards},
         });
         merge_obj(&mut b, &echo);
+        say_capped(&mut b, &rq.cell, &tree);
+        say_delta(&mut b, &tree);
         if rq.flat {
             b["answer"] = serde_json::to_value(tree.answer("")).unwrap();
         }
         b["tree"] = serde_json::to_value(&tree.root).unwrap();
         reply(200, b)
+    }
+}
+
+/// A capped answer (`cell.max_nodes`, specs/vm-mode.md §2.2) says so: `capped: true`, and its `cell` the rule it was
+/// drawn under (`Cell::at`).
+fn say_capped(b: &mut Value, cell: &Cell, tree: &Tree) {
+    if let Some(c) = &tree.capped {
+        b["cell"] = serde_json::to_value(cell.at(c)).unwrap();
+        b["capped"] = json!(true);
+    }
+}
+
+/// A Δ map's answer (specs/vm-mode.md §2.3) carries its total `G`, what its shares are of: `delta_total`.
+fn say_delta(b: &mut Value, tree: &Tree) {
+    if let Some(g) = tree.delta_total {
+        b["delta_total"] = json!(g);
     }
 }
 
@@ -640,6 +710,8 @@ fn merge_req(tenant: &str, body: &[u8]) -> Reply {
     };
     let tree = merge(rq.answers, &cut, &path, rq.diff);
     let mut b = json!({"v": 1, "tenant": tenant, "path": path, "nodes": tree.nodes, "total": tree.total});
+    say_capped(&mut b, &rq.cell, &tree);
+    say_delta(&mut b, &tree);
     if rq.flat {
         b["answer"] = serde_json::to_value(tree.answer("")).unwrap();
     }
@@ -678,6 +750,29 @@ mod tests {
         assert_eq!(expr_of(&only_neg).ok().unwrap().unwrap(), Expr::Not(Box::new(Expr::Or(vec![Expr::T("a".into()), Expr::T("b".into())]))));
         let re = QueryAst { alts: vec![vec![Matcher { kind: "regex".into(), ..m("x") }]], neg: vec![] };
         assert!(matches!(expr_of(&re), Err(Unsupported(_))));
+    }
+
+    #[test]
+    fn replies_gzip_when_taken() {
+        use std::io::Read;
+        let big = format!("{{\"rows\":\"{}\"}}", "x".repeat(4096)).into_bytes();
+        let (z, gz) = encode(&big, Some("gzip, br"));
+        let mut back = Vec::new();
+        flate2::read::GzDecoder::new(&z[..]).read_to_end(&mut back).unwrap();
+        assert_eq!((gz, back == big, z.len() < big.len()), (true, true, true));
+        assert_eq!(encode(&big, Some("br")), (big.clone(), false));
+        assert_eq!(encode(&big, Some("gzip;q=0")), (big.clone(), false));
+        assert_eq!(encode(&big, None), (big.clone(), false));
+        assert_eq!(encode(b"{}", Some("gzip")), (b"{}".to_vec(), false));
+    }
+
+    #[test]
+    fn replies_say_their_bytes() {
+        let big = format!("{{\"rows\":\"{}\"}}", "x".repeat(4096)).into_bytes();
+        let (z, h) = wire(&big, Some("gzip"));
+        assert_eq!(h, vec![("content-type", "application/json".to_string()), ("content-encoding", "gzip".to_string()), ("x-disky-bytes", z.len().to_string())]);
+        assert_eq!((z.len() < big.len(), wire(&big, Some("gzip")).0 == z), (true, true));
+        assert_eq!(wire(b"{}", Some("gzip")), (b"{}".to_vec(), vec![("content-type", "application/json".to_string()), ("x-disky-bytes", "2".to_string())]));
     }
 
     #[test]

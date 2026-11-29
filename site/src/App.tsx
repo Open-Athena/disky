@@ -3,7 +3,7 @@ import { keepPreviousData, useQueries, useQuery, useQueryClient } from '@tanstac
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { Link, useLocation, useNavigate, useNavigationType } from 'react-router-dom'
-import { MdLayers } from 'react-icons/md'
+import { MdLayers, MdOutlinePushPin, MdPushPin } from 'react-icons/md'
 import { useActions } from 'use-kbd'
 import { stringParam, useUrlState } from 'use-prms'
 import { bareEmpty, legacyOwner, ownerParam } from './ownerParam'
@@ -259,6 +259,8 @@ function AppContent() {
   // Brushing: the view's child (by name) hovered in either the treemap or its
   // children table, lit in both (a ring on the cell, the row's hover tint).
   const [brush, setBrush] = useState<string | null>(null)
+  // The diff's own brush: its map's top-level cell and its table's row, by `DiffNode` key, lit in each other.
+  const [diffBrush, setDiffBrush] = useState<string | null>(null)
   // The date brush shared by the map's gradient key and the age chart's bars.
   const [band, setBand] = useState<DayBand | null>(null)
   useEffect(() => {
@@ -463,6 +465,16 @@ function AppContent() {
     }
     return picks
   }, [asof, earlier, times])
+  // The duration buttons: the presets, plus the window's own length as a lit chip, in order, when it isn't one of them.
+  const durationPicks = useMemo(() => {
+    const picks: { label: string; ms: number; scan: string; current?: true }[] = [...spanPicks]
+    if (!asof || !diffPrev || picks.some(p => p.scan === diffPrev)) return picks
+    const ms = scanInstant(asof, times) - scanInstant(diffPrev, times)
+    if (!(ms > 0)) return picks
+    const i = picks.findIndex(p => p.ms > ms)
+    picks.splice(i < 0 ? picks.length : i, 0, { label: fmtSpan(ms), ms, scan: diffPrev, current: true })
+    return picks
+  }, [spanPicks, asof, diffPrev, times])
   // Lazy drill (specs/done/path-index-lazy-drill.md step 3, now the primary
   // source): the map's base is the store root's answer, and every level of
   // the drilled path gets its own subtree queries, grafted in depth order
@@ -1743,6 +1755,16 @@ function AppContent() {
                   : <ScanCombobox value={diffPrev} scans={earlier} onChange={setFrom} label="Diff from scan" fmt={fmtS} />}
               </Explain>
             </>)}
+            {/* Each end's mode sits by its picker (Ryan, 2026-11-28): a pin. The start, unpinned, tracks a duration
+                back from the end (the buttons after the pickers); the end, unpinned, follows the latest scan. */}
+            <Explain text={startPinned
+              ? <>Start is <b>pinned</b> to this scan: the window's near end stays put as new scans arrive. Click to track a duration back from the end instead.</>
+              : <>Start tracks a <b>duration</b> back from the end (the buttons after the pickers): the window keeps its length as new scans arrive. Click to pin it to this scan.</>}>
+              <button type="button" className={`d-pin${startPinned ? ' on' : ''}`} aria-pressed={startPinned} aria-label={startPinned ? 'Start pinned to its scan' : 'Start tracks a duration'}
+                onClick={() => startPinned ? setSpan(asof && diffPrev ? spanTo(asof, diffPrev) : undefined) : setFrom(diffPrev ?? undefined)}>
+                {startPinned ? <MdPushPin /> : <MdOutlinePushPin />}
+              </button>
+            </Explain>
             <span className="arrow"> → </span>
             {nudges('to', <>
               {union && asof
@@ -1750,7 +1772,19 @@ function AppContent() {
                     fallback={<ScanCombobox value={asof} scans={scans} onChange={setDP} label="Diff to scan (the page's scan)" fmt={fmtS} />} />
                 : <ScanCombobox value={asof} scans={scans} onChange={setDP} label="Diff to scan (the page's scan)" fmt={fmtS} />}
             </>)}
-            {diffSpanMs !== undefined && diffSpanMs > 0 && (
+            {endIsLatest && (
+              <Explain text={endPinned
+                ? <>End is <b>pinned</b> to this scan. Click to follow the latest scan as new ones arrive.</>
+                : <>End follows the <b>latest</b> scan as new ones arrive. Click to pin it to this scan.</>}>
+                <button type="button" className={`d-pin${endPinned ? ' on' : ''}`} aria-pressed={endPinned} aria-label={endPinned ? 'End pinned to its scan' : 'End follows the latest scan'}
+                  onClick={() => setEndPin(!endPinned)}>
+                  {endPinned ? <MdPushPin /> : <MdOutlinePushPin />}
+                </button>
+              </Explain>
+            )}
+            {/* The window's length: among the duration buttons when the start tracks one (a lit chip of its own when it
+                isn't a preset), else beside the pickers. */}
+            {(startPinned || durationPicks.length === 0) && diffSpanMs !== undefined && diffSpanMs > 0 && (
               <Tooltip content={<>
                 <div>{fmtS(diffPrev)} → {fmtS(asof)}</div>
                 {spanUnits(diffSpanMs).map(u => <div key={u}>{u}</div>)}
@@ -1758,44 +1792,20 @@ function AppContent() {
                 <span className="d-span" tabIndex={0} aria-label={`diff window: ${fmtSpan(diffSpanMs)}`}>{fmtSpan(diffSpanMs)}</span>
               </Tooltip>
             )}
-            <span className="d-modes">
-              <span className="gran d-mode" role="radiogroup" aria-label="Diff start">
-                <span className="d-mode-lbl">start</span>
-                <Explain text={<>Start tracks a <b>duration</b> back from the end (the buttons beside it): the window keeps its length as new scans arrive.</>}>
-                  <button type="button" role="radio" aria-checked={!startPinned} className={startPinned ? '' : 'on'}
-                    onClick={() => startPinned && setSpan(asof && diffPrev ? spanTo(asof, diffPrev) : undefined)}>duration</button>
-                </Explain>
-                <Explain text={<>Start is <b>pinned</b> to the scan picked on the left: the window's near end stays put as new scans arrive.</>}>
-                  <button type="button" role="radio" aria-checked={startPinned} className={startPinned ? 'on' : ''}
-                    onClick={() => !startPinned && setFrom(diffPrev ?? undefined)}>pinned</button>
-                </Explain>
+            {!startPinned && durationPicks.length > 0 && (
+              <span className="gran spans" role="radiogroup" aria-label="Diff span (back from the after scan)">
+                {durationPicks.map(({ label, ms, scan, current }) => (
+                  <Explain key={label} text={current
+                    ? <>The window now: {fmtS(scan)} → {fmtS(asof)} ({spanUnits(ms).join(' · ')}), not one of the presets</>
+                    : <>Diff over the last {label}: {fmtS(scan)} → {fmtS(asof)}</>}>
+                    <button role="radio" aria-checked={diffPrev === scan} className={`${diffPrev === scan ? 'on' : ''}${current ? ' current' : ''}`}
+                      onClick={() => !current && setSpan(scan === prevScan ? undefined : ms)}>
+                      {label}
+                    </button>
+                  </Explain>
+                ))}
               </span>
-              {!startPinned && spanPicks.length > 0 && (
-                <span className="gran spans" role="radiogroup" aria-label="Diff span (back from the after scan)">
-                  {spanPicks.map(({ label, ms, scan }) => (
-                    <Explain key={label} text={<>Diff over the last {label}: {fmtS(scan)} → {fmtS(asof)}</>}>
-                      <button role="radio" aria-checked={diffPrev === scan} className={diffPrev === scan ? 'on' : ''}
-                        onClick={() => setSpan(scan === prevScan ? undefined : ms)}>
-                        {label}
-                      </button>
-                    </Explain>
-                  ))}
-                </span>
-              )}
-              {endIsLatest && (
-                <span className="gran d-mode" role="radiogroup" aria-label="Diff end">
-                  <span className="d-mode-lbl">end</span>
-                  <Explain text={<>End follows the <b>latest</b> scan as new ones arrive.</>}>
-                    <button type="button" role="radio" aria-checked={!endPinned} className={endPinned ? '' : 'on'}
-                      onClick={() => endPinned && setEndPin(false)}>latest</button>
-                  </Explain>
-                  <Explain text={<>End is <b>pinned</b> to the scan picked on the right.</>}>
-                    <button type="button" role="radio" aria-checked={endPinned} className={endPinned ? 'on' : ''}
-                      onClick={() => !endPinned && setEndPin(true)}>pinned</button>
-                  </Explain>
-                </span>
-              )}
-            </span>
+            )}
             {diff && !diffStale ? null : diffErr && !diffStale && /^(404|409)/.test(diffErr.message) ? (
               <span className="tab-note">
                 {' '}· {diffErr.message.startsWith('404')
@@ -1826,10 +1836,10 @@ function AppContent() {
                   the chart follow, and the diff itself re-reads at the new
                   prefix (its rows are relative to the drilled path). The diff
                   stays where it was on screen (`holdDiff`). */}
-              <DiffTreemap model={diffModel} onDrill={rel => { holdDiff(); drillTo([...diffSegs, ...rel]) }} onOpen={rel => openObject([...diffSegs, ...rel])} hrefs={{ drill: rel => cellHrefs.drill([...diffSegs, ...rel]), open: rel => cellHrefs.open([...diffSegs, ...rel]) }} />
+              <DiffTreemap model={diffModel} onDrill={rel => { holdDiff(); drillTo([...diffSegs, ...rel]) }} onOpen={rel => openObject([...diffSegs, ...rel])} hrefs={{ drill: rel => cellHrefs.drill([...diffSegs, ...rel]), open: rel => cellHrefs.open([...diffSegs, ...rel]) }} brush={diffBrush} onBrush={setDiffBrush} />
               {/* The map's tabular twin: the same cells as rows, sortable; a
                   row's name drills like its cell. */}
-              <DiffTable model={diffModel} scheme={store.scheme} segs={diffSegs} onDrill={rel => { holdDiff(); drillTo([...diffSegs, ...rel]) }} onOpen={rel => openObject([...diffSegs, ...rel])} />
+              <DiffTable model={diffModel} scheme={store.scheme} segs={diffSegs} onDrill={rel => { holdDiff(); drillTo([...diffSegs, ...rel]) }} onOpen={rel => openObject([...diffSegs, ...rel])} brush={diffBrush} onBrush={setDiffBrush} />
               {diffStaleOther || diffStale
                 ? <Busy label={`aligning ${fmtS(diffPrev)} → ${fmtS(asof)}…`} />
                 : diffRefining

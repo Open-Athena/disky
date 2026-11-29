@@ -10,6 +10,7 @@ import { FaRegCopy } from 'react-icons/fa6'
 import { pathCopy, pathCrumbs, pathLead, pathText } from './pathCrumbs'
 import { PrefixStageAction, tableCoverItem, useStagedIndex } from './StageAction'
 import { useCanStage } from './auth'
+import { stageRefusal } from './stageRefuse'
 import { cellAction, type CellHrefs } from './objects'
 import { canonId, UserChip, ghHandle, shortName } from './UserChip'
 import { newestLabel, shareOfTotal } from './viewNums'
@@ -516,7 +517,7 @@ export function Treemap({ root, mode, shade = 'none', userIdx, dateRange, readRa
           <div className="root-owner">
             {/* The folder itself, beside its owner: the same trash as its row one level up (never a whole bucket). */}
             <OwnerControls uri={uriOf(path)} idx={ownerIdx!} node={node} lensed={ownerLensed} userIdx={userIdx} onPickUser={onPickUser}
-              stage={stageHere && store.staging && canStage
+              stage={stageHere && store.staging && canStage && !stageRefusal(path.slice(1).map(n => n.name), true)
                 ? <PrefixStageAction item={tableCoverItem(node, path.slice(1).map(n => n.name).join('/'))} scheme={schemeOf(path)} fmtBytes={fmtBytes} mark={staged?.markOf(uriOf(path), true) ?? null} />
                 : null} />
             {keys}
@@ -747,10 +748,11 @@ export function Treemap({ root, mode, shade = 'none', userIdx, dateRange, readRa
       path={path}
       onPathChange={onPathChange}
       onCellHover={onBrush ? (n, p) => onBrush(n && p.length > (path?.length ?? 1) ? p[path?.length ?? 1].name : null) : undefined}
-      // Brushing rings the table's hovered row; a cell the open plan holds itself (`useStagedIndex`, as the
-      // table marks it) gets a thin inset ring in the deletion hue, its size and colour untouched.
-      lens={brush || ringed?.size ? (kid, p, depth, _ctx, style) => {
-        if (brush && depth === 0 && kid.name === brush) return { ...style, ring: { color: 'var(--ink)', width: 2 } }
+      // Brushing puts the table's hovered row in the spotlight (lit above every cell, the rest dimmed); a cell the
+      // open plan holds itself (`useStagedIndex`, as the table marks it) gets a thin inset ring in the deletion hue,
+      // its size and colour untouched.
+      spotlight={brush ? kid => kid.name === brush : undefined}
+      lens={ringed?.size ? (kid, p, depth, _ctx, style) => {
         if (ringed?.size && !kid.name.startsWith('(') && ringed.isItem(uriOf(p[p.length - 1] === kid ? p : [...p, kid]), kid.kind !== 'file')) return { ...style, ring: { color: 'var(--s3)', width: 3, inset: true } }
         return undefined
       } : undefined}

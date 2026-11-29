@@ -1,8 +1,11 @@
 /** VM mode's Worker-side adapter (specs/vm-mode.md §7): a parsed view as `vmd`'s `/v1/view` request, its answer as
- * `/api/subtree`'s or `/api/diff`'s body, and the signatures both ways (§4.3). Pure (WebCrypto only); `vmServe.ts`
+ * `/api/subtree`'s or `/api/diff`'s body, a series' `/v1/series` request and its answer as `/api/series`' points, and
+ * the signatures both ways (§4.3). Pure (WebCrypto only); `vmServe.ts`
  * is the routes' side (the session's pin, the `vmd` client, the fallback; specs/vm-pilot.md step 4). */
+import { descend, type Side } from './descend.js'
 import type { QueryAst } from './queryAst.js'
 import type { OwnerScope } from './scope.js'
+import type { Pt, RootRow } from './series.js'
 import { ATTEN_DEFAULT, type DiffRow, type ViewNode } from './view.js'
 
 const { ceil, log2, max, min, round } = Math
@@ -19,6 +22,10 @@ export interface VmCell {
   atten_log2: number
   depth?: number
   floor_bytes?: number
+  /** The most nodes the view draws: past it, `vmd` tightens the share (else raises the floor) a power of 2 at a time. */
+  max_nodes?: number
+  /** A diff's Δ map (specs/vm-mode.md §2.3): its cells by change, as the index reader's descent draws them. */
+  measure?: 'delta'
 }
 
 export type VmOwners = { in: string[] } | { not_in: string[] }
@@ -48,6 +55,8 @@ export interface VmNode {
   matched?: true
   children?: VmNode[]
   folded?: number
+  /** A Δ map's node that expands (it changed enough to hold a cell below): only these list children. */
+  open?: true
 }
 
 export interface VmAnswer {
@@ -58,8 +67,13 @@ export interface VmAnswer {
   from?: string
   to?: string
   path: string
+  /** The rule the tree was drawn under: the request's, or, when it drew more than `max_nodes` (`capped`), its
+   *  tightened share or raised floor (and the window it kept). */
   cell: VmCell
+  capped?: true
   total: { bytes: number; objects: number; bytes_to?: number; objects_to?: number }
+  /** A Δ map's total `G` under a share: what the share is of (the index reader's floor is `G · minArea / (w · h)`). */
+  delta_total?: number
   nodes: number
   tree: VmNode
   timing: { pass_ms: number; merge_ms: number; total_ms: number; rows: number; dirs: number; shards: number }
@@ -108,16 +122,22 @@ export interface VmViewOpts {
    *  composite's one threshold (`/api/subtree`'s `threshold`, as the index reader takes it). The window is then
    *  `1 + ⌈share_log2 / atten_log2⌉` (no deeper node clears a floor that is the composite's share), unless `maxDepth`. */
   floorBytes?: number
+  /** The cap on drawn nodes (`cell.max_nodes`). */
+  maxNodes?: number
+  /** A diff's Δ map (`cell.measure: delta`, specs/vm-mode.md §2.3): what the index reader's descent answers. Its window
+   *  is `vmd`'s to find (its thresholds are shares of the change, not of the view), unless `maxDepth`. */
+  delta?: boolean
   deadlineMs?: number
 }
 
 export function vmRequest(o: VmViewOpts): VmViewRequest {
   const a = attenLog2(o.atten ?? ATTEN_DEFAULT)
   const s = shareLog2(o.w, o.h, o.minArea)
-  const depth = o.maxDepth ? min(64, o.maxDepth) : o.floorBytes !== undefined && a > 0 ? min(64, 1 + ceil(s / a)) : undefined
+  const depth = o.maxDepth ? min(64, o.maxDepth) : o.floorBytes !== undefined && a > 0 && !o.delta ? min(64, 1 + ceil(s / a)) : undefined
+  const rest = { ...(depth ? { depth } : {}), ...(o.maxNodes ? { max_nodes: o.maxNodes } : {}), ...(o.delta ? { measure: 'delta' as const } : {}) }
   const cell: VmCell = o.floorBytes !== undefined
-    ? { atten_log2: a, floor_bytes: ceil(o.floorBytes), ...(depth ? { depth } : {}) }
-    : { share_log2: s, atten_log2: a, ...(depth ? { depth } : {}) }
+    ? { atten_log2: a, floor_bytes: ceil(o.floorBytes), ...rest }
+    : { share_log2: s, atten_log2: a, ...rest }
   const owners = vmOwners(o)
   return {
     pins: o.pins,
@@ -142,9 +162,11 @@ const viewNode = (n: VmNode): ViewNode => ({
   ...(n.matched ? { matched: true as const } : {}),
 })
 
-/** The byte threshold a drawn child of the folder clears (what `/api/subtree`'s `threshold` reports). */
+/** The byte threshold a drawn child of the folder clears (what `/api/subtree`'s `threshold` reports), under the rule
+ *  the answer was drawn by (`a.cell`: a capped answer's tightened one). A Δ map's (`/api/diff`'s, as the descent's
+ *  floor): its share of the map's total `G`, below the folder's children. */
 export const vmThreshold = (a: VmAnswer): number => {
-  const t = max(a.total.bytes, a.total.bytes_to ?? 0)
+  const t = a.cell.measure === 'delta' ? a.delta_total ?? 0 : max(a.total.bytes, a.total.bytes_to ?? 0)
   return max(a.cell.floor_bytes ?? 0, a.cell.share_log2 === undefined ? 0 : t / 2 ** a.cell.share_log2)
 }
 
@@ -176,19 +198,115 @@ const status = (r: Pick<DiffRow, 'bytes_before' | 'bytes_after' | 'objects_befor
   : 'unchanged'
 
 /** `/api/diff`'s rows and totals from a diff's answer: every node (pre-order), its path relative to the folder, an
- *  `(other)` under its parent's path; `expanded` where the node's children are drawn. */
+ *  `(other)` under its parent's path; `expanded` where rows of its children are kept. A subtree with no change in it is
+ *  its top node alone, unexpanded, as the index reader's walk leaves it: `vmd` draws by max(before, after), so it sends
+ *  every unchanged node its cell rule passes, and `capDiffRows` keeps each expanded one, its whole drawn subtree (40,763
+ *  rows for a folder of r2's that hadn't changed). An unexpanded unchanged row is filler: `capDiffRows` counts it as
+ *  drawn (out of its parent's `(other)`) and leaves it out of the answer. */
 export function diffBody(a: VmAnswer): { rows: DiffRow[]; bytes_before: number; bytes_after: number; objects_before: number; objects_after: number } {
-  const rows: DiffRow[] = []
-  const walk = (n: VmNode, rel: string, depth: number) => {
+  /** `n`'s children's rows, and whether any node below `n` changed. */
+  const walk = (n: VmNode, rel: string, depth: number): { rows: DiffRow[]; changed: boolean } => {
+    const rows: DiffRow[] = []
+    let changed = false
     for (const c of n.children ?? []) {
       const p = rel ? `${rel}/${c.name}` : c.name
       const sides = { bytes_before: c.bytes, bytes_after: c.bytes_to ?? 0, objects_before: c.objects, objects_after: c.objects_to ?? 0 }
-      rows.push({ path: p, depth: depth + 1, kind: c.kind, status: status(sides), ...sides, ...(c.children?.length ? { expanded: true as const } : {}) })
-      walk(c, p, depth + 1)
+      const st = status(sides)
+      const below = walk(c, p, depth + 1)
+      const row: DiffRow = { path: p, depth: depth + 1, kind: c.kind, status: st, ...sides }
+      if (st === 'unchanged' && !below.changed) {
+        rows.push(row)
+        continue
+      }
+      changed = true
+      rows.push(below.rows.length ? { ...row, expanded: true } : row, ...below.rows)
     }
+    return { rows, changed }
   }
-  walk(a.tree, '', 0)
+  const { rows } = walk(a.tree, '', 0)
   return { rows, bytes_before: a.total.bytes, bytes_after: a.total.bytes_to ?? 0, objects_before: a.total.objects, objects_after: a.total.objects_to ?? 0 }
+}
+
+/** `/v1/series`'s request (specs/vm-mode.md §4.5): a path's bytes and objects at each of `scans`, in that order; with
+ *  `roots`, each top-level child's too (the store root's only). */
+export interface VmSeriesRequest {
+  pins: VmPins
+  path: string
+  scans: string[]
+  roots?: true
+  deadline_ms?: number
+}
+
+/** `/v1/series`'s answer: per asked scan (each array aligned with `scans`), the path's bytes and objects (every
+ *  object version under it live at the scan), and each top-level child's holding an object at any of them. */
+export interface VmSeries {
+  v: 1
+  tenant: string
+  pins: VmPins
+  path: string
+  scans: string[]
+  bytes: number[]
+  objects: number[]
+  roots?: { name: string; bytes: number[]; objects: number[] }[]
+  timing: { pass_ms: number; total_ms: number; rows: number; shards: number }
+}
+
+export const vmSeriesRequest = (o: { pins: VmPins; path: string; scans: readonly string[]; roots?: boolean; deadlineMs?: number }): VmSeriesRequest => ({
+  pins: o.pins,
+  path: o.path.replace(/\/+$/, ''),
+  scans: [...o.scans],
+  ...(o.roots ? { roots: true as const } : {}),
+  ...(o.deadlineMs ? { deadline_ms: o.deadlineMs } : {}),
+})
+
+/** `/api/series`' points from a series' answer, as the index reader reads them (`readRootAgg`, `readRootRows`): a scan
+ *  where the path holds no object has no point (the path isn't in that scan). With `split` (`split=roots`, the store
+ *  root's), every scan has one, the sum of its roots, and its roots are those holding an object then. */
+export function seriesPoints(a: VmSeries, split: boolean): { points: Pt[]; roots: Map<string, RootRow[]> } {
+  const points: Pt[] = []
+  const roots = new Map<string, RootRow[]>()
+  a.scans.forEach((date, i) => {
+    if (split) roots.set(date, (a.roots ?? []).filter(r => r.objects[i] > 0).map(r => ({ path: r.name, b: r.bytes[i], o: r.objects[i] })))
+    if (split || a.objects[i] > 0) points.push({ date, b: a.bytes[i], o: a.objects[i] })
+  })
+  return { points, roots }
+}
+
+/** A Δ map's rows (`cell.measure: delta`, specs/vm-mode.md §2.3), as the index reader's descent draws them: its
+ *  best-first rounds (`descend`) over `vmd`'s tree, each round's children a taken node's drawn ones, a child expanding
+ *  where `vmd` marked it `open`; so the stop at `top` changed leaves, and what it leaves unexpanded (`skipped`), are the
+ *  descent's. `depth`: the request's cap on levels below the folder. */
+export async function deltaRows(a: VmAnswer, o: { top: number; depth?: number }): Promise<{ rows: DiffRow[]; expansions: number; skipped: number }> {
+  const join = (p: string, name: string) => (p ? `${p}/${name}` : name)
+  const isOther = (n: VmNode) => n.name === '(other)' && n.folded !== undefined
+  const byPath = new Map<string, VmNode>()
+  const index = (n: VmNode, p: string) => {
+    byPath.set(p, n)
+    for (const c of n.children ?? []) if (!isOther(c)) index(c, join(p, c.name))
+  }
+  index(a.tree, a.path)
+  // A side with nothing on it is absent; the folder's, as the descent reads it, with no bytes.
+  const sideOf = (bytes: number, objects: number, kind: 'file' | 'dir'): Side => (bytes || objects ? { b: bytes, o: objects, kind } : null)
+  const ra = a.total.bytes ? sideOf(a.total.bytes, a.total.objects, 'dir') : null
+  const rb = a.total.bytes_to ? sideOf(a.total.bytes_to, a.total.objects_to ?? 0, 'dir') : null
+  return descend({
+    path: a.path,
+    dP: a.path === '' ? 0 : a.path.split('/').length,
+    ra,
+    rb,
+    top: o.top,
+    ...(o.depth != null ? { depth: o.depth } : {}),
+    level: async take => {
+      const out = new Map<string, { a: Side; b: Side }>()
+      for (const it of take) {
+        for (const c of byPath.get(it.p)?.children ?? []) {
+          if (!isOther(c)) out.set(join(it.p, c.name), { a: sideOf(c.bytes, c.objects, c.kind), b: sideOf(c.bytes_to ?? 0, c.objects_to ?? 0, c.kind) })
+        }
+      }
+      return out
+    },
+    expands: c => byPath.get(c.p)?.open === true,
+  })
 }
 
 const enc = new TextEncoder()

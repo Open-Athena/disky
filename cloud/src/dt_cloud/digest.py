@@ -765,8 +765,8 @@ def converge_config(tpl: Template, root: str) -> dict:
     renderer's config (`cfg_json`) and params, the replies' (`Template.reply_json` without the month's triggers, which
     it reads from D1), and the converge's own settings (the snapshots ``root``, the state and preview templates, the
     variants, the OP's sender, pinning). The site's `DIGEST_CONFIG` var holds it, `dt-cloud digest-config` prints it, and
-    a test checks the two agree. What phase 1 doesn't converge (the cost template, a provisional reply, the quota alert,
-    the split reply, Discord) is carried as is: the Worker refuses a config using it, by name."""
+    a test checks the two agree. What a Worker doesn't converge yet (the split reply, Discord) is carried as is: the
+    Worker refuses a config using it, by name."""
     cfg = tpl.cfg
     reply = {"quota_marks": cfg.quota_marks, "total_headline": cfg.total_headline, **({"reply_lines": True} if cfg.reply_lines else {}),
              "reply_hour": cfg.reply_hour, "provisional": cfg.provisional, "alert_pct": cfg.alert_pct, "op_sender": cfg.op_sender()}
@@ -779,6 +779,8 @@ def converge_config(tpl: Template, root: str) -> dict:
         "root": root, "state": cfg.state, "preview": cfg.preview, "variant": cfg.variant, "variants": list(tpl.variants),
         "edited_variants": list(tpl.edited_variants), "track_scan": tpl.track_scan, "pin": cfg.pin, "split_reply": cfg.split_reply,
         "discord": cfg.discord_webhook_env is not None, "title": cfg.title, "op_sender": cfg.op_sender(),
+        # the Discord twin's state dir (`state_path`, keyed by the webhook's id), where there is one
+        **({"discord_state": cfg.discord_state} if cfg.discord_webhook_env is not None else {}),
     }
 
 

@@ -80,9 +80,9 @@ Through `JobBackend`:
 - `dt-cloud scan box submit` ("A scan on the box", below): a deployment's whole scan head as one local job.
 - `vm_pack.submit` and `access_jobs.submit` (submit only, not waited on). `vm-pack`'s spec runs locally as is unless it names `secrets` (a non-GCS store's credentials).
 
-Still on raw Batch (known gaps):
+Outside `JobBackend` (known gaps):
 - `scan_tasks` (`scan-run task`): it clones its worker's spec from its own controller's Batch job (`$BATCH_JOB_UID`) and checks an existing worker against Batch's stored job; it only exists inside a Batch controller.
-- Nextflow's `google-batch` executor (`scan_head`), the Fray backend (`scan_backend_fray`). A scan on the box doesn't use either: its head runs Nextflow's local executor inside a local job of its own.
+- Nextflow's `google-batch` executor (`scan_head`), on Batch; the Fray backend (`scan_backend_fray`), on a fray `Client` (`LocalClient` today, Iris later), not Batch. A scan on the box uses neither: its head runs Nextflow's local executor inside a local job of its own.
 - `batch_events.submit` (a compaction submitted from Batch's own state-change events).
 - The shell's `dt-cloud batch submit`, `job submit-listing` (the listing fan-out, `wait_jobs`), `job submit-reviewed`; `job status|logs|watch|metrics` and `batch-cancel` (`cancel_labelled`) read Batch only.
 - The site's REST submits (`_lib/sweepDispatch.ts`, `_lib/cwBatch.ts`) and `BatchCron` bodies (Cloud Scheduler posts them).
@@ -125,14 +125,18 @@ Per request, after the gate, the scan checks and the restriction checks, so a `v
 |---|---|
 | `/api/subtree`: the map, a drill, `depth=`, `cl=` (classes) | `vmd` |
 | `/api/diff`: `dm=max`, `summary=1`, `depth=`, `cl=`; `dm=delta` where `DIFF_DESCENT` is off (it reads as `max` there) | `vmd` (rows cut to `top` as the index reader's: `capDiffRows`) |
+| `/api/diff` `dm=delta` under `DIFF_DESCENT = "1"` (r2.oa.dev's default diff; the index reader's answer is its descent's) | `vmd`'s Δ map (`cell.measure: delta`, specs/vm-mode.md §2.3), drawn as the descent's rows (its rounds and its stop at `top`: `deltaRows`) |
 | a union or group root (r2.oa.dev's main map is the union of `primary` and `meta`) | each member as its own request: the primary's from `vmd` under the composite's one byte floor (`cell.floor_bytes`), a store without a tenant (`meta`) from the indexes |
-| `/api/diff` `dm=delta` under `DIFF_DESCENT = "1"` (r2.oa.dev's default diff) | `idx`: `vmd` draws by max(before, after), the descent by change |
 | `q=` on either | `idx`: `vmd`'s answer has no match lists (`matched`, `matchCount`) yet (specs/vm-mode.md §7.2) |
 | `lens=`, `o=`, `by=` | `idx`: `vmd` doesn't fold the live ledger yet (§2.1) |
 | a path-restricted link | `idx`: never sent to `vmd` (§4.3) |
-| `/api/series`, `/api/name-summary` | `idx`: `vmd` has neither yet |
+| `/api/series`: a path's series, the store root's `split=roots`, a group root's members, a union root's primary | `vmd` (`/v1/series`, specs/vm-mode.md §4.5; the body the index reader's, byte for byte) |
+| `/api/series` with `lens=`, `o=`, `cl=`, `q=` or `paths=` | `idx`: the live ledger (§2.1), a class scope's apportioned object counts, a filter's match roots |
+| `/api/name-summary` | `idx`: `vmd` has no name summary yet |
 
-A `vm` subtree's nodes carry no `mtime`, `last_read`, `owners`, `class_bytes` or `provenance` (§7.2), and its answer's note says so: the map's tree color is unaffected, the written / read / owner colors have nothing to draw. A `vm` body is `vmAdapter`'s (`tier: "vm"`, `index: "vm:<gen>/<manifest>"`) plus `vm: {tenant, pins, ms}`.
+A `vm` subtree's nodes carry no `mtime`, `last_read`, `owners`, `class_bytes` or `provenance` (§7.2), and its answer's note says so: the map's tree color is unaffected, the written / read / owner colors have nothing to draw. A `vm` map or diff body is `vmAdapter`'s (`tier: "vm"`, `index: "vm:<gen>/<manifest>"`) plus `vm: {tenant, pins, ms}`; a `vm` series body is exactly the index reader's (its points from `vmd`'s sums, the tier-less scans' `meta.json` points filled in by the Worker as before).
+
+**A series** (`/api/series`) asks `vmd` for every scan the index reader would answer (`pathScans`), and falls back unless the pack holds them all: one newer than the pack is caught by the status (as a map's), one the pack never held (a scan in D1's `index_schema` older than the interval store's generation) by `vmd`'s `400` (`no scan <id>`), named in the note.
 
 **Fallback.** A `vm` session's request goes to the indexes, saying why, when `vmd`: is unreachable or its status unsigned (the reason cached per isolate for 10 s, so a down box costs one 3 s timeout per isolate per window, not one per request); has no pack for the tenant, or is loading its first one; holds no scan as new as the request's; answers anything but `200` (a `400` for a class its pack doesn't hold, a `503` mid-swap, a `504` past the 6 s deadline; the fetch itself is given up at 8 s); or signs its answer with another key. A `409 pins` (a new pack swapped in since the status was read) is asked once more at the pins `vmd` names. Never a partial answer: `vmd` answers whole or not at all.
 
@@ -140,16 +144,18 @@ A `vm` subtree's nodes carry no `mtime`, `last_read`, `owners`, `class_bytes` or
 
 - `Server-Timing: be;desc="vm"` / `"idx"` / `"idx-fallback"` (a `vm` session answered by the indexes), on every `/api/subtree`, `/api/diff`, `/api/series` and `/api/name-summary` response while VM mode is on. A union or group root says its members' composite: any fallback makes it `idx-fallback`, else any `vm` part makes it `vm`; a store with no tenant is `idx` and named in the note, not a fallback.
 - `x-disky-be-note`: why it fell back, or what a `vm` answer leaves out (ASCII, at most 300 characters).
-- Timing entries on a `vm` answer: `vm-status` (the status read: ~0 when cached), `vmd` (the round trip), `vmd-pass` / `vmd-total` (`vmd`'s own timing), beside the usual `auth`, `pre`, `match`, `total`.
+- Timing entries on a `vm` answer: `vm-status` (the status read: ~0 when cached), `vmd` (the round trip), `vmd-pass` / `vmd-total` (`vmd`'s own timing), `vmd-bytes` (its reply's bytes on the wire, gzipped or not, as `dur`: the reply's `x-disky-bytes`, which `vmd` sets on every reply, else its `content-length`, which the tunnel drops from the large replies it re-chunks; absent when it has neither), beside the usual `auth`, `pre`, `match`, `total`.
 - **The badge** (`BackendBadge`, in the top bar beside the avatar): `vm` (blue), `idx` (grey) or `idx*` (red: a fallback), for the newest map or diff answer; its tooltip names the session's pin, each request kind's latest backend with its note, and a link re-pinning the session to the other backend. No badge until an answer names a backend, so none with VM mode off.
 
 ### Caching
 
-A `vm` answer is kept (colo + KV, as any answer) under the index reader's key for the same request plus `&be=vm&vv=<VM_RESPONSE_V>&vp=<gen>/<manifest>` (`vmKey`): an `idx` session never computes that key, so it never reads a `vm` answer, and a new pack's pins never hit an old pack's entry. An answer is stored under the pins it came back with. No index reader's body or key changed, so neither `CACHE_V` nor the static filter's `RESPONSE_V` moved; `VM_RESPONSE_V` (1) versions the `vm` bodies alone.
+A `vm` answer is kept (colo + KV, as any answer) under the index reader's key for the same request plus `&be=vm&vv=<VM_RESPONSE_V>&vp=<gen>/<manifest>` (`vmKey`): an `idx` session never computes that key, so it never reads a `vm` answer, and a new pack's pins never hit an old pack's entry. An answer is stored under the pins it came back with. No index reader's body or key changed, so neither `CACHE_V` nor the static filter's `RESPONSE_V` moved; `VM_RESPONSE_V` (5 since `/api/series` from `vmd`, 6 since the Δ map's) versions the `vm` bodies alone. A Δ map's key is the descent's (it carries `&dm=d<DESCENT_V>`), so it never meets a plain diff's.
 
 ### Tests
 
-`functions/_lib/vmServe.test.ts` (the pin, the cookie, the share, the stamps and composites, which kinds go to `vmd`; the client against a fake `vmd`: status caching, a down box, a newer scan, the `409` retry, unsigned replies, a member read's floor; the diff body), `functions/api/vmServing.test.ts` (the routes over two fixture scans and a fake `vmd`, `_lib/testVmd.ts`: a `vm` session's map and diff from `vmd`, an `idx` session never served a `vm` entry from the shared cache, a fallback with its reason, VM mode off, a union root's composite), `src/backend.test.ts` (the page's pin, the URL and `/api/` carrying, the badge's state).
+`functions/_lib/vmServe.test.ts` (the pin, the cookie, the share, the stamps and composites, which kinds go to `vmd`; the client against a fake `vmd`: status caching, a down box, a newer scan, the `409` retry, unsigned replies, a member read's floor, a series' request and an answer naming other scans; the diff body, and a Δ map's: its rows, its stop at `top`, its floor; which series go to `vmd`), `functions/api/vmServing.test.ts` (the routes over two fixture scans and a fake `vmd`, `_lib/testVmd.ts`: a `vm` session's map and diff from `vmd`, an `idx` session never served a `vm` entry from the shared cache, a fallback with its reason, VM mode off, a union root's composite; over the interval store's `g2` with `DIFF_DESCENT` on, a `dm=delta` diff and its first paint asking `vmd`'s Δ map, `dm=max` and a walk-answered `dm=delta` its plain rule; a `vm` series' body equal to the index reader's byte for byte over a path, a dir gone at the second scan, an object, an absent path, the root and its `split=roots`, kept under the pins, falling back for a class scope, a pack lacking a scan and a down box), `functions/_lib/vmAdapter.test.ts` (`seriesPoints`, the delta request and threshold), `functions/_lib/vmDelta.test.ts` (parity with the descent, below), `bench/full-scan/tests/series.rs` (`/v1/series` end to end: a pack whole, at 4 logical shards and cut into physical shard packs at every row, against the sums over the store's objects), `src/backend.test.ts` (the page's pin, the URL and `/api/` carrying, the badge's state).
+
+**Δ map parity** (`vmDelta.test.ts`): on the interval-store fixtures the descent is tested on (`g2`, `g5`, `g7`), every date pair and folder down to depth 2, at canvases whose cell is an exact power of 2 of the view, the adapter's body over `vmd`'s answer equals the descent's (`noHandOff`) row for row: rows (order included), totals, `expansions`, `truncated`, `expansions_skipped`, `threshold`, at `top` 500 and 3 (where the descent stops early). `vmd`'s own answers at shares 2^-2 and 2^-8, with and without the first paint's one level, are pinned in `fixtures/vm-delta/answers.json` by `bench/full-scan/tests/delta.rs` (which holds `vmd` to them over one pack, 3 logical shards and 3 physical shard packs, and to a merge of every node's exact sums); the test's reference of the rule (`testVmd.ts` `deltaAnswer`) draws exactly those, and at 2^-12 stands in for `vmd`. At a union root's one fixed floor (`floor_bytes` to `vmd`, `threshold` to the descent: r2's root) the bodies are equal too. A descent that hands off is answered by the as-of walk at the same floor, which opens directories the Δ map leaves as leaves (changed by less than their children's level): the rows only the index reader draws in `vm-bench`'s Δ diffs (specs/vm-mode.md §2.3, "The descent hands off"); the test hands 14 fixture diffs off and checks each such row's parent.
 
 ### Turning it on: r2's dev stack (dev.r2.oa.dev)
 
@@ -171,13 +177,13 @@ The `vmd` key is the tenant's: `oa-r2`'s is Secret Manager's `vm-pilot-vmd-key-o
 4. Check, signed in on dev:
    - `https://dev.r2.oa.dev/` (a new session): badge `idx`; DevTools' Server-Timing on `/api/subtree`: `be;desc="idx"`.
    - `https://dev.r2.oa.dev/?be=vm`: the URL keeps `be=vm`, badge `vm`; `/api/subtree?…&be=vm` carries `be;desc="vm"`, `vm-status`, `vmd`, `vmd-total`, and its note names `meta` (no tenant). Drill into a bucket: still `vm`, `tier: "vm"` in the body.
-   - On that `vm` session: the over-time chart (`/api/series`) shows `idx-fallback` (`size over time: vmd has no series yet`) in the badge's tooltip; a diff (`dm=delta` by default, under `DIFF_DESCENT`) `idx*`, and with `&dm=max` `vm`; a `q=` search `idx*`.
+   - On that `vm` session: the over-time chart (`/api/series`, the root's `split=roots` and a drilled bucket's) shows `vm` in the badge's tooltip, with `vmd-total` in its Server-Timing (or `idx*` naming a scan `vmd`'s pack lacks: `scan … is newer than vmd's pack`, `vmd 400: bad-request: no scan …`); a diff `vm`, both the default (`dm=delta`, under `DIFF_DESCENT`: `/api/diff` asks `vmd` `cell.measure: "delta"`, its body has `tier: "vm"` and the descent's fields, `expansions_skipped` when `top` stopped it) and `&dm=max`; a `q=` search `idx*`.
    - `https://dev.r2.oa.dev/?be=idx`: re-pinned, badge `idx`.
    - With the box down (or `VMD_URL` pointed elsewhere), a `vm` session's map answers `idx*` with `vmd unreachable: …` in the tip.
 
 hf likewise (tenant `hf`, secret `vm-pilot-vmd-key-hf`, project `oa-hf-usage`, dev.hf.oa.dev): its pack holds classes 1, 5 and 6, and a `cl=` scope reaches `vmd` with hf's own ids. Prod, for either, later: the same two vars in `[vars]` and `wrangler pages secret put VM_KEY --project-name <project>` without `--env`; `VM_SHARE` only after a bake.
 
-Not built (open): `VM_SHARE` as an `/admin` setting (a D1 row the middleware reads) rather than a var; the status object copied to the store (step 4's first form; the Worker reads `/v1/status` itself, cached per isolate); `vmd` answering search with match lists, owner scopes with the live ledger's regions (§2.1), a Δ cell rule for `dm=delta`, series and the name summary; per-node `mtime` / owners in the pack (§7.2).
+Not built (open): `VM_SHARE` as an `/admin` setting (a D1 row the middleware reads) rather than a var; the status object copied to the store (step 4's first form; the Worker reads `/v1/status` itself, cached per isolate); `vmd` answering search with match lists, owner scopes with the live ledger's regions (§2.1), class-scoped series and the name summary; per-node `mtime` / owners in the pack (§7.2).
 ## A scan on the box (Order step 1)
 
 Built 2026-11-28 (`[cloud]`); first run the same day ("First run", below): [`cloud/src/dt_cloud/scan_box.py`] (`dt-cloud scan box submit|report`), on the local backend's gcsfuse volumes, existing disks, per-job metadata server and usage sampling ("`Local`" above); `bootstrap.sh` installs gcsfuse.
@@ -256,9 +262,12 @@ What it took to get there, all `[cloud]` the same day:
 - The bootstrap rebuilds the box's `dt-cloud` venv when its packages differ from the checkout (`--reinstall-package`: uv caches a non-editable path package's wheel by its `pyproject.toml`).
 - The head gets its profile's `env:` (`head_spec`), as a Batch head does: without it the run record failed (no Cloudflare account), the steps' phase records created the run with no start, and every `nominal` report on r2 failed until that row was closed (r2's D1, by hand) and `record` gave a run's first write a start.
 
+Serving after the day's fixes (dev.hf.oa.dev, cold `?be=vm` maps, 2026-11-28/29): `vm-status` 0 ms after an isolate's first request (the colo's shared status; 370–400 ms before), and `vmd`'s round trip less its own time 79–234 ms (median ~129; 175–495 ms before `vmd` gzipped its replies). r2's `vm-bench`: the full views' round trip ~261 ms (316–418 before gzip), tiny answers at the tunnel's ~85 ms floor; totals and every named node agree with the index reader. `vmd` draws at most 4,096 named nodes (`cell.max_nodes`): a fixed cutoff can land on a size cliff (r2's `datakit` at 2048×3200: 18,346 nodes against the index reader's 686).
+
 Still open:
 - **A box run's reconcile.** `scan-run reconcile` looks a run's job up on Batch; a box run records none, so one whose head dies without its exit record stays `running` on /scans (`no Batch job recorded; left running`). It needs the local backend's job state (`local-job status`) as a lookup.
-- **`post`'s two slow sub-steps** (`age-store`, `warm-cache`) against Batch's: the 3 GB DuckDB cap, the 4 CPUs, or the box's network (Cloud NAT).
+- **`post`'s `warm-cache`** (944 s against Batch's ~90) was the box's Cloud NAT running out of ports (145 `DROPPED` allocations to the site's Cloudflare addresses over the phase); fixed by dynamic port allocation (1,024–16,384 per VM, TIME_WAIT 30 s), to be confirmed by the next box scan. `age-store` (642 s) is within Batch's 404–722.
+- **Paths that are both an object and a folder** (`a/b` beside `a/b/c`): in the synthetic fixtures the store has no object row for the object, only the folder's rollup, so `vmd` (which sums object rows) draws each folder above it short. r2's and hf's real data agree with the index reader everywhere (no such paths, or the store keeps both); a store that has them would show it.
 - Nextflow's reports stay on the box's disk (`/mnt/disks/nf/runs/<scan>/`), not GCS.
 
 ## Runbook (the box's infra)

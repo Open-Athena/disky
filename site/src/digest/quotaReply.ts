@@ -46,7 +46,7 @@ export interface ReplyOverrides { marks?: ReplyMarks; total?: boolean; lines?: b
 
 const HOURS_PER_WEEK = 168
 const ALERT_MARK = ':warning:'
-const LINK_ARROW = '↗︎'
+export const LINK_ARROW = '↗︎'
 const PROVISIONAL_ICON = ':hourglass_flowing_sand:'
 const DAY_MS = 86400_000
 const RUNWAY_MARKS: ReplyMarks[] = ['runway', 'runway-hue', 'arrow', 'arrow-disc', 'arrow-chip', 'arrow-circle']
@@ -287,6 +287,45 @@ function weekly(rows: QuotaRows, cfg: DigestCfg, rc: ReplyCfg, marks: ReplyMarks
     out.push({ key: `wk-${iso(wk)}`, scan: days[last].s.scan, username: `wk of ${md(wk)}`, body, icon_url: rc.op_sender.icon_url ?? null, icon_emoji: rc.op_sender.icon_emoji ?? null })
   }
   return out.reverse()
+}
+
+/** The quota alert reply's body (`digest_quota.alert_body`): every pool at or over ``rc.alert_pct`` as of the month's
+ *  latest scan, each with its runway as the replies show it (`runwayText`: rate, look-back window, days to full; none
+ *  when flat, far off or already over, which its clause says), else null (no threshold, none over, or a closed month:
+ *  the next month's thread carries it). */
+export function alertBody(rows: QuotaRows, cfg: DigestCfg, rc: ReplyCfg): string | null {
+  if (rc.alert_pct === null || rows.closed || !rows.rows.length) return null
+  const pct = rc.alert_pct
+  const last = rows.rows[rows.rows.length - 1]
+  const day = row(dateOf(last), last, null, [...rows.pre, ...rows.lead, ...rows.rows])
+  const over = groups(day, cfg).flatMap(g => {
+    const f = fill(g, day, cfg)
+    if (f === null || f < pct) return []
+    const bs = g.map(([b]) => b)
+    const rw = groupRunway(bs, day, cfg)
+    const t = rw ? runwayText(rw.r, cfg, rw.r.since != null ? poolUrl(bs, day.s, rw.r.since, cfg) : undefined) : ''
+    return [{ c: clause(g, day, cfg, rc.quota_marks) + t, f }]
+  })
+  if (rc.quota_marks === 'circles') over.sort((a, b) => b.f - a.f)
+  if (!over.length) return null
+  return `${ALERT_MARK} **Quota alert**: ${over.map(o => o.c).join(' · ')} · _as of ${md(dayOf(dateOf(last)))} ${hhmm(scanTime(last.scan))}Z_`
+}
+
+/** The line a resolved quota alert gains (`digest_quota.resolved_note`): the scan it resolved at, and why (every quota
+ *  under ``rc.alert_pct``, or the month closed: its next thread carries any alert). */
+export function resolvedNote(rows: QuotaRows, rc: Pick<ReplyCfg, 'alert_pct'>): string {
+  const last = rows.rows.length ? rows.rows[rows.rows.length - 1] : null
+  const when = last ? ` as of ${md(dayOf(dateOf(last)))} ${hhmm(scanTime(last.scan))}Z` : ''
+  const why = rows.closed ? 'the month closed; its next thread carries any alert' : `every quota is back under ${rc.alert_pct}%`
+  return `:white_check_mark: Resolved${when}: ${why}.`
+}
+
+/** The still-open day's provisional reply (`QuotaTemplate.provisional`: `sender` only; `10/3 · so far`, numbers in the
+ *  body), else null. Whether a config posts one is ``rc.provisional``'s, not this. */
+export function provisionalReply(rows: QuotaRows, cfg: DigestCfg, rc: ReplyCfg, variant: string): RenderedReply | null {
+  if (variant !== 'sender') return null
+  const open = dayRows(rows, variant, rc, true).at(-1)
+  return open?.provisional ? reply(open, variant, cfg, rc, rc.quota_marks, rc.total_headline, rc.reply_lines ?? false, false) : null
 }
 
 /** The month's replies as the converge posts them, newest first (`digest.replies_json`). */

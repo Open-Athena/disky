@@ -95,8 +95,8 @@ export function useDiffModel(data: DiffData | null, atRoot: boolean, label: stri
   return { data, label, setAreaMode, spanMs: spanMs && spanMs > 0 ? spanMs : undefined, ...derived }
 }
 
-/** The 2-row header band above the diff map: scan pickers + presets (passed in
- *  as `controls`) with the colour legend beneath them, the bytes/objects
+/** The header band above the diff map: scan pickers + presets (passed in
+ *  as `controls`) with the colour legend at the end of their row, the bytes/objects
  *  movement table beside them, and the area-mode toggle in the top-right corner
  *  (by the map's fullscreen button). Renders the controls alone when the model
  *  isn't ready (diff loading / errored), so the pickers never disappear. */
@@ -104,7 +104,9 @@ export function DiffHeader({ model, controls }: { model: DiffModel | null; contr
   return (
     <div className="diff-head">
       <div className="dh-left">
-        <div className="dh-controls">{controls}</div>
+        {/* The legend shares the controls' row (before the area-mode toggle), wrapping under them only when the row
+            is full: a row of its own was mostly empty (Ryan, 2026-11-28). */}
+        <div className="dh-controls">{controls}
         {model && (
           <div className="dh-legend">
             <span className="sw" style={{ background: deltaColor(1) }} /> grew
@@ -117,6 +119,7 @@ export function DiffHeader({ model, controls }: { model: DiffModel | null; contr
             </>}
           </div>
         )}
+        </div>
       </div>
       {model && <DiffModes model={model} />}
     </div>
@@ -211,7 +214,7 @@ function DiffModes({ model }: { model: DiffModel }) {
   )
 }
 
-export function DiffTreemap({ model, onDrill, onOpen, hrefs }: {
+export function DiffTreemap({ model, onDrill, onOpen, hrefs, brush, onBrush }: {
   model: DiffModel
   /** A directory cell was drilled: its path segments relative to the diff's
    *  scope. The page drills there (and this diff re-reads at that prefix), so
@@ -223,6 +226,10 @@ export function DiffTreemap({ model, onDrill, onOpen, hrefs }: {
   /** Each cell's link, where its click goes (`followDiffCell`), segments relative to the diff's scope:
    *  ⌘/middle-click opens it in a new tab. */
   hrefs?: CellHrefs
+  /** Brushing with the diff table (by `DiffNode` key): the top-level cell its hovered row names is in the spotlight;
+   *  hovering a cell names its top-level ancestor. */
+  brush?: string | null
+  onBrush?: (key: string | null) => void
 }) {
   usePerfCommit('dtm')
   const { data, root, areaMode, label, fmtBytes, fmtDelta, fmtN, fmtNDelta, fmtCDelta } = model
@@ -243,6 +250,8 @@ export function DiffTreemap({ model, onDrill, onOpen, hrefs }: {
         getChildren={n => n.children}
         getLabel={n => (n.first ? `${n.label} (first scanned)` : n.label)}
         getId={(_n, p) => p.map(x => x.key).join('|')}
+        spotlight={brush ? n => n.key === brush : undefined}
+        onCellHover={onBrush ? (n, p) => onBrush(n && p.length > 1 ? p[1].key : null) : undefined}
         formatSize={n => fmtBytes(n)}
         // Delta mode: a cell's area is its movement (a dir's: its children's, grew + shrank), its label the
         // movement as the table writes it, `+37.2 T −20.4 T = +16.8 T`, where it fits, else the signed net alone.

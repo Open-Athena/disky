@@ -4,6 +4,7 @@
 pub mod cell;
 pub mod classes;
 pub mod col;
+pub mod delta;
 pub mod dict;
 pub mod index;
 pub mod load;
@@ -13,6 +14,7 @@ pub mod plan;
 pub mod query;
 pub mod scan;
 pub mod serve;
+pub mod series;
 pub mod shard;
 pub mod slim;
 pub mod slim_scan;

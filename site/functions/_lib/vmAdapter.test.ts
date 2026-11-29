@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { attenLog2, checkResponse, diffBody, pinsMatch, shareLog2, signRequest, subtreeBody, type VmAnswer, vmOwners, vmRequest } from './vmAdapter.js'
+import { attenLog2, checkResponse, diffBody, pinsMatch, seriesPoints, shareLog2, signRequest, subtreeBody, type VmAnswer, vmOwners, vmRequest, type VmSeries, vmSeriesRequest, vmThreshold } from './vmAdapter.js'
 
 const pins = { gen: '2026-10-09b.g3.c001', manifest: '2026-11-13T1734.m001.json' }
 
@@ -22,6 +22,27 @@ describe('vmRequest', () => {
     expect(vmRequest({ pins, date: 'a', path: '', w: 390, h: 844, minArea: 8 })).toEqual({
       pins, scan: 'a', path: '', cell: { share_log2: 16, atten_log2: 1 },
     })
+    // The node cap rides in the cell, under a share or a floor.
+    expect([
+      vmRequest({ pins, date: 'a', path: '', w: 390, h: 844, minArea: 8, maxNodes: 4096 }),
+      vmRequest({ pins, date: 'a', path: '', w: 1280, h: 768, minArea: 12, floorBytes: 999.5, maxNodes: 4096 }),
+    ]).toEqual([
+      { pins, scan: 'a', path: '', cell: { share_log2: 16, atten_log2: 1, max_nodes: 4096 } },
+      { pins, scan: 'a', path: '', cell: { atten_log2: 1, floor_bytes: 1000, depth: 18, max_nodes: 4096 } },
+    ])
+  })
+
+  it('a Δ map names its measure; its window is vmd\'s to find unless the request caps it', () => {
+    const d = { pins, from: 'a', to: 'b', path: 'bk', w: 1280, h: 768, minArea: 12, maxNodes: 4096, delta: true }
+    expect([
+      vmRequest(d),
+      vmRequest({ ...d, floorBytes: 999.5 }),
+      vmRequest({ ...d, maxDepth: 1 }),
+    ]).toEqual([
+      { pins, from: 'a', to: 'b', path: 'bk', cell: { share_log2: 17, atten_log2: 1, max_nodes: 4096, measure: 'delta' } },
+      { pins, from: 'a', to: 'b', path: 'bk', cell: { atten_log2: 1, floor_bytes: 1000, max_nodes: 4096, measure: 'delta' } },
+      { pins, from: 'a', to: 'b', path: 'bk', cell: { share_log2: 17, atten_log2: 1, depth: 1, max_nodes: 4096, measure: 'delta' } },
+    ])
   })
 })
 
@@ -56,6 +77,21 @@ describe('answers as the API bodies', () => {
     })
   })
 
+  it('a capped answer\'s threshold is the rule it was drawn under, not the request\'s', () => {
+    const o = { date: 'a', w: 1280, h: 800, minArea: 12, atten: 2, rootLabel: 'all buckets' }
+    const share: VmAnswer = { ...answer(false), cell: { share_log2: 3, atten_log2: 1, depth: 5, max_nodes: 2 }, capped: true }
+    const floor: VmAnswer = { ...answer(false), cell: { atten_log2: 1, floor_bytes: 64, depth: 3, max_nodes: 2 }, capped: true }
+    expect([vmThreshold(answer(false)), vmThreshold(share), vmThreshold(floor)]).toEqual([10, 20, 64])
+    expect(subtreeBody(share, o)).toEqual({ ...subtreeBody(answer(false), o), threshold: 20 })
+  })
+
+  it('a Δ map\'s threshold is its share of the map\'s total `G`, not of the view\'s; a floor is itself', () => {
+    const delta: VmAnswer = { ...answer(true), cell: { share_log2: 4, atten_log2: 1, measure: 'delta' }, delta_total: 72 }
+    const capped: VmAnswer = { ...delta, cell: { ...delta.cell, share_log2: 2, depth: 9 }, capped: true }
+    const floor: VmAnswer = { ...answer(true), cell: { atten_log2: 1, floor_bytes: 64, measure: 'delta' } }
+    expect([vmThreshold(answer(true)), vmThreshold(delta), vmThreshold(capped), vmThreshold(floor)]).toEqual([10, 4.5, 18, 64])
+  })
+
   it('diff: rows in pre-order with both sides and a status', () => {
     const row = (path: string, depth: number, kind: 'file' | 'dir', status: string, bb: number, ba: number, ob: number, oa: number, expanded = false) =>
       ({ path, depth, kind, status, bytes_before: bb, bytes_after: ba, objects_before: ob, objects_after: oa, ...(expanded ? { expanded: true } : {}) })
@@ -67,6 +103,57 @@ describe('answers as the API bodies', () => {
         row('(other)', 1, 'dir', 'changed', 10, 10, 2, 1),
       ],
       bytes_before: 160, bytes_after: 100, objects_before: 6, objects_after: 4,
+    })
+  })
+
+  it('diff: a subtree with no change in it is its top node alone (filler), an unchanged node above a change is expanded', () => {
+    const node = (name: string, kind: 'file' | 'dir', b: number, bt: number, children?: VmAnswer['tree'][]): VmAnswer['tree'] =>
+      ({ name, kind, bytes: b, objects: 1, bytes_to: bt, objects_to: 1, ...(children ? { children } : {}) })
+    const a: VmAnswer = {
+      ...answer(true),
+      total: { bytes: 30, objects: 3, bytes_to: 30, objects_to: 3 },
+      tree: node('', 'dir', 30, 30, [
+        node('u', 'dir', 10, 10, [node('y', 'file', 10, 10)]),
+        node('c', 'dir', 20, 20, [node('p', 'file', 15, 5), node('q', 'file', 5, 15), node('r', 'dir', 0, 0, [node('z', 'file', 0, 0)])]),
+      ]),
+    }
+    const row = (path: string, depth: number, kind: 'file' | 'dir', status: string, bb: number, ba: number, expanded = false) =>
+      ({ path, depth, kind, status, bytes_before: bb, bytes_after: ba, objects_before: 1, objects_after: 1, ...(expanded ? { expanded: true } : {}) })
+    expect(diffBody(a).rows).toEqual([
+      row('u', 1, 'dir', 'unchanged', 10, 10),
+      row('c', 1, 'dir', 'unchanged', 20, 20, true),
+      row('c/p', 2, 'file', 'changed', 15, 5),
+      row('c/q', 2, 'file', 'changed', 5, 15),
+      row('c/r', 2, 'dir', 'unchanged', 0, 0),
+    ])
+  })
+})
+
+describe('series', () => {
+  const sp = { gen: 'g', manifest: 'm.json' }
+  it('the request: the path without a trailing `/`, the scans as asked, `roots` only when asked', () => {
+    expect([
+      vmSeriesRequest({ pins: sp, path: 'bk/a/', scans: ['s2', 's1'], deadlineMs: 6000 }),
+      vmSeriesRequest({ pins: sp, path: '', scans: [], roots: true }),
+    ]).toEqual([
+      { pins: sp, path: 'bk/a', scans: ['s2', 's1'], deadline_ms: 6000 },
+      { pins: sp, path: '', scans: [], roots: true },
+    ])
+  })
+
+  // Three scans: the path holds nothing at `s1` (no point), 0 B in one object at `s3` (a point); root `y` arrives at `s2`.
+  const a: VmSeries = {
+    v: 1, tenant: 't', pins: sp, path: '', scans: ['s1', 's2', 's3'], bytes: [0, 30, 0], objects: [0, 3, 1],
+    roots: [{ name: 'x', bytes: [0, 10, 0], objects: [0, 1, 1] }, { name: 'y', bytes: [0, 20, 0], objects: [0, 2, 0] }],
+    timing: { pass_ms: 1, total_ms: 1, rows: 4, shards: 1 },
+  }
+  it('a scan where the path holds no object has no point', () => {
+    expect(seriesPoints(a, false)).toEqual({ points: [{ date: 's2', b: 30, o: 3 }, { date: 's3', b: 0, o: 1 }], roots: new Map() })
+  })
+  it('`split`: every scan a point, its roots those holding an object then', () => {
+    expect(seriesPoints(a, true)).toEqual({
+      points: [{ date: 's1', b: 0, o: 0 }, { date: 's2', b: 30, o: 3 }, { date: 's3', b: 0, o: 1 }],
+      roots: new Map([['s1', []], ['s2', [{ path: 'x', b: 10, o: 1 }, { path: 'y', b: 20, o: 2 }]], ['s3', [{ path: 'x', b: 0, o: 1 }]]]),
     })
   })
 })
