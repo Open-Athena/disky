@@ -41,7 +41,8 @@ CW = DG.DigestConfig(
     reply_hour=12,
     provisional=True,
     pin=True,
-    alert_pct=90,
+    alert_pct=None,
+    alert_days=3,
     primary="marin-us-east-02a",
     buckets={
         "marin-us-east-02a": DG.Bucket("02a", DG.Quota(910 * TIB, "1 PB", "1P")),

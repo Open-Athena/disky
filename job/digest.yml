@@ -33,9 +33,12 @@ reply_hour: 12
 provisional: true
 # the current month's thread is pinned in the channel, last month's unpinned (the bot's `pins:write`, `channels:join`)
 pin: true
-# a quota at/over this percent: :red_circle: in the daily replies + one alert reply also sent to the channel (thrds
-# `post(broadcast=True)`), edited as its numbers move, struck through (kept) once every quota is back under
-alert_pct: 90
+# the quota alert: one reply also sent to the channel (thrds `post(broadcast=True)`) while any pool is within
+# `alert_days` of full at its fastest net fill over the last 1, 3 and 7 days (the runway its chip's color and
+# `≈Nd to full` read), edited as its numbers move, struck through (kept) once every pool is further out. No fill
+# trigger (`alert_pct`): 02a sits at 88–90% of its quota for weeks, which only churned the alert (Ryan, 2026-11-29)
+alert_pct: null
+alert_days: 3
 # a pool's rate and `≈Nd to full` show only while it fills within this many days (the default)
 runway_text_days: 60
 # each pool's mark, in config order: a white arrow on a square (`:pool-chip-N-D:`, `dt-cloud emoji build -k pool`). Its color is the
