@@ -1,6 +1,6 @@
 # hf deletion: staged deletes on the Hub, dispatched by an admin
 
-**Status:** proposed 2026-11-27 (Ryan: "a hf deletion executor is worth building … It should not try to execute automatically"). Go on the plan (Ryan, 2026-11-28): phase 1 (staging, dev first), then phase 2 (the executor, against a test namespace), then phase 0 (the store's object versions). Phase 1 in progress: built, on the dev stack.
+**Status:** proposed 2026-11-27 (Ryan: "a hf deletion executor is worth building … It should not try to execute automatically"). Go on the plan (Ryan, 2026-11-28): phase 1 (staging, dev first), then phase 2 (the executor, against a test namespace), then phase 0 (the store's object versions). Phase 1 built, on the dev stack; phase 0 done (2026-11-29); phase 2's core built, its live test waiting on the test token.
 
 Order of work: 1 → 2 → 0 → 3 → 4. Phase 1 is config plus a shared refusal rule; phase 2 is built and tested against a namespace of our own before anything touches the org; phase 0 is a store migration whose pointer move is proposed separately (a store change: dev first, benchmarked).
 
@@ -42,6 +42,13 @@ The executor checks a file against the hash it was reviewed at, so staging has t
 - `bulk_hf.py` writes the `version` column: each object's content id, the LFS oid, else `xetHash`, else the git blob oid. Done on cloud (change metrics, #100, 2026-11-27); it reaches hf's interval store only once a generation carries `version`.
 - hf's interval store adopts the string `object_version` (`interval-store migrate-object-version` into a new generation). Historical rows stay NULL. Verify the new generation, then move `CURRENT`, dev first.
 - A row with no `version` can't be deleted. The executor refuses the manifest, as cw's does, and the stager re-stages after a fresh scan.
+
+As done (2026-11-29, Ryan's go): `migrate-object-version -g 2026-10-18hf.c004 -O 2026-10-18hf.c004v` on R2 (116 scans through
+`2026-11-29T0904`); its answers equal the source's at every scan and depth; `CURRENT` moved at 11:52 UTC. Rehearsed first on a
+local mirror with the next scan appended: the diff, churn and answers didn't move; that first scan opens a versioned interval for
+every live object (467,691 rows vs 315; a 66 MB run once), which nothing reading sizes counts as change (hf has no level index;
+`nominal` counts runs). Every version from the next scan on carries the listing's content id. Rollback: `current -s
+2026-10-18hf.c004` until `store-gc` collects it (3 days).
 
 ### 1. Staging on hf
 
