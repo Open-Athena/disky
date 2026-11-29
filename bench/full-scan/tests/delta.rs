@@ -14,6 +14,7 @@ use std::sync::Arc;
 use arrow_array::{ArrayRef, Int32Array, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use full_scan::cell::{Cell, Measure};
+use full_scan::classes;
 use full_scan::load::load;
 use full_scan::merge::merge;
 use full_scan::query::Query;
@@ -22,6 +23,7 @@ use full_scan::shard::Floor;
 use full_scan::slim::SlimIndex;
 use full_scan::slim_scan::{compile, shard_pass};
 use full_scan::store::{self, OPEN};
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::ArrowWriter;
 use serde_json::{json, Value};
 
@@ -71,9 +73,10 @@ fn generation(dir: &Path, rows: &[(i32, &str, i64, i64, &str, i64, i64)]) -> Pat
     dir.to_path_buf()
 }
 
-/// `gen`'s slim pack at `out` (and `ix`, the index it holds).
-fn pack(gen: &Path, out: &Path) -> SlimIndex {
-    let idx = load(&store::open(gen).unwrap(), None).unwrap();
+/// `gen`'s slim pack at `out` (and `ix`, the index it holds), its class columns named by `named` (`-C`).
+fn pack(gen: &Path, named: Option<&str>, out: &Path) -> SlimIndex {
+    let cs = named.map(|s| classes::parse(s).unwrap());
+    let idx = load(&store::open(gen).unwrap(), cs.as_deref()).unwrap();
     let ix = SlimIndex::from_index(&idx).unwrap();
     ix.write(out).unwrap();
     ix
@@ -160,7 +163,7 @@ fn hand_made() {
             r(5, "bk/g/a/y/2", 100, OPEN, "file", 50, 1),
         ],
     );
-    pack(&gen, &d.join("t.fsb"));
+    pack(&gen, None, &d.join("t.fsb"));
     let call = server(&d, vec![json!({"name": "t", "pack": d.join("t.fsb"), "key_env": KEY_ENV, "prefault": false})]);
     let view = |path: &str, cell: Value| {
         let (s, b) = call("t", "/v1/view", json!({"pins": {}, "from": "s1", "to": "s2", "path": path, "cell": cell}));
@@ -244,6 +247,25 @@ fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../site/functions/_lib/fixtures/iv/interval-store")
 }
 
+/// gcs's `-C` (its `interval_store.CLASS_COLS`): its names for the classes cloud's fixtures cut as `c2`..`c4`.
+const GCS: &str = "2=nearline_bytes,3=coldline_bytes,4=archive_bytes";
+
+/// The `-C` the fixtures' class columns need. Each branch cuts them under its own: cloud's `c2`..`c4` (none needed),
+/// gcs's names for the same classes (the same data, read with gcs's `-C`), or another deployment's (hf:
+/// `private_bytes`, `git_bytes`: other classes, where the pinned answers don't apply: `Err`, its columns).
+fn fixture_classes(gen: &Path) -> Result<Option<&'static str>, Vec<String>> {
+    let b = ParquetRecordBatchReaderBuilder::try_new(File::open(gen.join("served/path.parquet")).unwrap()).unwrap();
+    let names: Vec<String> = b.schema().fields().iter().map(|f| f.name().clone()).collect();
+    let has = |cols: [&str; 3]| cols.iter().all(|c| names.iter().any(|n| n == c));
+    if has(["c2", "c3", "c4"]) {
+        Ok(None)
+    } else if has(["nearline_bytes", "coldline_bytes", "archive_bytes"]) {
+        Ok(Some(GCS))
+    } else {
+        Err(names)
+    }
+}
+
 fn golden_path() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../site/functions/_lib/fixtures/vm-delta/answers.json")
 }
@@ -276,11 +298,18 @@ fn every_node(ix: &SlimIndex, from: &str, to: &str, path: &str, cell: &Cell) -> 
 
 #[test]
 fn fixtures_through_vmd() {
+    let named = match fixture_classes(&fixtures().join(GENS[0])) {
+        Ok(named) => named,
+        Err(cols) => {
+            eprintln!("{}: neither cloud's nor gcs's class columns ({cols:?}); the pinned answers are of those", GENS[0]);
+            return;
+        }
+    };
     let d = scratch("fixtures");
     let mut tenants = Vec::new();
     let mut ixs = Vec::new();
     for gen in GENS {
-        let ix = pack(&fixtures().join(gen), &d.join(format!("{gen}.fsb")));
+        let ix = pack(&fixtures().join(gen), named, &d.join(format!("{gen}.fsb")));
         let n = ix.n_o();
         let parts: Vec<PathBuf> = (0..3)
             .map(|i| {
