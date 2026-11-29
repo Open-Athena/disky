@@ -36,7 +36,7 @@ A view is the bench's query ([full-scan-serving-bench.md] "Query"; `src/query.rs
 - **Search** `q`: the Worker's parsed `QueryAst` (`site/functions/_lib/queryAst.ts`), never the raw text (§ 4.4).
 - **Owners** `{"in": [...]}` / `{"not_in": [...]}` (`""` = no owner); **classes** by the deployment's class ids, those its pack holds (§ 6.1: gcs 1–4, hf 1, 5, 6); **staged** prefixes (the overlay's regions inside D, resolved by the Worker at the overlay head, [serverless-tiers.md] §5.1).
 - **Owners are the store's attribution** (each object version's folded `us` slices, [interval-store.md] §2.2), as the bench's oracle defines them. The live ledger (D1 `owner_prefixes` / `actions`, which the Worker folds into owner pools and lenses at query time) isn't applied in phase 1: an owner-scoped answer is exact for the store's attribution, and differs from the Worker's wherever a live claim repaints a path. The wiring phase sends the claims inside D as regions (`owner_regions: [{prefix, owner}]`, newest action winning, as `ledger.ts` folds them), which the pass applies per row like staged prefixes.
-- **Cell rule** `cell`: `share_log2`, `atten_log2`, `depth` (below).
+- **Cell rule** `cell`: `share_log2`, `atten_log2`, `depth`, `max_nodes` (below).
 
 ### 2.2 The cell rule
 
@@ -50,6 +50,7 @@ in exact integer arithmetic (u128). Every drawn node's parent is drawn (bytes on
 - `share_log2 = ⌈log2(viewport area / cell area)⌉`: `min_share` is cell area / viewport area rounded down to a power of 2 ([serverless-tiers.md] §7 item 1). A 390×844 phone at 8 px² cells: 16 (2^-15.3 rounded down); a 2560×1440 screen: 19; today's default canvas, 1280×768 at `minArea` 12: 17.
 - `atten_log2`: the share halves per level below the folder's children, as today's Worker's does (`ATTEN_DEFAULT = 2`, i.e. `atten_log2 = 1`): the default everywhere (Ryan, 2026-11-14: § 10 item 1). `vmd` and the oracle take an absent `atten_log2` as 1 (`cell.rs` `ATTEN_LOG2`); the adapter always sends it, from the view's `atten` (default `ATTEN_DEFAULT`). `0` (the pure share) is still accepted, asked for by name.
 - `depth`: the window, at most 64 levels below the folder. Default: `1 + ⌊share_log2 / atten_log2⌋` when `atten_log2 > 0` (no deeper node can pass: 17 levels for a phone's 2^-16), else 8.
+- `max_nodes` (optional): the most nodes the view draws (the folder and `(other)`s not counted). When the rule draws more, the merge draws under the **largest** `share_log2' ≤ share_log2` whose drawn set has at most `max_nodes` (with only `floor_bytes`, the smallest `floor_bytes · 2^k`), found by binary search over the merge's candidates (`merge.rs` `tighten_by`, at most 7 counts). The cut stays a power of 2 and the window stays the request's; tightening only drops nodes, and the set stays a tree (each test is monotone). A dropped node is one more undrawn child: its bytes go to its parent's `(other)` and it counts in `folded` (`kids` counts every nonempty child, drawn or not). Shards ignore it (they keep a superset of any tighter cut's nodes). If even `share_log2' = 0` draws more (a view of 0 B, where every nonempty node passes), the answer is that tightest cut's. The site sends 4096 (`VMD.maxNodes`): a fixed share can land just under a cliff (r2's `marin-na/marin/datakit` at 2048×3200, 2026-11-28: 686 nodes from the index reader, 18,346 from `vmd`, whose power-of-2 cutoff was 1.92× lower and fell under ~17,600 entries of 1–2 GB).
 - **`(other)`**: under every drawn node above the window's deepest level (and the folder), one `(other)` child holds the exact rest (its bytes and objects less its drawn children's, per side) exactly when it is nonzero (on either side of a diff), with `folded` = its nonempty children not drawn. It is returned whatever its size, never cut by the share; the renderer may decline to *label* a tiny one, never drop or resize it (Ryan, 2026-11-14: § 10 item 2). Signed per side: directory totals don't enter, so on object sums a rest is never negative.
 - Legacy forms, for the bench and the oracle only: `min_ppm` (`x · 10^6 ≥ min_ppm · T`) and `floor_bytes` (`x ≥ floor_bytes · 2^(atten_log2 · (r − 1))`, an absolute threshold, used to compare with today's Worker, whose threshold is `T · minArea / (w · h)`, § 8.3).
 
@@ -76,7 +77,7 @@ A shard is either **logical** (a row range of a mapped pack; `vmd` splits one pa
 `merge(answers, cell) → Tree` (`src/merge.rs`):
 1. A k-way merge of the shards' node lists by path (each sorted), summing each path's sides and `kids`.
 2. Each node that was partial in some shard and is nonempty after the sum counts once toward its parent's `kids` (or `root_kids`).
-3. The global total is the sum of the shards' totals; the cell rule (§ 2.2) runs against it, top down (a node is drawn only under a drawn parent).
+3. The global total is the sum of the shards' totals; the cell rule (§ 2.2) runs against it, top down (a node is drawn only under a drawn parent), tightened when it draws more than `max_nodes`.
 4. The tree: drawn nodes as children, sorted by bytes then name; each drawn node above the window's deepest level gets its `(other)`.
 
 The merge is the only place the cut is final, which is why it is two-phase across machines: the cut needs the global total. In one process the shards' passes run on one thread pool and share a running total (only ever a lower bound on the final one), so in-process "phase 1" costs nothing extra.
@@ -97,6 +98,7 @@ The boundary is what a fan-out over big serverless functions would use ([serverl
 | `POST /v1/view` | the Worker | one view or diff, answered whole (shards merged) |
 | `POST /v1/shard` | a merging caller | one shard's partial answer (`shard`: its index; `floor`) |
 | `POST /v1/merge` | a merging caller | shards' partial answers (`answers`, from any machines) merged and cut: the view's answer (no pack needed) |
+| `POST /v1/series` | the Worker | a path's bytes and objects at each asked scan, and the store root's per top-level child (§ 4.5) |
 | `GET /v1/status` | the Worker, the waker, ops | per tenant: `state`, `gen`, `manifest`, `scans`, `classes` (the class ids a request may name, § 6.1), `loaded_at`, `pack_bytes`, `shards` |
 | `GET /healthz` | the load balancer | `ok` (unsigned, no tenant data) |
 
@@ -115,7 +117,7 @@ Request body (JSON):
   "owners": {"in": ["alice"]},
   "classes": [2],
   "staged": ["marin-us-central2/old"],
-  "cell": {"share_log2": 15, "atten_log2": 1, "depth": 8},
+  "cell": {"share_log2": 15, "atten_log2": 1, "depth": 8, "max_nodes": 4096},
   "deadline_ms": 5000
 }
 ```
@@ -138,7 +140,7 @@ Response `200`:
 }
 ```
 
-A diff's nodes and total carry `bytes_to` / `objects_to` beside `bytes` / `objects` (the `from` side). `tree.name` is the folder's last segment, `""` at the root (the Worker substitutes its `ROOT_LABEL`).
+A diff's nodes and total carry `bytes_to` / `objects_to` beside `bytes` / `objects` (the `from` side). `tree.name` is the folder's last segment, `""` at the root (the Worker substitutes its `ROOT_LABEL`). The answer echoes the request's `cell`; one the `max_nodes` cap tightened carries `"capped": true` and, as `cell`, the rule it was drawn under (the tighter `share_log2` or `floor_bytes`, and the window as `depth`), which the Worker's `threshold` reads (`/v1/merge` adds both only when capped).
 
 Errors (JSON `{"error": code, "message": …}`):
 - `400 bad-request`: malformed, an unknown scan, a class the pack doesn't hold (`class 2: this store's classes are 1, 5, 6`; § 6.1), more than 16 search atoms.
@@ -163,6 +165,44 @@ The search language is the site's, and which backend answers never changes what 
 - `vmd` maps the AST onto the bench's atoms: `sub` without `/` → a name term (anchors `start` / `end` as `^` / `$`); `sub` with `/` → a path term; `alts` → OR of ANDs; `neg` → AND NOT (OR of them). The semantics are the search language's: case-insensitive, a match of any segment covers its subtree.
 - `glob` and `regex` matchers are not in the indexed-only language today and are refused with `422 unsupported`; the language version pins when they enter.
 - The hex-run rule ([static-hex-runs]) isn't implemented in `vmd`: a tenant configured `hex_runs: true` refuses searches (`422`) until it is, rather than answering differently from the Worker.
+
+### 4.5 `POST /v1/series`
+
+The size-over-time chart's numbers (`/api/series`): a path's bytes and objects at each scan, and at the store root each top-level child's (`/api/series`' `split=roots`, one trace per bucket). Built 2026-11-28 (`src/series.rs`).
+
+Request body (JSON):
+
+```json
+{
+  "pins": {"gen": "…", "manifest": "…"},
+  "path": "marin-us-central2/checkpoints",
+  "scans": ["2026-11-12T1734", "2026-11-13T1734"],
+  "roots": false,
+  "deadline_ms": 6000
+}
+```
+
+`scans` are scan ids, answered in the order given (absent: every scan the pack holds, oldest first); `roots: true` only with `path: ""`. Response `200`:
+
+```json
+{
+  "v": 1, "tenant": "gcs", "pins": {"gen": "…", "manifest": "…"}, "path": "marin-us-central2/checkpoints",
+  "scans": ["2026-11-12T1734", "2026-11-13T1734"],
+  "bytes": [0, 0], "objects": [0, 0],
+  "roots": [{"name": "marin-us-central2", "bytes": [0, 0], "objects": [0, 0]}],
+  "timing": {"pass_ms": 0.0, "total_ms": 0.0, "rows": 0, "shards": 1}
+}
+```
+
+Every array is aligned with `scans`. `roots` (only when asked) lists, by name, each top-level child holding an object at any asked scan.
+
+**Semantics.** A scan's point is the sum over every object version under the path (the path itself when it is an object, a directory's subtree, and a directory's own versions where the path was also an object) that is live at the scan (`vf ≤ s < vt`, as the view's pass counts it): what the index reader's row(s) for the path hold, its directory row and its object row together (`readRootAgg` sums every row at the path). A path absent from a scan sums to 0 objects; the Worker drops that scan's point, as the index reader has no row there (`vmAdapter.ts` `seriesPoints`). A root's entry is 0 where it holds nothing.
+
+**The pass.** One pass over the path's rows: each version is added at its `vf` and taken away at its `vt` in a difference array over scan ordinals (one per 64K-row piece, the pieces in parallel on the pool, then summed), and a prefix sum gives every scan's total: O(rows + scans), however many scans are asked. `roots` runs it per top-level child (each child's rows are contiguous) and sums them for the total. Physical shard packs each sum their own rows and the sums add (roots by name; an object path whose versions straddle a cut is found by its rows' names, not its first row); logical shards don't enter. Cost, estimated and not measured: the whole root is gcs's 720M rows (§ 11.3), four scattered adds per row into a difference array that stays in L1, so ~0.1–0.3 s on 16 threads; a bucket proportionally less.
+
+**Errors**: as `/v1/view`'s (`409 pins` with `have`, `503 loading`, `504 deadline` checked after the pass), and `400 bad-request` for an unknown scan (`no scan <id>`; the Worker then answers from the indexes, naming it) or `roots` below the root.
+
+**Not taken** (the Worker's series falls back to the indexes for these): owner scopes and lenses (the live ledger, § 2.1); a class scope, whose object counts the index reader apportions by bytes (`classRow`: `round(n_files · class bytes / bytes)`), not a count `vmd` has; a name filter (`q=`) or a filter's match roots (`paths=`).
 
 ## 5. Multi-tenant layout
 
@@ -255,6 +295,7 @@ Pure functions, unit-tested; the routes call them through `vmServe.ts` (a sessio
 - `vmRequest(view)`: a parsed `/api/subtree` or `/api/diff` request (scan(s), path, `QueryAst`, owner scope, classes, staged regions, `w`, `h`, `minArea`, `atten`) → the `/v1/view` body. `share_log2 = ⌈log2(w · h / minArea)⌉`, `atten_log2 = log2(atten)` (an integer; a non-power-of-2 `atten` is refused).
 - `subtreeBody(answer, ctx)`: the `/v1/view` answer → `/api/subtree`'s JSON (`tree` with the deployment's `ROOT_LABEL` at the root, `nodes`, `threshold`, `tier: "vm"`, `index: "vm:<gen>/<manifest>"`).
 - `diffRows(answer)`: → `/api/diff`'s `rows` (`DiffRow`: path relative to the folder, depth, kind, status from the two sides, `expanded` where it has children) and its four totals.
+- `vmSeriesRequest` / `seriesPoints(answer, split)`: an unscoped `/api/series` request → the `/v1/series` body (§ 4.5), and its answer → the index reader's points (a scan where the path holds no object has none; with `split=roots`, every scan has one and its roots are those holding an object then). The route builds its body from them exactly as from the index reader's (`api/series.ts` `bodyOf`: the tier-less scans' `meta.json` points, scan order), so a `vm` series body is the index reader's byte for byte, with no `vm` block (`Server-Timing` says who answered).
 - `signRequest` / `checkResponse`: § 4.3, over WebCrypto.
 
 ### 7.2 What the answer doesn't carry yet
@@ -299,7 +340,7 @@ For all nine interval-store fixture generations, the exhaustive query mix with c
 ### 11.1 Where the code is
 
 The engine and the server are `bench/full-scan/` (the crate graduates to its own directory when the site is wired):
-- `src/cell.rs` the cell rule; `src/classes.rs` the class columns and slots (§ 6.1); `src/shard.rs` / `src/merge.rs` the two layers; `src/slim_scan.rs` the pass (`shard_pass`, `run_sharded`); `src/slim.rs` the slim index (+ `slice`: physical shards; `dever`: § 11.4); `src/serve.rs` + `src/bin/vmd.rs` the server.
+- `src/cell.rs` the cell rule; `src/classes.rs` the class columns and slots (§ 6.1); `src/shard.rs` / `src/merge.rs` the two layers; `src/slim_scan.rs` the pass (`shard_pass`, `run_sharded`); `src/slim.rs` the slim index (+ `slice`: physical shards; `dever`: § 11.4); `src/serve.rs` + `src/bin/vmd.rs` the server; `src/series.rs` `/v1/series` (§ 4.5; its end-to-end test `tests/series.rs`).
 - `fsb pack-slim`, `fsb shard`, `fsb plan -c` (the exhaustive mix plus cell-rule twins).
 - `check-vmd` (+ `oracle/vmd_check.py`), `run-vmd` + `vmd_bench.py` + `vmd_summary.py` (the measurements), `vmd_client.py` (the signed client), `worker_parity.py` (§ 11.3).
 - `cloud/src/dt_cloud/vm_pack.py` (`dt-cloud vm-pack build|submit|current`: `job_id`, `job_spec`, `submit`), the `vm-pack` step (`scan_steps.py`, `options.vm-pack.batch`), tests `cloud/tests/test_vm_pack.py` + `test_scan_steps.py`.
