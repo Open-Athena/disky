@@ -34,7 +34,7 @@ provisional: true
 # the current month's thread is pinned in the channel, last month's unpinned (the bot's `pins:write`, `channels:join`)
 pin: true
 # a quota at/over this percent: :red_circle: in the daily replies + one alert reply also sent to the channel (thrds
-# `post(broadcast=True)`), deleted once every quota is back under
+# `post(broadcast=True)`), edited as its numbers move, struck through (kept) once every quota is back under
 alert_pct: 90
 # a pool's rate and `≈Nd to full` show only while it fills within this many days (the default)
 runway_text_days: 60
