@@ -1,5 +1,6 @@
 """hf's deletion executor (`hf_sweep`) against a fake Hub: what it checks, what it would delete, what it does."""
 
+import json
 from dataclasses import dataclass, field
 
 import pytest
@@ -238,13 +239,94 @@ def test_token_must_be_scoped_to_the_namespace_alone():
         assert str(e.value) == msg
 
 
-def test_plan_items_outside_the_namespace_refuse_the_plan(tmp_path):
-    from dt_cloud.hf_sweep import load_plan
-    ok = tmp_path / "ok.json"
-    ok.write_text('{"sweep": ["hf://me/models/r/@history/step-2/"], "objects": ["hf://me/buckets/b/x.bin"]}')
-    assert load_plan(str(ok), "me") == (["models/r/@history/step-2/"], ["buckets/b/x.bin"])
-    bad = tmp_path / "bad.json"
-    bad.write_text('{"sweep": ["hf://open-athena/models/r/@history/step-2/"]}')
+def write_plan(tmp_path, **plan) -> str:
+    f = tmp_path / "plan.json"
+    f.write_text(json.dumps({"name": "p", "plan_id": 7, **plan}))
+    return str(f)
+
+
+def test_the_plan_is_the_namespace_s_bucket(tmp_path):
+    from dt_cloud.hf_sweep import load_plan, reviewed_scans
+    plan = load_plan(write_plan(tmp_path, bucket="me", sweep=["models/r/@history/step-2/"], objects=["buckets/b/x.bin"],
+                                as_of={"buckets/b/x.bin": "S1"}), "me")
+    assert (plan.sweep, plan.objects, reviewed_scans(plan, "S2")) == (
+        ["models/r/@history/step-2/"], ["buckets/b/x.bin"],
+        {"S2": (["models/r/@history/step-2/"], []), "S1": ([], ["buckets/b/x.bin"])},
+    )
     with pytest.raises(ValueError) as e:
-        load_plan(str(bad), "me")
-    assert str(e.value) == "plan item 'hf://open-athena/models/r/@history/step-2/' isn't under hf://me/"
+        load_plan(write_plan(tmp_path, bucket="open-athena", sweep=["models/r/@history/step-2/"]), "me")
+    assert str(e.value) == "plan bucket 'open-athena' isn't the namespace 'me'"
+
+
+def test_review_reads_each_item_at_its_scan(tmp_path, monkeypatch):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from dt_cloud import sweep_source
+    from dt_cloud.hf_sweep import load_plan, review
+
+    calls = []
+
+    def fake(store, scan, bucket, prefixes, exact, out):
+        calls.append((store, scan, bucket, prefixes, exact, str(out.relative_to(tmp_path))))
+        out.parent.mkdir(parents=True, exist_ok=True)
+        rows = {"S1": [("buckets/b/x.bin", 3, A)], "S2": [("models/r/@history/step-2/d.bin", 4, None)]}[scan]
+        pq.write_table(pa.table({"path": [r[0] for r in rows], "size": [r[1] for r in rows], "version": [r[2] for r in rows]}), out)
+        return str(out)
+
+    monkeypatch.setattr(sweep_source, "review_source", fake)
+    plan = load_plan(write_plan(tmp_path, bucket="me", sweep=["models/r/@history/step-2/"], objects=["buckets/b/x.bin"],
+                                as_of={"buckets/b/x.bin": "S1"}), "me")
+    assert (review(plan, "S2", "r2://store", str(tmp_path)), calls) == (
+        [Reviewed("buckets/b/x.bin", 3, A), Reviewed("models/r/@history/step-2/d.bin", 4, None)],
+        [("r2://store", "S1", "me", [], ["buckets/b/x.bin"], "review/S1.parquet"),
+         ("r2://store", "S2", "me", ["models/r/@history/step-2/"], [], "review/S2.parquet")],
+    )
+
+
+def test_a_store_without_versions_reviews_none(tmp_path):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from dt_cloud.hf_sweep import load_reviewed
+    f = tmp_path / "r.parquet"
+    pq.write_table(pa.table({"path": ["buckets/b/x.bin"], "size": [3]}), f)
+    assert load_reviewed(str(f)) == [Reviewed("buckets/b/x.bin", 3, None)]
+
+
+def band(prefix, objects=0, bytes=0, gone=0, overwritten=0):
+    return {"prefix": prefix, "bytes": bytes, "objects": objects, "gone": gone, "overwritten": overwritten, "drift_new": 0}
+
+
+def repo_plan_doc():
+    from dt_cloud.sweep import Plan
+    reviewed, _ = repo_plan()
+    return reviewed, Plan(name="p", bucket="ns", plan_id=7, sweep=["models/r/@history/step-2/"], objects=[
+        "models/r/a.bin", "models/r/b.bin", "models/r/README.md", "models/r/@history/step-1/c.bin", "models/r/@history/step-3/x.bin",
+    ])
+
+
+def test_summary_bands_leave_unfinished_items_staged():
+    from dt_cloud.hf_sweep import summary
+    reviewed, plan = repo_plan_doc()
+    res = run(repo_hub(), reviewed, plan.sweep, execute=True)
+    assert summary(res, plan, 1700000000) == {
+        "mode": "real", "bucket": "ns", "deleted_objects": 4, "deleted_bytes": 600, "skipped_gone": 1,
+        "skipped_overwritten": 0, "drift_new": 0, "delete_failed": 0, "kept_referenced": 1, "refused": 0,
+        "min_soft_delete_days": 0, "soft_delete_days": 0, "finished_ts": 1700000000,
+        "bands": [  # step-1/c.bin's object is held by step-1: no band, so it stays staged
+            band("models/r/@history/step-2/", objects=1, bytes=400), band("models/r/a.bin", objects=1),
+            band("models/r/b.bin", objects=1, bytes=200), band("models/r/README.md", objects=1),
+            band("models/r/@history/step-3/x.bin", gone=1),
+        ],
+    }
+
+
+def test_a_kept_branch_keeps_its_item_staged():
+    from dt_cloud.hf_sweep import bands
+    reviewed, plan = repo_plan_doc()
+    hub = repo_hub()
+    hub.trees["models/r", "s2"] = {"d.bin": D, "other.bin": "8" * 64}
+    assert [b["prefix"] for b in bands(run(hub, reviewed, plan.sweep), plan)] == [
+        "models/r/a.bin", "models/r/b.bin", "models/r/README.md", "models/r/@history/step-3/x.bin",
+    ]

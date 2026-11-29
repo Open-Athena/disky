@@ -8,7 +8,7 @@ import os
 import sys
 from typing import Optional
 
-from click import Path as PathType, group, option
+from click import Path as PathType, argument, group, option
 
 
 @group("hf-sweep")
@@ -37,30 +37,44 @@ def check_token_cmd(namespace: str, token_env: str) -> None:
 
 
 @cli.command("run")
-@option("-n", "--namespace", required=True, help="The namespace the plan is in; every item must be under hf://<it>/")
-@option("-o", "--out", type=PathType(dir_okay=False), help="Write the decision log (JSON) here; default stdout")
-@option("-p", "--plan", "plan_path", required=True, type=PathType(exists=True, dir_okay=False), help="The dispatch's plan.json")
-@option("-r", "--reviewed", required=True, type=PathType(exists=True, dir_okay=False), help="The review source's parquet (path, size, version)")
+@option("-d", "--date", required=True, help="The dispatch's scan id: what an item staged with no `as_of` is reviewed at")
+@option("-I", "--interval-store", envvar="SWEEP_INTERVAL_STORE", help="The review source: the store holding `interval-store/` (e.g. r2://<bucket>)")
+@option("-n", "--namespace", required=True, help="The namespace the plan is in (its `bucket`)")
+@option("-r", "--reviewed", type=PathType(exists=True, dir_okay=False), help="Read the reviewed objects from this parquet (path, size, version) instead of the interval store")
 @option("-T", "--token-env", default="HF_SWEEP_TOKEN", show_default=True, help="The env var holding the write token")
 @option("-x", "--execute", is_flag=True, help="Delete for real (default: a dry run that writes nothing to the Hub)")
-def run_cmd(namespace: str, out: Optional[str], plan_path: str, reviewed: str, token_env: str, execute: bool) -> None:
-    """Check every reviewed object and (with `-x`) delete: bucket files, then each repo's commit, then purges,
-    then branch deletes. Exit 1 when any delete failed."""
+@argument("run_dir", type=PathType(exists=True, file_okay=False))
+def run_cmd(
+    date: str,
+    interval_store: Optional[str],
+    namespace: str,
+    reviewed: Optional[str],
+    token_env: str,
+    execute: bool,
+    run_dir: str,
+) -> None:
+    """RUN_DIR/plan.json's objects checked against the review and (with `-x`) deleted: bucket files, then each repo's
+    commit, then purges, then branch deletes. Writes RUN_DIR/decisions.json and RUN_DIR/<deleted|would-delete>-summary.json
+    (what the site reflects into the run's record). Exit 1 when any delete failed."""
+    import time
+    from pathlib import Path
+
     from disk_tree.find.bulk_hf import HfClient
 
-    from .hf_sweep import Hub, check_token, load_plan, load_reviewed, run
+    from .hf_sweep import Hub, check_token, load_plan, load_reviewed, review, run, summary
 
+    if not (reviewed or interval_store):
+        sys.exit("no review source: -I STORE (or $SWEEP_INTERVAL_STORE), or -r PARQUET")
     token = os.environ.get(token_env) or sys.exit(f"${token_env} unset")
     client = HfClient(token=token)
     check_token(client.get_json("/api/whoami-v2"), namespace)
-    prefixes, _ = load_plan(plan_path, namespace)
-    rows = load_reviewed(reviewed)
-    res = run(Hub(namespace, client, token), rows, prefixes, execute=execute)
-    doc = json.dumps(res.as_json(), indent=2)
-    if out:
-        open(out, "w").write(doc + "\n")
-    else:
-        print(doc)
-    print(json.dumps({"execute": execute, "freed": res.freed, "totals": res.totals()}), file=sys.stderr)
+    out = Path(run_dir)
+    plan = load_plan(str(out / "plan.json"), namespace)
+    rows = load_reviewed(reviewed) if reviewed else review(plan, date, interval_store, run_dir)
+    res = run(Hub(namespace, client, token), rows, plan.sweep, execute=execute)
+    (out / "decisions.json").write_text(json.dumps(res.as_json(), indent=2) + "\n")
+    s = summary(res, plan, int(time.time()))
+    (out / f"{'deleted' if execute else 'would-delete'}-summary.json").write_text(json.dumps(s, indent=2) + "\n")
+    print(json.dumps({k: v for k, v in s.items() if k != "bands"}))
     if res.failed:
         sys.exit(1)

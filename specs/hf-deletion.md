@@ -1,6 +1,6 @@
 # hf deletion: staged deletes on the Hub, dispatched by an admin
 
-**Status:** proposed 2026-11-27 (Ryan: "a hf deletion executor is worth building … It should not try to execute automatically"). Go on the plan (Ryan, 2026-11-28): phase 1 (staging, dev first), then phase 2 (the executor, against a test namespace), then phase 0 (the store's object versions). Phase 1 built, on the dev stack; phase 0 done (2026-11-29); phase 2's core built, its live test waiting on the test token.
+**Status:** proposed 2026-11-27 (Ryan: "a hf deletion executor is worth building … It should not try to execute automatically"). Go on the plan (Ryan, 2026-11-28): phase 1 (staging, dev first), then phase 2 (the executor, against a test namespace), then phase 0 (the store's object versions). Phase 1 built, on the dev stack; phase 0 done (2026-11-29); phase 2 built (review source, run summary), its live test waiting on the test token.
 
 Order of work: 1 → 2 → 0 → 3 → 4. Phase 1 is config plus a shared refusal rule; phase 2 is built and tested against a namespace of our own before anything touches the org; phase 0 is a store migration whose pointer move is proposed separately (a store change: dev first, benchmarked).
 
@@ -73,19 +73,26 @@ The executor is built and its real runs rehearsed against Ryan's own Hugging Fac
 ### 2. The executor: `dt-cloud hf-sweep` (hf branch)
 
 This code is hf's own (branches carry exactly their code), beside `bulk_hf.py`.
-- **Input:** the plan built by the shared plan step from the interval store (`sweep_source.review_source`): reviewed paths, sizes and `version`s.
+- **Input:** the run dir's `plan.json` (the site's `snapshotPlan`: `bucket` = the namespace, bucket-relative `sweep` / `objects`, `as_of`), each item reviewed from the interval store at the scan it was staged against, else the dispatch's (`sweep_source.review_source`): reviewed paths, sizes and `version`s.
 - **Order:** bucket deletes, then current-tree commits per repo, then purges per repo (reference check first), then branch deletes.
 - **Dry run by default:** it runs every check and the reference check, and writes the decision log (`deleted` | `skipped_overwritten` | `skipped_gone` | `kept_referenced` | `delete_failed`) and the bytes it expects to free. It writes nothing to the Hub.
 - **`-x`:** the real run.
 - **Failures:** a failed call is `delete_failed` and the CLI exits nonzero. Nothing is retried with a fresh hash.
-- **Records:** the run goes into `deletion_runs` through the shared `record_run_start` / `record_run`, with no retention (no undo). Progress uses the same progress feed as other runs.
+- **Records:** hf's D1 is on the plan-first (cw) lineage (`deletion_runs.manifest`), so the site records the run, as cw's: dispatch inserts the row, the job writes its summary to the run dir, `runReflect` reflects it. No retention (no undo). (`sweep_exec.record_run_start` / `record_run` write gcs's lineage and aren't used.)
 - **Token:** a write-scoped Hub token. `hf-usage-hf-lfs-token` is write-scoped for `lfs-files`; whether it also covers commits, branch deletes and bucket batches is to be checked. Minting a new one is Ryan's.
+
+As built (2026-11-29): `dt-cloud hf-sweep run -n NS -d SCAN [-I STORE] [-x] RUN_DIR` (`hf_sweep_cli.py`):
+- Reads `RUN_DIR/plan.json` (`load_plan`: the shared `sweep.load_plan`; a plan whose `bucket` isn't the namespace refuses). Each review scan's items go through `review_source` into `RUN_DIR/review/<scan>.parquet` (`-I`, `$SWEEP_INTERVAL_STORE`: hf's is `r2://oa-hf-usage-index`). `-r PARQUET` reads a given review instead (the test namespace has no store).
+- Writes `RUN_DIR/decisions.json` (every decision, commit and branch) and `RUN_DIR/<deleted|would-delete>-summary.json`, `runReflect`'s `RunSummary`: `deleted_bytes` is what the run expects to free, `soft_delete_days` 0, plus `kept_referenced` and `refused` counts. Bands are per plan item; an item with any object kept, refused or failed, or whose branch stayed, has no band, so it stays staged (`unstageDeleted`).
+- The token check runs before anything is read.
+- Checked against hf's store (read-only, one repo, 3 s): rows as of `2026-11-29T0904`, `version` NULL until the next scan opens versioned intervals.
 
 ### 3. Dispatch
 
 `/staged`'s "Delete for real…" dispatches the executor as a Batch job (`SWEEP_IMAGE` = the `:hf` digest, `SiteDispatcher` `sweeps`), as on gcs/cw. This needs:
 - `infra/gcp` + `infra/cf` applies, Ryan's go;
 - `SWEEP_DISPATCH = "0"` on the dev stack, as today.
+- The plan-first site code is cw's by name: run dirs under `sweep/cw/runs/`, job ids `cw-sweep-<mode>-`, band prefixes `s3://`. hf's executor (`EXECUTOR = "hf-sweep"`, its own `planDispatch`-shaped module) names its own: `sweep/hf/runs/`, `hf-sweep-<mode>-`, `hf://`; `runReflect` takes them as parameters. The task script: `dt-cloud hf-sweep run -n open-athena -d "$SWEEP_DATE" [-x] "$RUN"` with the R2 read env and `HF_SWEEP_TOKEN` from Secret Manager.
 
 The dispatch dialog says what each kind of path will do (the table above) and that none of it can be undone.
 

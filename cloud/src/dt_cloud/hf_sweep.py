@@ -26,10 +26,13 @@ import urllib.error
 import urllib.request
 from collections import defaultdict
 from dataclasses import dataclass, field
-from typing import Callable, Iterable, Optional
+from typing import TYPE_CHECKING, Callable, Iterable, Optional
 from urllib.parse import quote, urlencode
 
 from disk_tree.find.bulk_hf import DEFAULT_ENDPOINT, HISTORY_DIR, REPO_KINDS, UNLISTED, HfClient, Response
+
+if TYPE_CHECKING:
+    from .sweep import Plan
 
 DEFAULT_BRANCH = "main"
 BATCH = 1000  # bucket batch lines, LFS purge oids, paths-info paths: per request
@@ -497,23 +500,107 @@ def check_token(whoami: dict, namespace: str) -> None:
         raise ValueError(f"token scoped to {entities}, not exactly [{namespace!r}]")
 
 
-def load_plan(path: str, namespace: str) -> tuple[list[str], list[str]]:
-    """A dispatch's ``plan.json`` → its prefixes and exact objects, relative to ``namespace``; any item outside
-    ``hf://<namespace>/`` refuses the plan."""
-    plan = json.loads(open(path).read())
-    root = f"hf://{namespace}/"
-    out: tuple[list[str], list[str]] = ([], [])
-    for i, key in enumerate(("sweep", "objects")):
-        for item in plan.get(key) or []:
-            if not item.startswith(root) or len(item) == len(root):
-                raise ValueError(f"plan item {item!r} isn't under {root}")
-            out[i].append(item[len(root):])
+def load_plan(path: str, namespace: str) -> Plan:
+    """A dispatch's ``plan.json`` (the site's ``snapshotPlan``: ``bucket``, bucket-relative ``sweep`` / ``objects``,
+    ``as_of``), read by the shared ``sweep.load_plan``. hf's store is one bucket, the namespace: a plan naming another
+    refuses."""
+    from .sweep import load_plan as shared
+
+    bucket = json.loads(open(path).read()).get("bucket")
+    if bucket != namespace:
+        raise ValueError(f"plan bucket {bucket!r} isn't the namespace {namespace!r}")
+    return shared(path)
+
+
+def plan_items(plan: Plan) -> list[str]:
+    """The plan's items: its prefixes (each ending in ``/``) and exact objects."""
+    return [*plan.sweep, *plan.objects]
+
+
+def reviewed_scans(plan: Plan, scan: str) -> dict[str, tuple[list[str], list[str]]]:
+    """Each review scan → its (prefixes, exact objects): an item is reviewed as of the scan it was staged against
+    (``as_of``), else ``scan`` (the dispatch's)."""
+    out: dict[str, tuple[list[str], list[str]]] = {}
+    for i, items in enumerate((plan.sweep, plan.objects)):
+        for item in items:
+            out.setdefault(plan.as_of.get(item, scan), ([], []))[i].append(item)
     return out
 
 
-def load_reviewed(path: str) -> list[Reviewed]:
-    """The review source's rows (``sweep_source.review_source``: ``path``, ``size``, ``version``)."""
-    import pyarrow.parquet as pq
-    t = pq.read_table(path, columns=["path", "size", "version"]).to_pylist()
-    return [Reviewed(r["path"], int(r["size"]), r["version"]) for r in t]
+def review(plan: Plan, scan: str, store: str, out_dir: str) -> list[Reviewed]:
+    """The plan's reviewed objects from the interval store (``sweep_source.review_source``, one parquet per review scan
+    under ``<out_dir>/review/``): each file under an item as that item's scan had it, with its size and ``version``."""
+    from pathlib import Path
 
+    from .sweep_source import review_source
+
+    rows: list[Reviewed] = []
+    for s, (prefixes, exact) in sorted(reviewed_scans(plan, scan).items()):
+        out = review_source(store, s, plan.bucket, prefixes, exact, Path(out_dir) / "review" / f"{s}.parquet")
+        rows += load_reviewed(out)
+    return rows
+
+
+def load_reviewed(path: str) -> list[Reviewed]:
+    """The review source's rows (``sweep_source.review_source``: ``path``, ``size``, ``version``). A store with no
+    ``version`` column gives every row None, which the run refuses."""
+    import pyarrow.parquet as pq
+    t = pq.read_table(path)
+    versions = t.column("version").to_pylist() if "version" in t.column_names else [None] * t.num_rows
+    return [Reviewed(p, int(n), v) for p, n, v in zip(t.column("path").to_pylist(), t.column("size").to_pylist(), versions)]
+
+
+#: Decisions that leave an item's band out of the record: the item isn't done, so it stays staged (`unstageDeleted`
+#: unstages an item with a band on a succeeded run).
+UNFINISHED = frozenset({KEPT, FAILED, REFUSED})
+
+
+def item_of(path: str, items: Iterable[str]) -> Optional[str]:
+    """The plan item a reviewed path came from: the exact object, else the longest prefix holding it."""
+    items = list(items)
+    if path in items:
+        return path
+    return max((it for it in items if it.endswith("/") and path.startswith(it)), key=len, default=None)
+
+
+def bands(res: Result, plan: Plan) -> list[dict]:
+    """Per plan item, what the run did to it (`runReflect`'s `bands`): objects deleted and bytes freed, gone, overwritten.
+    An item with any object kept, refused or failed, or whose branch wasn't deleted, has no band, so it stays staged."""
+    items = plan_items(plan)
+    per: dict[str, dict] = {}
+    open_: set[str] = set()
+    for d in res.decisions:
+        it = item_of(d.path, items)
+        if it is None:
+            continue
+        b = per.setdefault(it, {"prefix": it, "bytes": 0, "objects": 0, "gone": 0, "overwritten": 0, "drift_new": 0})
+        if d.decision == DELETED:
+            b["objects"] += 1
+            b["bytes"] += d.bytes
+        elif d.decision == GONE:
+            b["gone"] += 1
+        elif d.decision == OVERWRITTEN:
+            b["overwritten"] += 1
+        elif d.decision in UNFINISHED:
+            open_.add(it)
+    for br in res.branches:
+        if br["decision"] != DELETED:
+            open_.add(f"{br['repo']}/{HISTORY_DIR}/{br['branch']}/")
+    return [per[it] for it in items if it in per and it not in open_]
+
+
+def summary(res: Result, plan: Plan, finished_ts: int) -> dict:
+    """The run's ``<deleted|would-delete>-summary.json`` (`runReflect`'s ``RunSummary``), which the site reflects into
+    the run's ``deletion_runs`` row and bands. ``deleted_bytes`` is what the run expects to free; there's no undo
+    (``soft_delete_days`` 0)."""
+    tot = res.totals()
+    n = lambda k: tot.get(k, {}).get("objects", 0)
+    return {
+        "mode": "real" if res.execute else "dry", "bucket": plan.bucket,
+        "deleted_objects": n(DELETED), "deleted_bytes": res.freed, "skipped_gone": n(GONE),
+        "skipped_overwritten": n(OVERWRITTEN), "drift_new": 0,
+        "delete_failed": n(FAILED) + sum(b["decision"] == FAILED for b in res.branches),
+        "kept_referenced": n(KEPT), "refused": n(REFUSED),
+        "min_soft_delete_days": 0, "soft_delete_days": 0, "finished_ts": finished_ts,
+        "bands": bands(res, plan),
+    }
