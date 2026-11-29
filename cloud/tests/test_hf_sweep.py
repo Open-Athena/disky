@@ -1,0 +1,250 @@
+"""hf's deletion executor (`hf_sweep`) against a fake Hub: what it checks, what it would delete, what it does."""
+
+from dataclasses import dataclass, field
+
+import pytest
+
+from dt_cloud.hf_sweep import Reviewed, WriteError, refusal, run, target, whole_ref, Target
+
+A, B, C, D, E = (c * 64 for c in "abcde")
+GIT = "f" * 40
+
+
+@dataclass
+class FakeHub:
+    """A namespace's buckets and repos; records every write."""
+    namespace: str = "ns"
+    buckets: dict = field(default_factory=dict)  # bucket → {path: xetHash}
+    heads: dict = field(default_factory=dict)  # unit → default head
+    refs_: dict = field(default_factory=dict)  # unit → {ref: commit}
+    trees: dict = field(default_factory=dict)  # (unit, commit) → {path: version}
+    lfs: dict = field(default_factory=dict)  # unit → stored oids
+    fail: set = field(default_factory=set)  # write names that fail
+    writes: list = field(default_factory=list)
+
+    def _w(self, name, *args):
+        if name in self.fail:
+            raise WriteError(500, name, b"boom")
+        self.writes.append((name, *args))
+
+    def bucket_versions(self, bucket, paths):
+        return {p: v for p, v in self.buckets[bucket].items() if p in paths}
+
+    def bucket_delete(self, bucket, paths):
+        self._w("bucket_delete", bucket, sorted(paths))
+        return {}
+
+    def head(self, unit):
+        return self.heads.get(unit)
+
+    def refs(self, unit):
+        return self.refs_[unit]
+
+    def tree_versions(self, unit, rev):
+        return self.trees[unit, rev]
+
+    def path_versions(self, unit, rev, paths):
+        return {p: v for p, v in self.trees[unit, rev].items() if p in paths}
+
+    def stored(self, unit):
+        return self.lfs[unit]
+
+    def commit_delete(self, unit, branch, parent, paths, summary):
+        self._w("commit", unit, branch, parent, sorted(paths))
+        return "c2"
+
+    def purge(self, unit, oids):
+        self._w("purge", unit, sorted(oids))
+
+    def delete_branch(self, unit, branch):
+        self._w("delete_branch", unit, branch)
+
+
+def decisions(res):
+    return sorted((d.path, d.decision, d.bytes, d.detail) for d in res.decisions)
+
+
+def test_paths():
+    assert [target("buckets/b/x/y.bin"), target("models/r/w.bin"), target("models/r/@history/step-1/w.bin/" + A)] == [
+        Target("buckets/b", "x/y.bin"), Target("models/r", "w.bin"), Target("models/r", "w.bin/" + A, ref="step-1"),
+    ]
+    for bad in ("models/r/@history/@unlisted", "models/r", "other/x/y", "models/r/@history/step-1"):
+        with pytest.raises(ValueError):
+            target(bad)
+    assert [whole_ref("models/r/@history/step-1/"), whole_ref("models/r/@history/step-1/w.bin/"), whole_ref("models/r/@history/@unlisted/")] == [
+        ("models/r", "step-1"), None, None,
+    ]
+    assert [refusal(p) for p in ("models/", "models/r/", "models/r/@history/", "models/r/@history/@unlisted/", "models/r/@history/main/",
+                                 "models/r/@history/main/w.bin", "models/r/@history/step-1/", "models/r/sub/", "buckets/b/")] == [
+        "a whole kind", "a whole repo", "a repo's whole history", "@unlisted names no files", "the default branch",
+        None, None, None, None,
+    ]
+
+
+def bucket_hub():
+    return FakeHub(buckets={"b": {"same.bin": A, "changed.bin": E}})
+
+
+def bucket_plan():
+    return [Reviewed("buckets/b/same.bin", 10, A), Reviewed("buckets/b/changed.bin", 20, B), Reviewed("buckets/b/gone.bin", 30, C)]
+
+
+def test_bucket_dry_run_writes_nothing():
+    hub = bucket_hub()
+    res = run(hub, bucket_plan())
+    assert (decisions(res), hub.writes, res.freed) == (
+        [("buckets/b/changed.bin", "skipped_overwritten", 0, "now " + E), ("buckets/b/gone.bin", "skipped_gone", 0, None),
+         ("buckets/b/same.bin", "deleted", 10, None)],
+        [], 10,
+    )
+
+
+def test_bucket_execute_deletes_only_the_unchanged():
+    hub = bucket_hub()
+    res = run(hub, bucket_plan(), execute=True)
+    assert (hub.writes, res.freed, res.failed) == ([("bucket_delete", "b", ["same.bin"])], 10, False)
+
+
+def test_bucket_failure_is_delete_failed():
+    hub = bucket_hub()
+    hub.fail.add("bucket_delete")
+    res = run(hub, bucket_plan(), execute=True)
+    assert ([d.decision for d in res.decisions if d.path == "buckets/b/same.bin"], res.failed) == (["delete_failed"], True)
+
+
+def repo_hub():
+    """`models/r`: main (h1) holds a.bin (A), b.bin (B), README (git) and keep.bin (E); `step-1` (s1) holds A and C;
+    `step-2` (s2) holds D only. Stored: A–E."""
+    return FakeHub(
+        heads={"models/r": "h1"},
+        refs_={"models/r": {"main": "h1", "step-1": "s1", "step-2": "s2"}},
+        trees={
+            ("models/r", "h1"): {"a.bin": A, "b.bin": B, "README.md": GIT, "keep.bin": E},
+            ("models/r", "s1"): {"a.bin": A, "c.bin": C},
+            ("models/r", "s2"): {"d.bin": D},
+        },
+        lfs={"models/r": {A, B, C, D, E}},
+    )
+
+
+def repo_plan():
+    reviewed = [
+        Reviewed("models/r/a.bin", 100, A),
+        Reviewed("models/r/b.bin", 200, B),
+        Reviewed("models/r/README.md", 1, GIT),
+        Reviewed("models/r/@history/step-2/d.bin", 400, D),
+        Reviewed("models/r/@history/step-1/c.bin", 300, C),
+        Reviewed("models/r/@history/step-3/x.bin", 500, "9" * 64),
+    ]
+    return reviewed, ["models/r/a.bin", "models/r/@history/step-2/"]
+
+
+def test_repo_dry_run_checks_references():
+    hub = repo_hub()
+    reviewed, prefixes = repo_plan()
+    res = run(hub, reviewed, prefixes)
+    assert (decisions(res), res.commits, res.branches, hub.writes, res.freed) == (
+        [
+            ("models/r/@history/step-1/c.bin", "kept_referenced", 0, "object held by step-1"),
+            ("models/r/@history/step-2/d.bin", "deleted", 400, None),
+            ("models/r/@history/step-3/x.bin", "skipped_gone", 0, None),
+            ("models/r/README.md", "deleted", 0, "git file"),
+            ("models/r/a.bin", "deleted", 0, "object held by step-1"),
+            ("models/r/b.bin", "deleted", 200, None),
+        ],
+        [{"repo": "models/r", "parent": "h1", "files": 3}],
+        [{"repo": "models/r", "branch": "step-2", "decision": "deleted"}],
+        [], 600,
+    )
+
+
+def test_repo_execute_order_commit_purge_branch():
+    hub = repo_hub()
+    reviewed, prefixes = repo_plan()
+    res = run(hub, reviewed, prefixes, execute=True)
+    assert (hub.writes, res.commits, res.failed) == (
+        [
+            ("commit", "models/r", "main", "h1", ["README.md", "a.bin", "b.bin"]),
+            ("purge", "models/r", [B, D]),
+            ("delete_branch", "models/r", "step-2"),
+        ],
+        [{"repo": "models/r", "parent": "h1", "files": 3, "commit": "c2"}],
+        False,
+    )
+
+
+def test_repo_changed_head_file_is_skipped():
+    hub = repo_hub()
+    hub.trees["models/r", "h1"]["b.bin"] = E
+    reviewed, _ = repo_plan()
+    res = run(hub, [r for r in reviewed if r.path == "models/r/b.bin"], execute=True)
+    assert (decisions(res), hub.writes) == ([("models/r/b.bin", "skipped_overwritten", 0, "now " + E)], [])
+
+
+def test_commit_failure_deletes_nothing_from_the_tree():
+    hub = repo_hub()
+    hub.fail.add("commit")
+    reviewed, prefixes = repo_plan()
+    res = run(hub, reviewed, prefixes, execute=True)
+    assert ([w[0] for w in hub.writes], sorted(d.path for d in res.decisions if d.decision == "delete_failed"), res.failed) == (
+        ["purge", "delete_branch"], ["models/r/README.md", "models/r/a.bin", "models/r/b.bin"], True,
+    )
+
+
+def test_a_branch_whose_head_holds_unstaged_objects_stays():
+    hub = repo_hub()
+    hub.trees["models/r", "s2"] = {"d.bin": D, "other.bin": "8" * 64}
+    reviewed, prefixes = repo_plan()
+    res = run(hub, reviewed, prefixes, execute=True)
+    assert (res.branches, [w[0] for w in hub.writes]) == (
+        [{"repo": "models/r", "branch": "step-2", "decision": "kept_referenced", "detail": "1 objects at its head aren't staged"}],
+        ["commit", "purge"],
+    )
+
+
+def test_refused_items_stop_the_run():
+    with pytest.raises(ValueError, match="a whole repo"):
+        run(repo_hub(), [], ["models/r/"])
+
+
+def test_default_branch_other_than_main_is_refused():
+    hub = repo_hub()
+    hub.refs_["models/r"] = {"dev": "h1"}
+    res = run(hub, [Reviewed("models/r/b.bin", 200, B)], execute=True)
+    assert (decisions(res), hub.writes) == ([("models/r/b.bin", "refused", 0, "default branch isn't 'main'")], [])
+
+
+def test_unversioned_rows_are_refused():
+    res = run(bucket_hub(), [Reviewed("buckets/b/same.bin", 10, None)])
+    assert decisions(res) == [("buckets/b/same.bin", "refused", 0, "no reviewed version (re-stage after a fresh scan)")]
+
+
+def whoami(role="fineGrained", names=("me",), glob=()):
+    scoped = [{"entity": {"type": "user", "name": n}, "permissions": ["repo.write"]} for n in names]
+    return {"name": "me", "auth": {"type": "access_token", "accessToken": {"role": role, "fineGrained": {"scoped": scoped, "global": list(glob)}}}}
+
+
+def test_token_must_be_scoped_to_the_namespace_alone():
+    from dt_cloud.hf_sweep import check_token, token_scope
+    assert token_scope(whoami(glob=["discussion.write"])) == ("fineGrained", ["me"], ["discussion.write"])
+    check_token(whoami(), "me")
+    for who, msg in [
+        (whoami(role="write"), "token role 'write': use a fine-grained token scoped to me only"),
+        (whoami(names=("me", "open-athena")), "token scoped to ['me', 'open-athena'], not exactly ['me']"),
+        (whoami(names=()), "token scoped to [], not exactly ['me']"),
+    ]:
+        with pytest.raises(ValueError) as e:
+            check_token(who, "me")
+        assert str(e.value) == msg
+
+
+def test_plan_items_outside_the_namespace_refuse_the_plan(tmp_path):
+    from dt_cloud.hf_sweep import load_plan
+    ok = tmp_path / "ok.json"
+    ok.write_text('{"sweep": ["hf://me/models/r/@history/step-2/"], "objects": ["hf://me/buckets/b/x.bin"]}')
+    assert load_plan(str(ok), "me") == (["models/r/@history/step-2/"], ["buckets/b/x.bin"])
+    bad = tmp_path / "bad.json"
+    bad.write_text('{"sweep": ["hf://open-athena/models/r/@history/step-2/"]}')
+    with pytest.raises(ValueError) as e:
+        load_plan(str(bad), "me")
+    assert str(e.value) == "plan item 'hf://open-athena/models/r/@history/step-2/' isn't under hf://me/"
