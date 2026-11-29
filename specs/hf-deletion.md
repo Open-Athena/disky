@@ -79,7 +79,7 @@ This code is hf's own (branches carry exactly their code), beside `bulk_hf.py`.
 - **`-x`:** the real run.
 - **Failures:** a failed call is `delete_failed` and the CLI exits nonzero. Nothing is retried with a fresh hash.
 - **Records:** hf's D1 is on the plan-first (cw) lineage (`deletion_runs.manifest`), so the site records the run, as cw's: dispatch inserts the row, the job writes its summary to the run dir, `runReflect` reflects it. No retention (no undo). (`sweep_exec.record_run_start` / `record_run` write gcs's lineage and aren't used.)
-- **Token:** a write-scoped Hub token. `hf-usage-hf-lfs-token` is write-scoped for `lfs-files`; whether it also covers commits, branch deletes and bucket batches is to be checked. Minting a new one is Ryan's.
+- **Token:** a fine-grained Hub token scoped to the namespace alone (`check_token`, before anything is read). `hf-usage-hf-lfs-token` doesn't qualify: it's fine-grained but scoped to `open-athena` and a user namespace (checked 2026-11-29, `hf-sweep check-token`), so the executor gets its own, `hf-usage-hf-sweep-token`: write on `open-athena`'s repos and Storage Buckets, nothing else. Minting it is Ryan's (phase 3).
 
 As built (2026-11-29): `dt-cloud hf-sweep run -n NS -d SCAN [-I STORE] [-x] RUN_DIR` (`hf_sweep_cli.py`):
 - Reads `RUN_DIR/plan.json` (`load_plan`: the shared `sweep.load_plan`; a plan whose `bucket` isn't the namespace refuses). Each review scan's items go through `review_source` into `RUN_DIR/review/<scan>.parquet` (`-I`, `$SWEEP_INTERVAL_STORE`: hf's is `r2://oa-hf-usage-index`). `-r PARQUET` reads a given review instead (the test namespace has no store).
