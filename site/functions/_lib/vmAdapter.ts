@@ -176,18 +176,32 @@ const status = (r: Pick<DiffRow, 'bytes_before' | 'bytes_after' | 'objects_befor
   : 'unchanged'
 
 /** `/api/diff`'s rows and totals from a diff's answer: every node (pre-order), its path relative to the folder, an
- *  `(other)` under its parent's path; `expanded` where the node's children are drawn. */
+ *  `(other)` under its parent's path; `expanded` where rows of its children are kept. A subtree with no change in it is
+ *  its top node alone, unexpanded, as the index reader's walk leaves it: `vmd` draws by max(before, after), so it sends
+ *  every unchanged node its cell rule passes, and `capDiffRows` keeps each expanded one, its whole drawn subtree (40,763
+ *  rows for a folder of r2's that hadn't changed). An unexpanded unchanged row is filler: `capDiffRows` counts it as
+ *  drawn (out of its parent's `(other)`) and leaves it out of the answer. */
 export function diffBody(a: VmAnswer): { rows: DiffRow[]; bytes_before: number; bytes_after: number; objects_before: number; objects_after: number } {
-  const rows: DiffRow[] = []
-  const walk = (n: VmNode, rel: string, depth: number) => {
+  /** `n`'s children's rows, and whether any node below `n` changed. */
+  const walk = (n: VmNode, rel: string, depth: number): { rows: DiffRow[]; changed: boolean } => {
+    const rows: DiffRow[] = []
+    let changed = false
     for (const c of n.children ?? []) {
       const p = rel ? `${rel}/${c.name}` : c.name
       const sides = { bytes_before: c.bytes, bytes_after: c.bytes_to ?? 0, objects_before: c.objects, objects_after: c.objects_to ?? 0 }
-      rows.push({ path: p, depth: depth + 1, kind: c.kind, status: status(sides), ...sides, ...(c.children?.length ? { expanded: true as const } : {}) })
-      walk(c, p, depth + 1)
+      const st = status(sides)
+      const below = walk(c, p, depth + 1)
+      const row: DiffRow = { path: p, depth: depth + 1, kind: c.kind, status: st, ...sides }
+      if (st === 'unchanged' && !below.changed) {
+        rows.push(row)
+        continue
+      }
+      changed = true
+      rows.push(below.rows.length ? { ...row, expanded: true } : row, ...below.rows)
     }
+    return { rows, changed }
   }
-  walk(a.tree, '', 0)
+  const { rows } = walk(a.tree, '', 0)
   return { rows, bytes_before: a.total.bytes, bytes_after: a.total.bytes_to ?? 0, objects_before: a.total.objects, objects_after: a.total.objects_to ?? 0 }
 }
 
