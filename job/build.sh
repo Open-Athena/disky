@@ -6,7 +6,8 @@
 #                                 #   (the candidate, then promoted: live tags moved, Cloud Run consumers re-pointed)
 #   job/build.sh -m candidate     # a candidate whatever the config says (the release lane's build)
 #   job/build.sh -t try-x -D      # a throwaway tag, from a dirty tree (stamped dirty)
-#   job/build.sh promote TAG [-x sha256:…]   # promote an existing candidate
+#   job/build.sh promote TAG [-x sha256:…]   # promote an existing candidate; refused while a run is on the live tag
+#                                 #   (`-s`/`--mid-scan`: anyway, for a change its later steps can safely pick up)
 #
 # The image is the checkout this script lives in, never the caller's: run from another checkout it refuses (`-O`
 # builds this one anyway).
