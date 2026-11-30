@@ -1,6 +1,6 @@
 {
   "name": "gcs",
-  "comment": "The gcs deployment's scan-run profile (specs/scan-runs-ui.md): `dt-cloud scan-run -c job/scan-runs.json`. Prices: N2/E2 list $/h, us-central1, compute only; configured reference rates, not billed amounts. N2 vCPU 0.031611 + GB 0.004237; E2 (vCPU 0.02181159 + GB 0.00292353) and N2D (vCPU 0.027502 + GB 0.003686) from the Cloud Billing Catalog (Compute Engine SKUs, OnDemand, Americas: us-central1 and us-east1 alike). `spot_factor`: the billed Spot rate over these on-demand ones, 0.60 on every Spot N2 job of the 2026-11-27 run (billing export, per `batch-job-id`). `disk_prices`: list $/GB-month (pd-balanced, pd-ssd, pd-standard, local SSD), on-demand; the run-cost report prices each job's disks over its observed VM time.",
+  "comment": "The gcs deployment's scan-run profile (specs/scan-runs-ui.md): `dt-cloud scan-run -c job/scan-runs.json`. Prices: N2/E2 list $/h, us-central1, compute only; configured reference rates, not billed amounts. N2 vCPU 0.031611 + GB 0.004237; E2 (vCPU 0.02181159 + GB 0.00292353) and N2D (vCPU 0.027502 + GB 0.003686) from the Cloud Billing Catalog (Compute Engine SKUs, OnDemand, Americas: us-central1 and us-east1 alike). `spot_factor`: the billed Spot rate over these on-demand ones, 0.60 on every Spot N2 job of the 2026-11-27 run (billing export, per `batch-job-id`). `disk_prices`: list $/GB-month (pd-balanced, pd-ssd, pd-standard, local SSD), on-demand; `local-ssd-spot` a Spot VM's local SSD, billed $0.0478/GiB-month (2026-11-20..30); the run-cost report prices each job's disks over its observed VM time.",
   "project": "oa-internal-450019",
   "regions": ["us-central1", "europe-west4", "us-east1"],
   "jobs": [
@@ -37,6 +37,6 @@
   ],
   "prices": {"n2-highmem-48": 3.1443, "n2-highmem-32": 2.0962, "n2-highmem-16": 1.0481, "n2-highmem-8": 0.5241, "n2-highmem-4": 0.2620, "n2-standard-32": 1.5539, "n2-standard-8": 0.3885, "n2-standard-4": 0.194244, "e2-standard-4": 0.13402284, "e2-standard-2": 0.06701142, "e2-standard-8": 0.268046, "e2-highmem-4": 0.180799, "e2-highmem-16": 0.723197, "n2d-highmem-32": 1.82368},
   "spot_factor": 0.6,
-  "disk_prices": {"pd-balanced": 0.10, "pd-ssd": 0.17, "pd-standard": 0.04, "local-ssd": 0.08},
+  "disk_prices": {"pd-balanced": 0.10, "pd-ssd": 0.17, "pd-standard": 0.04, "local-ssd": 0.08, "local-ssd-spot": 0.048},
   "log_days": 30
 }
