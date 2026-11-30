@@ -99,20 +99,6 @@ export const queryOn = (q: QueryAst, path: string): { pos: boolean; all: boolean
   return { pos, all: pos && !q.neg.some(m => matcherHolds(m, path)) }
 }
 
-/** Whether a `sub` matcher holds on a path (`vmd`'s search, specs/vm-mode.md §4.4): its lowercase text anywhere in the
- *  lowercase path (a `/` in it spanning segments), or anchored to a segment's start / end; a `^` or `$` in its text is
- *  the character. The root (`''`) has no segment. */
-export const matcherHolds = (m: QueryAst['alts'][number][number], path: string): boolean => {
-  if (m.kind !== 'sub' || !path) return false
-  return `/${path.toLowerCase()}/`.includes(`${m.start ? '/' : ''}${m.text.toLowerCase()}${m.end ? '/' : ''}`)
-}
-
-/** A `QueryAst` on a path: its positive part (`(OR of AND-groups)`) and the whole query (`… AND NOT (any negative)`). */
-export const queryOn = (q: QueryAst, path: string): { pos: boolean; all: boolean } => {
-  const pos = q.alts.some(g => g.every(m => matcherHolds(m, path)))
-  return { pos, all: pos && !q.neg.some(m => matcherHolds(m, path)) }
-}
-
 /** `/v1/series` as `vmd` answers it (specs/vm-mode.md §4.5), over a store given as each scan's objects (path, bytes):
  *  per asked scan, the bytes and objects at or under the path (under `q`, those it holds on; for `paths`, under each,
  *  summed), and with `roots` each top-level name holding one at any asked scan; where `q` holds on the path itself, the
