@@ -5,6 +5,7 @@
 import type { Env } from './auth.js'
 import { parentOf } from './descend.js'
 import { openIndex, readRows } from './index.js'
+import type { QueryAst } from './queryAst.js'
 import { signRequest, signResponse, type VmAnswer, type VmNode, type VmPins, type VmViewRequest } from './vmAdapter.js'
 import { VMD, type VmdStatus } from './vmServe.js'
 
@@ -74,23 +75,44 @@ export function fakeVmd(o: {
   return { calls, views, series, restore: () => { VMD.fetch = real } }
 }
 
+/** Whether a `sub` matcher holds on a path (`vmd`'s search, specs/vm-mode.md §4.4): its lowercase text anywhere in the
+ *  lowercase path (a `/` in it spanning segments), or anchored to a segment's start / end; a `^` or `$` in its text is
+ *  the character. The root (`''`) has no segment. */
+export const matcherHolds = (m: QueryAst['alts'][number][number], path: string): boolean => {
+  if (m.kind !== 'sub' || !path) return false
+  return `/${path.toLowerCase()}/`.includes(`${m.start ? '/' : ''}${m.text.toLowerCase()}${m.end ? '/' : ''}`)
+}
+
+/** A `QueryAst` on a path: its positive part (`(OR of AND-groups)`) and the whole query (`… AND NOT (any negative)`). */
+export const queryOn = (q: QueryAst, path: string): { pos: boolean; all: boolean } => {
+  const pos = q.alts.some(g => g.every(m => matcherHolds(m, path)))
+  return { pos, all: pos && !q.neg.some(m => matcherHolds(m, path)) }
+}
+
 /** `/v1/series` as `vmd` answers it (specs/vm-mode.md §4.5), over a store given as each scan's objects (path, bytes):
- *  per asked scan, the bytes and objects at or under the path, and with `roots` each top-level name holding an object
- *  at any asked scan; a scan it doesn't hold is a `400`, as `vmd`'s. */
+ *  per asked scan, the bytes and objects at or under the path (under `q`, those it holds on; for `paths`, under each,
+ *  summed), and with `roots` each top-level name holding one at any asked scan; where `q` holds on the path itself, the
+ *  folder's objects (`folder_objects`). A scan it doesn't hold is a `400`, as `vmd`'s. */
 export function seriesOver(objects: Record<string, readonly (readonly [string, number])[]>, pins: VmPins) {
   return (b: Record<string, unknown>): { status: number; body: unknown } => {
     const scans = b.scans as string[]
     const path = b.path as string
+    const q = b.q as QueryAst | undefined
+    const paths = b.paths as string[] | undefined
     const missing = scans.find(s => !(s in objects))
     if (missing) return { status: 400, body: { error: 'bad-request', message: `no scan ${missing}` } }
-    const sums = (keep: (k: string) => boolean) => {
-      const live = scans.map(s => objects[s].filter(([k]) => keep(k)))
+    const under = (k: string, p: string) => p === '' || k === p || k.startsWith(`${p}/`)
+    const sums = (keep: (k: string) => boolean, folders: readonly string[] = [path]) => {
+      const live = scans.map(s => folders.flatMap(f => objects[s].filter(([k]) => under(k, f) && keep(k))))
       return { bytes: live.map(l => l.reduce((n, [, z]) => n + z, 0)), objects: live.map(l => l.length) }
     }
-    const total = sums(k => path === '' || k === path || k.startsWith(`${path}/`))
+    const holds = (k: string) => !q || queryOn(q, k).all
+    const total = paths ? sums(() => true, paths) : sums(holds)
     const top = [...new Set(scans.flatMap(s => objects[s].map(([k]) => k.split('/')[0])))].sort()
-    const roots = b.roots ? { roots: top.map(name => ({ name, ...sums(k => k.split('/')[0] === name) })) } : {}
-    return { status: 200, body: { v: 1, tenant: VM_ENV.VM_TENANT, pins, path, scans, ...total, ...roots, timing: { pass_ms: 1, total_ms: 1.5, rows: 0, shards: 1 } } }
+    const roots = b.roots ? { roots: top.map(name => ({ name, ...sums(holds, [name]) })).filter(r => r.objects.some(n => n > 0)) } : {}
+    const folder = q && Object.values(queryOn(q, path)).every(Boolean) ? { folder_objects: sums(() => true).objects } : {}
+    const scope = { ...(q ? { q } : {}), ...(paths ? { paths } : {}) }
+    return { status: 200, body: { v: 1, tenant: VM_ENV.VM_TENANT, pins, path, ...scope, scans, ...total, ...roots, ...folder, timing: { pass_ms: 1, total_ms: 1.5, rows: 0, shards: 1 } } }
   }
 }
 
@@ -99,33 +121,59 @@ export type Sides = Map<string, { b: number; o: number; kind: 'file' | 'dir' }>
 
 const ancestors = (p: string): string[] => p.split('/').slice(0, -1).map((_, i, s) => s.slice(0, i + 1).join('/'))
 
-/** Every path's sides at `date` in `env`'s `path` sort as `vmd`'s pass sums them: from object rows alone, each counted
- *  at its path and every directory above it (a directory is one when an object is under it). */
+/** Every path's sides at `date` in `env`'s `path` sort as `vmd`'s pass sums them: from its object rows and the objects
+ *  its directories' rows hold at their own paths (specs/vm-mode.md §6.1: where the scan holds an object row, a
+ *  directory row's bytes less its children's rows', if at least 0, and its `n_files` less theirs, an object row's 1, if 1
+ *  to 64), each counted at its path and every directory above it (a directory is one when an object is under it). */
 export async function sidesAt(env: Env, date: string): Promise<Sides> {
   const h = await openIndex(env, date, 'path')
+  const rows = await readRows(h, 1, 64, '', '￿')
   const out: Sides = new Map()
-  const add = (p: string, b: number, kind: 'file' | 'dir') => {
+  const add = (p: string, b: number, o: number, kind: 'file' | 'dir') => {
     const s = out.get(p)
-    out.set(p, { b: (s?.b ?? 0) + b, o: (s?.o ?? 0) + 1, kind: s?.kind === 'dir' ? 'dir' : kind })
+    out.set(p, { b: (s?.b ?? 0) + b, o: (s?.o ?? 0) + o, kind: s?.kind === 'dir' ? 'dir' : kind })
   }
-  for (const r of await readRows(h, 1, 64, '', '￿')) {
-    if (r.kind !== 'file') continue
-    add(r.path, r.size, 'file')
-    for (const q of ancestors(r.path)) add(q, r.size, 'dir')
+  const kids = new Map<string, [number, number]>()
+  for (const r of rows) {
+    if (r.depth < 2) continue
+    const k = kids.get(parentOf(r.path)) ?? [0, 0]
+    kids.set(parentOf(r.path), [k[0] + Math.max(0, r.size), k[1] + (r.kind === 'dir' ? Math.max(0, r.n_files) : 1)])
+  }
+  const objects = rows.some(r => r.kind === 'file')
+  for (const r of rows) {
+    let [b, o] = [r.size, 1]
+    if (r.kind === 'dir') {
+      const k = kids.get(r.path) ?? [0, 0]
+      ;[b, o] = [Math.max(0, r.size) - k[0], Math.max(0, r.n_files) - k[1]]
+      if (!objects || b < 0 || o < 1 || o > 64) continue
+    }
+    add(r.path, b, o, r.kind)
+    for (const q of ancestors(r.path)) add(q, b, o, 'dir')
   }
   return out
 }
 
-/** The directories at `date` whose rows hold bytes or objects their object rows don't (and every directory above
- *  them): an object at a directory's own path (`fixtures/gen.py`'s `m/twin`), which the store keeps in that directory's
- *  row alone, so `vmd`, summing object versions, doesn't see it. */
-export async function rollupOnly(env: Env, date: string): Promise<Set<string>> {
+/** A path's ages at one scan, as `vmd`'s pass answers them (specs/vm-mode.md §7.2): `m` the newest `mtime` of the
+ *  object rows at or under it (0: none), `a` its own row's `last_read` (null: never read). */
+export type Ages = Map<string, { m: number; a: number | null }>
+
+/** Every path's ages at `date` in `env`'s `path` sort, from its rows alone: each object's `mtime` maxed into its path
+ *  and every directory above it (the root `''` too), each row's `last_read` its path's own; the root's read day its
+ *  depth-1 rows' max (as the index reader's root merges them). */
+export async function agesAt(env: Env, date: string): Promise<Ages> {
   const h = await openIndex(env, date, 'path')
-  const sums = await sidesAt(env, date)
-  const out = new Set<string>()
+  const out: Ages = new Map()
+  const at = (p: string) => {
+    let x = out.get(p)
+    if (!x) out.set(p, (x = { m: 0, a: null }))
+    return x
+  }
+  const max = (x: number | null, y: number | null) => (y == null ? x : x == null ? y : Math.max(x, y))
   for (const r of await readRows(h, 1, 64, '', '￿')) {
-    const s = sums.get(r.path)
-    if (r.kind === 'dir' && (r.size !== (s?.b ?? 0) || r.n_files !== (s?.o ?? 0))) for (const q of ['', ...ancestors(r.path), r.path]) out.add(q)
+    at(r.path).a = max(at(r.path).a, r.last_read)
+    if (r.depth === 1) at('').a = max(at('').a, r.last_read)
+    if (r.kind !== 'file' || !r.mtime) continue
+    for (const q of ['', ...ancestors(r.path), r.path]) at(q).m = Math.max(at(q).m, r.mtime)
   }
   return out
 }
@@ -154,6 +202,7 @@ export function deltaAnswer(A: Sides, B: Sides, req: Pick<VmViewRequest, 'path' 
   const passes = (x: number, d: number, total: number): boolean => {
     const shift = BigInt(cell.atten_log2 * (d - dp - 1))
     if (cell.share_log2 !== undefined && BigInt(x) << BigInt(cell.share_log2) < BigInt(total) << shift) return false
+    if (cell.share && BigInt(x) * BigInt(cell.share[1]) < (BigInt(total) * BigInt(cell.share[0])) << shift) return false
     if (cell.floor_bytes && BigInt(x) < BigInt(cell.floor_bytes) << shift) return false
     return true
   }
@@ -188,7 +237,7 @@ export function deltaAnswer(A: Sides, B: Sides, req: Pick<VmViewRequest, 'path' 
   return {
     v: 1, tenant: VM_ENV.VM_TENANT, pins: req.pins ?? { gen: '', manifest: '' }, from: req.from, to: req.to, path, cell,
     total: { bytes: ta[0], objects: ta[1], bytes_to: tb[0], objects_to: tb[1] },
-    ...(cell.share_log2 !== undefined ? { delta_total: g } : {}),
+    ...(cell.share_log2 !== undefined || cell.share ? { delta_total: g } : {}),
     nodes, tree,
     timing: { pass_ms: 0, merge_ms: 0, total_ms: 0, rows: 0, dirs: 0, shards: 1 },
   }

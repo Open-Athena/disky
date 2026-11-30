@@ -16,10 +16,10 @@
  */
 import { filterJson, hiddenNotFound, isHidden, restrictedGroupRefused, restrictedScopeRefused, restrictedSearchRefused, restrictionFor, restrictSubtree, scopeReachesHidden } from '../_lib/restrict.js'
 import { type Env, type Identity, presentsCredentials, requireViewer } from '../_lib/auth.js'
-import { ivRefusal, ivRetry, pathGens, withPathStore, storeReady, type Lens } from '../_lib/index.js'
+import { asOfScans, ivRefusal, ivRetry, pathGens, withPathStore, storeReady, type Lens } from '../_lib/index.js'
 import { hasLedger, ledgerHead } from '../_lib/ledger.js'
 import { parseOwner, queryParam, QueryError, classKey, parseClasses } from '../_lib/scope.js'
-import { hasExtras } from '../_lib/extras.js'
+import { extrasFor, hasExtras } from '../_lib/extras.js'
 import { ATTEN_DEFAULT, buildView, FILTER_VIEW_V, LensUnavailable, MIN_AREA_DEFAULT, NotFound, QUANT, readRootAgg, readRootRows, scopedTag, type ViewNode } from '../_lib/view.js'
 import { hexNote, hexQuery, indexedGate, staticTag } from '../_lib/staticFilter.js'
 import { FilterRejected, indexedOnly, pathTerms, rejectBody, rejectQuery, rejectScope } from '../_lib/indexedOnly.js'
@@ -34,8 +34,9 @@ import { type FilteredRoot, filteredVector, type Member, memberOf, memberRequest
 import { atRoot, groupBlock, groupOf, groupReachesHidden, groupRoot, memberRequestOf, requestedGroup } from '../_lib/groups.js'
 import { filterThreshold } from '../_lib/filter.js'
 import { isPrimary, type UnionView } from '../_lib/stores.js'
-import { BeTrack, beOf, stampBe, VM_NODE_NOTE, vmMeta, vmServe, vmWhyNot } from '../_lib/vmServe.js'
-import { subtreeBody } from '../_lib/vmAdapter.js'
+import { BeTrack, beOf, stampBe, vmMeta, vmServe, vmWhyNot } from '../_lib/vmServe.js'
+import { carriesOwners, hydrateProvenance, subtreeBody } from '../_lib/vmAdapter.js'
+import { vmOwnerScope } from '../_lib/vmRegions.js'
 
 
 type SubtreeCtx = { request: Request; env: Env; waitUntil?: (p: Promise<unknown>) => void }
@@ -158,9 +159,12 @@ async function subtreeGated(
   // The scan (a `d=<slug>` resolved; a miss is the `Response` answered once the gate passes), and its pre-steps that
   // don't depend on who asks: the cache key's extras flag and generation, and whether it is indexed.
   const dated = early.later(async (): Promise<string | Response> => (url.searchParams.has('date') ? date : scanArg(ctx.env, url.searchParams)))
+  // Each pre-step timed on its own (`pre-x`, `pre-gens`, `pre-scan`), beside `pre`: what a cold isolate pays first.
+  const preFacts = (d: string): Promise<[boolean, string, string | null]> =>
+    Promise.all([st.time('pre-x', hasExtras(ctx.env, d)), st.time('pre-gens', pathGens(ctx.env, [d])), st.time('pre-scan', indexedScan(ctx.env, d, true))])
   const facts = early.later(async () => {
     const d = await dated()
-    return d instanceof Response ? null : Promise.all([hasExtras(ctx.env, d), pathGens(ctx.env, [d]), indexedScan(ctx.env, d, true)])
+    return d instanceof Response ? null : preFacts(d)
   })
   const keyOf = (date: string, head: number, xtra: boolean, g: string, lensTag: string) => cacheKeyFor('subtree', cacheEnvTag(ctx.env, ctx.request),
     `${date}/${encodeURIComponent(path)}?w=${w}&h=${h}&a=${minArea}&t=${atten}&l=${lensTag}` +
@@ -224,25 +228,38 @@ async function subtreeGated(
     // The static index's hex-run rule: substrings match where they `occur` under it, static or not (`hexRuns.ts`).
     const hx = await hexQuery(ctx.env, query)
     query = hx.query
-    const facts1 = (): Promise<[boolean, string, string | null]> => facts().then(f => f ?? Promise.all([hasExtras(ctx.env, date), pathGens(ctx.env, [date]), indexedScan(ctx.env, date, true)]))
+    const facts1 = (): Promise<[boolean, string, string | null]> => facts().then(f => f ?? preFacts(date))
     const [head, [xtra, g, indexed]] = await st.time('pre', Promise.all([(lens || owner) && await hasLedger(ctx.env) ? ledgerHead(ctx.env) : Promise.resolve(0), facts1()]))
     if (!indexed) return noScan('date', date)
     const cacheKey = keyOf(date, head, xtra, g, lensTag)
     // A `vm` session: `vmd` answers what it can (its cache key is this one's plus the backend and the pack's pins);
     // anything else, or `vmd` down or loading, falls through to the index reader, and the response says why.
     if (be.pin === 'vm') {
-      const not = vmWhyNot({ primary: isPrimary(ctx.env), store: storeKey(ctx.env), query, lens, owner, by, restricted: !!restriction })
+      const not = vmWhyNot({ primary: isPrimary(ctx.env), store: storeKey(ctx.env), tenant: ctx.env.VM_TENANT, query, lens, owner, by, restricted: !!restriction })
       if (not?.outside) be.outside(not.why)
       else if (not) be.fallback(not.why)
       else {
+        const ast = query?.ast
         const r = await vmServe(ctx, st, {
           scans: [date],
-          view: { date, path, w, h, minArea, atten, maxDepth: depth, classes, ...(member?.threshold !== undefined ? { floorBytes: member.threshold } : {}) },
+          view: { date, path, w, h, minArea, atten, maxDepth: depth, classes, ...(ast ? { query: ast } : {}), ...(member?.threshold !== undefined ? { floorBytes: member.threshold } : {}) },
+          // A lens or an owner pool: its selection and the live ledger's regions under the view (`vmRegions.ts`).
+          ...(lens || owner ? { scope: () => vmOwnerScope(ctx.env, { path, lens: lens?.key, owner, by }) } : {}),
           idxKey: cacheKey,
-          body: a => ({ ...subtreeBody(a, { date, w, h, minArea, atten, rootLabel: ctx.env.ROOT_LABEL ?? 'all buckets' }), vm: vmMeta(a) }),
+          body: async a => {
+            const b = { ...subtreeBody(a, { date, w, h, minArea, atten, rootLabel: ctx.env.ROOT_LABEL ?? 'all buckets', ...(ast ? { query: { q: qRaw, ast } } : {}) }), ...(lens ? { lens: lensTag } : {}), ...(owner ? { owner } : {}), vm: vmMeta(a) }
+            // The top owner's provenance on each node that carries owners (`vmd`'s breakdowns), from the scan's
+            // attribution as the index reader reads it (`buildView`: `extrasFor` over the scan, the view's subtree and its
+            // ancestors).
+            if (xtra && carriesOwners(b.tree)) {
+              const ex = await st.time('extras', extrasFor(asOfScans(ctx.env, [date]), date, path))
+              if (ex) hydrateProvenance(b.tree, path, ex)
+            }
+            return b
+          },
         })
         if (r instanceof Response) {
-          be.vm(VM_NODE_NOTE)
+          be.vm()
           return r
         }
         be.fallback(r.why)

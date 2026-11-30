@@ -46,6 +46,7 @@ import { isScanId, scanInstant } from '../../src/scanSlug.js'
 import { atRoot, groupBlock, groupOf, groupReachesHidden, memberRequestOf, memberTraces, requestedGroup, sumPoints } from '../_lib/groups.js'
 import { seriesPoints } from '../_lib/vmAdapter.js'
 import { BeTrack, beOf, stampBe, vmSeries, vmSeriesWhyNot, vmServeWith } from '../_lib/vmServe.js'
+import { vmOwnerScope } from '../_lib/vmRegions.js'
 
 // The default store's snapshot dirs (`snapshots/<date>/`; other stores live in
 // a named subdir that `isScanId` keeps out), and the scan-id shape they're named by.
@@ -387,20 +388,32 @@ async function seriesAt(ctx: SeriesCtx, gate: (ctx: SeriesCtx) => Promise<Identi
     return { path, ...(chunked && chunkRaw == null ? { chunks: nChunks } : {}), ...(qp.query ? hexNote(hx.hexRuns, qp.query.ast) : {}), ...(unindexed.length ? { unindexed: unindexed.sort() } : {}), ...(paths.length ? { paths } : {}), ...(lens ? { lens: lensTag } : {}), ...(owner ? { owner } : {}), points: points.map(wirePoint), ...(split ? { roots: wireTraces(rootPoints(rootsByDate)) } : {}), ...(failed.length ? { failed: failed.sort() } : {}) }
   }
 
-  // A `vm` session: `vmd` sums a path's plain series (and the store root's per bucket, `split=roots`) over its pack,
-  // kept under this key plus the backend and the pack's pins; a scope it doesn't take, or `vmd` unable to answer (down,
-  // loading, a scan its pack lacks), falls through to the index reader, and the response says why.
+  // A `vm` session: `vmd` sums a path's series over its pack (the store root's per bucket, `split=roots`), under the name
+  // filter the response is keyed by (`keyed`: each scan's own matches, as the static name index answers it) or for a
+  // filter's match roots (`paths=`), in a class scope (`cl=`), an owner scope (`lens=`, `o=`: with the live ledger's
+  // regions, as the index reader folds the ledger into every scan's point), both or none, kept under this key (which
+  // carries the ledger's head) plus the backend and the pack's pins; a scope it doesn't take, or `vmd` unable to answer
+  // (down, loading, a scan its pack lacks), falls through to the index reader, and the response says why.
   if (be.pin === 'vm') {
-    const not = vmSeriesWhyNot({ primary: isPrimary(env), store: storeKey(env), restricted: !!restriction, query: qp.query, lens, owner, paths: paths.length > 0, classes })
+    const not = vmSeriesWhyNot({ primary: isPrimary(env), store: storeKey(env), tenant: env.VM_TENANT, restricted: !!restriction, query: qp.query, lens, owner, classes, filtered: !!keyed, paths: paths.length > 0 })
     if (not?.outside) be.outside(not.why)
     else if (not) be.fallback(not.why)
     else {
+      // A class scope or a lens sums the filter's match roots (`paths=`) as the index reader does (it reads neither from
+      // the static name index), never each scan's own matches.
+      const byQuery = !!keyed && !classes && !lens
+      const ask = { path, scans: dates, roots: !!split, ...(byQuery ? { query: keyed.ast } : paths.length ? { paths } : {}), ...(classes ? { classes } : {}) }
+      // The ledger's regions: under the folder for a path's or a name filter's, everywhere for a filter's match roots.
+      const scoped = async () => (lens || owner ? await vmOwnerScope(env, { path: byQuery || !paths.length ? path : '', lens: lens?.key, owner }) : undefined)
       const r = await vmServeWith(ctx, st, {
         scans: dates,
         idxKey: cacheKey,
-        ask: pins => vmSeries(env, { path, scans: dates, roots: !!split }, pins),
+        ask: async pins => {
+          const os = await scoped()
+          return vmSeries(env, { ...ask, ...(os ? { owners: os.owners, regions: os.regions } : {}) }, pins)
+        },
         body: a => {
-          const got = seriesPoints(a, !!split)
+          const got = seriesPoints(a, !!split, byQuery, !!lens)
           return bodyOf(got.points, got.roots, [], [])
         },
       })
