@@ -16,6 +16,7 @@ function Viewer({ session }: { session: SessionRow }) {
     {viewer.kind === 'user'
       ? <><UserChip who={viewer.id} extra={<div className="uc-sub">{viewer.email}</div>} />{viewer.guest && ' · guest link'}</>
       : <DefaultViewer s={session} />}
+    {session.via === 'agent' && ' · agent'}
   </span>
 }
 const renderViewer = (session: SessionRow) => <Viewer session={session} />
