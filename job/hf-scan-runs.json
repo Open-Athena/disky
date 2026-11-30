@@ -1,6 +1,6 @@
 {
   "name": "hf",
-  "comment": "The hf deployment's scan-run profile (specs/scan-runs-ui.md, specs/scan-job-wrapper.md): `dt-cloud scan-run -c job/hf-scan-runs.json`. Prices: list $/h, us-central1, compute only; a Nextflow run is its head plus its step tasks (`finish -l nf-session=…`).",
+  "comment": "The hf deployment's scan-run profile (specs/scan-runs-ui.md, specs/scan-job-wrapper.md): `dt-cloud scan-run -c job/hf-scan-runs.json`. Prices, us-central1: compute at list $/h (`prices`; hf runs no Spot); disks at $/GB-month (`disk_prices`: Balanced PD bills $0.10, and Nextflow's task jobs get Batch's default 30 GB of it); copies to R2 at $/GiB (`egress_prices`: carrier-peering egress bills $0.08). A Nextflow run is its head plus its step tasks (`finish -l nf-session=…`).",
   "project": "oa-internal-450019",
   "regions": ["us-central1"],
   "run_id_env": ["DT_RUN_ID", "BATCH_JOB_UID"],
@@ -22,5 +22,7 @@
     {"key": "nf-dag", "uri": "gs://oa-hf-usage-data/nf/runs/{scan}/dag.mmd"}
   ],
   "prices": {"e2-standard-2": 0.067, "e2-standard-4": 0.134, "n2-standard-4": 0.1942},
+  "disk_prices": {"pd-balanced": 0.1},
+  "egress_prices": {"r2": 0.08},
   "log_days": 30
 }
