@@ -254,6 +254,10 @@ class CostTemplate:
         """A day's reply is posted once its sender is known: never provisional."""
         return None
 
+    def stamp_key(self, data: Month, variant: str) -> None:
+        """No reply carries its scan's time: a deployment scanning once a day never reads a reply behind its OP."""
+        return None
+
     def alert_resolved(self, data: Month) -> str:
         return ":white_check_mark: Resolved."
 

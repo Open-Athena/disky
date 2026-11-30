@@ -208,7 +208,7 @@ describe('the Workers digest converge', () => {
     await new Converger(at(99), deps(store, slack)).converge('2026-12', 'weekly', false, rows(3))
     const resolve = slack.calls.find(c => c.method === 'chat.update' && c.body['ts'] === '100.000003')!
     expect([resolve.body['text'], (store.objects.get(KEY)!.value as ThreadState).alert])
-      .toEqual([toSlack(resolvedAlert(edited, ':white_check_mark: Resolved as of 12/3 07:02Z: every quota is back under 99%.')), undefined])
+      .toEqual([toSlack(resolvedAlert(edited, ':white_check_mark: Resolved: every quota is back under 99% · _as of 12/3 07:02Z_')), undefined])
     expect(resolvedAlert('a\n\nb', 'n')).toEqual('~a~\n\n~b~\nn')
   })
 
@@ -239,6 +239,23 @@ describe('the Workers digest converge', () => {
       { '2026-12-01': { ts: '100.000002', scan: '2026-12-01T0702' }, '2026-12-02': { ts: '100.000004', scan: '2026-12-02T1102' } },
       { '2026-12-03': { ts: '100.000005', scan: '2026-12-03T0702' } },
     ])
+  })
+
+  it("stamps only the current day's reply with its scan's time, and edits it off once a later day's scan lands", async () => {
+    // Ryan, 2026-11-30: the stamp says which scan a day still under way reads (`stampDay`, as `QuotaTemplate.stamp_key`)
+    const S: ConvergeConfig = { ...CFG, variant: 'sender' }
+    const SK = stateKey(S, 'C1', 'sender', '2026-12')
+    const store = memStore()
+    const stamps = (slack: ReturnType<typeof fakeSlack>) => slack.calls.filter(c => c.method === 'chat.postMessage' || c.method === 'chat.update')
+      .map(c => [c.method, c.body['ts'] ?? c.body['thread_ts'] ?? null, /\n_as of \d+\/\d+ \d\d:\d\dZ_$/.test(String(c.body['text'] ?? ''))])
+    let slack = fakeSlack()
+    await new Converger(S, deps(store, slack)).converge('2026-12', 'sender', false, rows(1))
+    expect([stamps(slack), (store.objects.get(SK)!.value as ThreadState).stamped]).toEqual([
+      [['chat.postMessage', null, false], ['chat.postMessage', '100.000001', true]], '2026-12-01'])
+    slack = fakeSlack(undefined, 2)
+    await new Converger(S, deps(store, slack)).converge('2026-12', 'sender', false, rows(2))
+    expect([stamps(slack), (store.objects.get(SK)!.value as ThreadState).stamped]).toEqual([
+      [['chat.update', '100.000001', false], ['chat.postMessage', '100.000001', true], ['chat.update', '100.000002', false]], '2026-12-02'])
   })
 
   it('a step out of budget resumes where it stopped, posting nothing twice', async () => {
