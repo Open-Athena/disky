@@ -24,10 +24,13 @@ fn q(id: &str, tags: &[&str]) -> Query {
         owners: None,
         classes: None,
         staged: None,
+        owner_regions: None,
         depth: DEPTH,
         min_ppm: PPM,
         cell: None,
         dirs: false,
+        ages: false,
+        breakdown: false,
         tags: tags.iter().map(|s| s.to_string()).collect(),
     }
 }
@@ -315,15 +318,48 @@ pub fn exhaustive_cells(idx: &Index) -> Vec<Query> {
     for (i, q) in base.iter().filter(|q| !q.dirs).enumerate() {
         let mut c = q.clone();
         c.id = format!("c{i:04}");
+        // A view's twin asks for its ages too (the oracle checks them); a diff has none.
+        c.ages = c.scan.is_some();
         c.cell = Some(match i % 5 {
-            0 => Cell { share_log2: Some(2), atten_log2: 0, depth: Some(1 + (i % 3) as u8), floor_bytes: None, min_ppm: None, max_nodes: None, measure: Measure::Max },
-            1 => Cell { share_log2: Some(4), atten_log2: 1, depth: None, floor_bytes: None, min_ppm: None, max_nodes: None, measure: Measure::Max },
-            2 => Cell { share_log2: Some(6), atten_log2: 2, depth: Some(4), floor_bytes: None, min_ppm: None, max_nodes: None, measure: Measure::Max },
-            3 => Cell { share_log2: None, atten_log2: 1, depth: Some(3), floor_bytes: Some(1 << (i % 12)), min_ppm: None, max_nodes: None, measure: Measure::Max },
-            _ => Cell { share_log2: Some(0), atten_log2: 0, depth: Some(2), floor_bytes: None, min_ppm: None, max_nodes: None, measure: Measure::Max },
+            0 => Cell { share: None, share_log2: Some(2), atten_log2: 0, depth: Some(1 + (i % 3) as u8), floor_bytes: None, min_ppm: None, max_nodes: None, measure: Measure::Max },
+            1 => Cell { share: None, share_log2: Some(4), atten_log2: 1, depth: None, floor_bytes: None, min_ppm: None, max_nodes: None, measure: Measure::Max },
+            2 => Cell { share: None, share_log2: Some(6), atten_log2: 2, depth: Some(4), floor_bytes: None, min_ppm: None, max_nodes: None, measure: Measure::Max },
+            3 => Cell { share: None, share_log2: None, atten_log2: 1, depth: Some(3), floor_bytes: Some(1 << (i % 12)), min_ppm: None, max_nodes: None, measure: Measure::Max },
+            _ => Cell { share: None, share_log2: Some(0), atten_log2: 0, depth: Some(2), floor_bytes: None, min_ppm: None, max_nodes: None, measure: Measure::Max },
         });
         out.push(c);
     }
+    // Every owner-scoped twin again under owner regions (the live ledger's bands, specs/vm-mode.md §2.1): the first
+    // folder wholly a new owner's, the next a release inside it, the next the store's last owner's.
+    let folders: Vec<String> = {
+        let mut v = Vec::new();
+        let mut r = 0;
+        while r < idx.n() && v.len() < 3 {
+            if idx.flags[r] & FILE == 0 && idx.flags[r] & crate::index::CONT == 0 {
+                v.push(idx.path_of(r));
+            }
+            r += 1;
+        }
+        v
+    };
+    let last = idx.owners.last().cloned().unwrap_or_default();
+    let regions: Vec<crate::query::Region> = folders
+        .iter()
+        .zip([Some("zed".to_string()), None, Some(last)])
+        .map(|(p, owner)| crate::query::Region { prefix: p.clone(), owner })
+        .collect();
+    let twins: Vec<Query> = out
+        .iter()
+        .filter(|q| q.cell.is_some() && q.owners.is_some())
+        .enumerate()
+        .map(|(i, q)| {
+            let mut r = q.clone();
+            r.id = format!("r{i:04}");
+            r.owner_regions = Some(regions.clone());
+            r
+        })
+        .collect();
+    out.extend(twins);
     out
 }
 

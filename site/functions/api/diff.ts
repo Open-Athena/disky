@@ -35,6 +35,7 @@ import { cutoffOf, type FilteredRoot, memberOf, memberRequest, membersAt, openUn
 import { filterThreshold } from '../_lib/filter.js'
 import { isPrimary, type UnionView } from '../_lib/stores.js'
 import { BeTrack, beOf, stampBe, vmDiffBody, vmServe, vmWhyNot } from '../_lib/vmServe.js'
+import { vmOwnerScope } from '../_lib/vmRegions.js'
 import { atRoot, groupBlock, groupDiffRows, groupOf, groupReachesHidden, memberRequestOf, requestedGroup } from '../_lib/groups.js'
 
 type DiffCtx = { request: Request; env: Env; waitUntil?: (p: Promise<unknown>) => void }
@@ -205,15 +206,18 @@ async function diffGated(
     // A `vm` session: `vmd` answers what it can (as `/api/subtree`'s), else the index reader, saying why. Where the
     // index reader's answer is the descent's, `vmd`'s is its Δ map (`delta`, specs/vm-mode.md §2.3).
     if (be.pin === 'vm') {
-      const not = vmWhyNot({ primary: isPrimary(ctx.env), store: storeKey(ctx.env), query, lens, owner, restricted: !!restriction })
+      const not = vmWhyNot({ primary: isPrimary(ctx.env), store: storeKey(ctx.env), tenant: ctx.env.VM_TENANT, query, lens, owner, restricted: !!restriction })
       if (not?.outside) be.outside(not.why)
       else if (not) be.fallback(not.why)
       else {
+        const ast = query?.ast
         const r = await vmServe(ctx, st, {
           scans: [from, to],
-          view: { from, to, path, w, h, minArea, atten, maxDepth: summary ? 1 : depth, classes, ...(member?.threshold !== undefined ? { floorBytes: member.threshold } : {}), ...(descent ? { delta: true } : {}) },
+          view: { from, to, path, w, h, minArea, atten, maxDepth: summary ? 1 : depth, classes, ...(ast ? { query: ast } : {}), ...(member?.threshold !== undefined ? { floorBytes: member.threshold } : {}), ...(descent ? { delta: true } : {}) },
+          // A lens or an owner pool: its selection and the live ledger's regions under the folder (`vmRegions.ts`).
+          ...(lens || owner ? { scope: () => vmOwnerScope(ctx.env, { path, lens: lens?.key, owner }) } : {}),
           idxKey: cacheKey,
-          body: a => vmDiffBody(a, { from, to, path, top, summary, ...(depth !== undefined ? { depth } : {}) }),
+          body: async a => ({ ...(lens ? { lens: lensTag } : {}), ...(owner ? { owner } : {}), ...await vmDiffBody(a, { from, to, path, top, summary, ...(depth !== undefined ? { depth } : {}), ...(ast ? { query: { q: qRaw, ast } } : {}) }) }),
         })
         if (r instanceof Response) {
           be.vm()

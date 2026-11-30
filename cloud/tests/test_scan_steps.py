@@ -2100,6 +2100,21 @@ class Notes(Ends):
         self.calls.append(("alert", level, message))
 
 
+def test_vm_pack_on_another_store_needs_its_own_store(tmp_path):
+    """Another store's `vm-pack` writes beside its own interval store (its own pointer, a vmd tenant of its own), so its
+    profile names that store; one that doesn't would write over the primary's `R2_ARCHIVE` pointer and is refused."""
+    from dt_cloud.scan_profile import ProfileError
+
+    skip = ["bucket-check", "over-time", "warm-cache", "probe", "digest"]
+    base = {"list": {"import": True}, "static-names": {"profile": "sn.json"}, "digest": {"template": "t", "config": "c.yml"}}
+    p = profile(tmp_path, store="meta", skip=skip, steps=["vm-pack"], options={**base, "interval-store": {"store": "r2://idx/meta"}})
+    assert (p.store, p.primary, p.opts("interval-store")["store"]) == ("meta", False, "r2://idx/meta")
+    with pytest.raises(ProfileError) as e:
+        profile(tmp_path, store="meta", skip=skip, steps=["vm-pack"], options=base)
+    assert [x for x in e.value.problems if "vm-pack" in x] == [
+        "store meta: vm-pack needs its own store (options.vm-pack.store or options.interval-store.store; R2_ARCHIVE is the primary's)"]
+
+
 def test_vm_pack_builds_beside_the_interval_store(tmp_path, env):
     """`vm-pack` (listed in `steps`): `dt-cloud vm-pack build` over `options.vm-pack.store`, else the interval store's
     store, else `R2_ARCHIVE`; skipped (and said so) without a store or an `fsb`; nothing on REPROC."""
@@ -2135,6 +2150,30 @@ def test_vm_pack_builds_beside_the_interval_store(tmp_path, env):
     c.run = Notes()
     S.vm_pack(c, None)
     assert (c.sh_impl.calls, c.run.calls) == ([], [])
+
+
+def test_vm_pack_warms_the_vm_views_it_built(tmp_path, env):
+    """A pack built here, with the job's `SITE_TOKEN`: phase `warm-vm`, `warm-cache -b vm` waiting `VM_WARM_WAIT_S` for
+    the VM to serve it; `options.vm-pack.warm: false` turns it off; no warm-up after a failed build."""
+    fsb = {**env, "FSB": "/usr/local/bin/fsb", "SITE_TOKEN": "tok"}
+    opts = {"list": {"import": True}, "static-names": {"profile": "sn.json"}, "digest": {"template": "t", "config": "c.yml"}}
+    w = "<tmp>/t/dt-scan/2026-10-16T1200/vm-pack"
+    build = f"dt-cloud vm-pack build -o gs://packs -w {w} -k 2"
+    runs = []
+    for o in ({"store": "gs://packs"}, {"store": "gs://packs", "warm": False}):
+        c = ctx(tmp_path, fsb, steps=["vm-pack"], options={**opts, "vm-pack": o})
+        c.run = Notes()
+        S.vm_pack(c, None)
+        runs.append((c.sh_impl.calls, [x[:2] for x in c.run.calls]))
+    warm = f"dt-cloud warm-cache -d 2026-10-16T1200 -r {S._snap_root(c)} -b vm -v {S.VM_WARM_WAIT_S}".replace(str(tmp_path), "<tmp>")
+    assert runs == [
+        ([build, warm], [("begin", "vm-pack"), ("end", "vm-pack"), ("begin", "warm-vm"), ("end", "warm-vm")]),
+        ([build], [("begin", "vm-pack"), ("end", "vm-pack")]),
+    ]
+    c = ctx(tmp_path, fsb, Runner(tmp_path, fail=("dt-cloud vm-pack build",)), steps=["vm-pack"], options={**opts, "vm-pack": {"store": "gs://packs"}})
+    c.run = Notes()
+    S.vm_pack(c, None)
+    assert c.sh_impl.calls == [build]
 
 
 def test_vm_pack_submits_its_own_batch_job(tmp_path, env):
