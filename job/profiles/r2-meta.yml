@@ -31,7 +31,9 @@ machines:
   list: {type: e2-standard-4, disk: 50}
   post: e2-standard-4
 skip: [bucket-check, over-time, warm-cache, probe, digest]
-steps: [age-store]
+# `vm-pack`: VM mode's pack of this store (`options.interval-store.store`, so `r2://oa-r2-usage-index/meta/vm-pack/`, its own
+# pointer beside the primary's), served by the box's `oa-r2-meta` tenant. Not warmed: no `SITE_TOKEN`, and warm-cache has no `store=`.
+steps: [age-store, vm-pack]
 secrets:
   R2_ACCESS_KEY_ID: oa-r2-index-access-key-id
   R2_SECRET_ACCESS_KEY: oa-r2-index-secret-access-key
