@@ -392,6 +392,14 @@ class Profile:
     #: On-demand $/h by machine type; `spot_factor` scales it for SPOT VMs. A machine not here has no cost estimate.
     prices: Mapping[str, float] = field(default_factory=dict)
     spot_factor: float | None = None
+    #: List $/GB-month by Batch disk type (`pd-balanced`, `local-ssd`, …): the run-cost report prices each job's boot and
+    #: attached disks over its observed VM time (`scan_cost.HOURS_PER_MONTH`); a Spot job's at `<type>-spot` where given
+    #: (`local-ssd-spot`: GCP's Spot local-SSD SKU). Empty: disks unpriced (an exclusion).
+    disk_prices: Mapping[str, float] = field(default_factory=dict)
+    #: $/GiB by egress destination (`r2`): the run-cost report prices the bytes each job sent there, from its task log's
+    #: egress events (`publish.log_egress`, one per copy to R2), at what the deployment's cloud bills that route (e.g. a
+    #: GCE VM's transfer to R2, GCP's carrier-peering egress). Empty: egress unpriced (an exclusion), no task logs read.
+    egress_prices: Mapping[str, float] = field(default_factory=dict)
     #: How far back the backfill reads (Cloud Logging keeps 30 d by default; Batch keeps its jobs).
     log_days: int = 30
     #: The env vars `record` reads the run id from when `-r` isn't given; the first one set wins (the job's own id
@@ -981,6 +989,11 @@ def batch_lookup(project: str, name: str, region: str) -> Mapping | None:
         raise
 
 
+def no_batch(name: str, region: str) -> Mapping | None:
+    """`reconcile`'s Batch lookup for a profile that names no project: a Batch row can't be looked up (logged, left)."""
+    raise LookupError("the profile names no project (its runs' Batch jobs can't be looked up)")
+
+
 def lost_reason(job: Mapping | None) -> tuple[str, int | None] | None:
     """Why a `running` row's run is over, and when it ended, from its Batch job (None: not found); None while the job
     still runs. The reason names the state and the job's last status event, on one line; a cancelled job is just
@@ -1011,6 +1024,7 @@ def reconcile(
     out: Sink | None = None,
     skip: str | None = None,
     log: Callable[[str], None] | None = None,
+    iris: Callable[[str, str], tuple[str, int | None] | None] | None = None,
 ) -> list[Lost]:
     """Mark failed the profile store's `running` rows quiet for over `after_s` whose Batch job (`lookup(job_name,
     region)`) has ended: FAILED, deleted or not found, and SUCCEEDED too (its own trap never recorded the success); a
@@ -1018,7 +1032,11 @@ def reconcile(
     cancel (`failed_before`): that run stays `failed`, error `cancelled`. `finished_ts` is the job's end when Batch has
     one, else the row's last write; its running phases close failed then (`cancelled` in their note for a cancel). A job
     still running, or a row naming no job, is left alone; a failed lookup is logged and skipped.
+    A row whose head was an Iris job (`region` `iris:<cluster>`, `iris_cluster`) is looked up with `iris(cluster,
+    job_name)` instead, which says why and when as `lost_reason` does; without `iris` it is left alone.
     Writes go to `out` (default `sink`; `PrintSink` for a dry run); `skip` is the caller's own run. Never alerts."""
+    from .iris_cluster import cluster_of
+
     out, log = out or sink, log or err
     rows = sink.query(f"SELECT run_id, scan, job_name, region, finished_ts, updated_ts FROM scan_runs WHERE store = {lit(profile.store)} "
                       f"AND status = 'running' AND updated_ts < {now - after_s} ORDER BY updated_ts")
@@ -1030,10 +1048,14 @@ def reconcile(
         if not row["job_name"] or not row["region"]:
             log(f"scan-run reconcile: {rid} ({row['scan']}): no Batch job recorded; left running")
             continue
+        cluster = cluster_of(row["region"])
+        if cluster is not None and iris is None:
+            log(f"scan-run reconcile: {rid} ({row['scan']}): an Iris job ({cluster}) and no Iris lookup; left running")
+            continue
         try:
-            why = lost_reason(lookup(row["job_name"], row["region"]))
+            why = iris(cluster, row["job_name"]) if cluster is not None else lost_reason(lookup(row["job_name"], row["region"]))
         except Exception as e:  # noqa: BLE001 — one row's lookup never stops the others'
-            log(f"scan-run reconcile: {rid} ({row['scan']}): Batch lookup failed: {type(e).__name__}: {e}")
+            log(f"scan-run reconcile: {rid} ({row['scan']}): {'Iris' if cluster else 'Batch'} lookup failed: {type(e).__name__}: {e}")
             continue
         if why is None:
             continue
@@ -1268,15 +1290,16 @@ def recovery_cmd(
 def reconcile_cmd(after, profile_path, d1, store_key, dry_run, sqlite) -> None:
     """Mark failed the `running` runs whose Batch job ended without recording it (maxRunDuration, a lost VM, a delete):
     the error names the job's state and last status event; a cancelled job's run is marked cancelled, unless a step had
-    failed on its own before the cancel. Runs whose job still runs are left alone; no alerts."""
+    failed on its own before the cancel. Runs whose job still runs are left alone; no alerts. A run whose head was an
+    Iris job is looked up on its cluster (`iris_cluster.lookup`); a Batch run, only when the profile names a project."""
+    from . import iris_cluster
+
     profile = load_profile(profile_path)
     if store_key:
         profile = replace(profile, store=store_key)
-    if not profile.project:
-        raise SystemExit("scan-run reconcile: the profile names no project (its runs' Batch jobs can't be looked up)")
     sink = sink_for(False, sqlite, d1)
-    lost = reconcile(sink, profile, _now(), partial(batch_lookup, profile.project), int(duration(after)),
-                     out=PrintSink() if dry_run else None)
+    lost = reconcile(sink, profile, _now(), partial(batch_lookup, profile.project) if profile.project else no_batch,
+                     int(duration(after)), out=PrintSink() if dry_run else None, iris=iris_cluster.lookup())
     err(f"scan-run reconcile: {len(lost)} lost run{'' if len(lost) == 1 else 's'}{' (dry run)' if dry_run else ''}")
 
 
@@ -2004,11 +2027,16 @@ def start_cmd(from_batch, gen, image, job_name, batch_job_name, kind, store_key,
     rec = j.write(at, start=True, job=job, facts=facts, trigger=trigger, trigger_by=trigger_by)
     if rec is not None:
         j.save(region=rec.run.region, job_name=rec.run.job_name)
-        if project := j.profile.project:
-            # earlier runs Batch ended without their exit trap: best-effort, never the run's failure
+        from . import iris_cluster
+
+        project = j.profile.project
+        if project or iris_cluster.cluster_of(rec.run.region):
+            # earlier runs Batch (or Iris, for a head that is an Iris job) ended without their exit trap: best-effort,
+            # never the run's failure
             try:
                 profile = replace(j.profile, store=store_key) if store_key else j.profile
-                reconcile(sink_for(j.dry_run, j.sqlite, j.d1), profile, _now(), partial(batch_lookup, project), skip=j.run_id)
+                reconcile(sink_for(j.dry_run, j.sqlite, j.d1), profile, _now(),
+                          partial(batch_lookup, project) if project else no_batch, skip=j.run_id, iris=iris_cluster.lookup())
             except (Exception, SystemExit) as e:  # noqa: BLE001
                 err(f"scan-run reconcile failed (the run continues): {type(e).__name__}: {e}")
         from .nominal import report_start
@@ -2204,10 +2232,11 @@ def supervised_finish(ptr: Path, ran: Ran, grace: float) -> None:
 @cli.command('nominal')
 @option('-a', '--adopt-check', is_flag=True, help='Read/verify the configured existing Slack parent and render only missing replies; writes nothing')
 @option('-c', '--profile', 'profile_path', default=None, help=f'The deployment scan-run profile (default ${PROFILE_ENV}); reads its nominal configuration')
+@option('-n', '--dry-run', is_flag=True, help="Converge against the stored state and the channel, reads real (the deployment's own SLACK_BOT_TOKEN): list each write the report would make (deletes, edits as changed lines, posts); none made, no state written")
 @option('-o', '--out', default=None, help='Write the rendered review copy or execution summary to this file')
 @option('-r', '--run-id', default=None, help='Require this authoritative terminal run record to be visible')
 @option('-x', '--execute', is_flag=True, help='Update Slack and persist state (default: render only; no Slack calls or state writes)')
-def nominal_cmd(adopt_check: bool, profile_path: str | None, out: str | None, run_id: str | None, execute: bool) -> None:
+def nominal_cmd(adopt_check: bool, profile_path: str | None, dry_run: bool, out: str | None, run_id: str | None, execute: bool) -> None:
     """Render or converge the deployment's nominal run thread (specs/done/nominal-run-threads.md)."""
     from click import echo
 
@@ -2218,7 +2247,7 @@ def nominal_cmd(adopt_check: bool, profile_path: str | None, out: str | None, ru
         raise ValueError('scan-run nominal: profile has no nominal configuration')
     # An executed report records each reply's link on its run (`scan_runs.thread_url`) where the profile names a D1
     db = (os.environ.get("D1_DB_ID") or "").strip() if execute else ""
-    text = run(p.nominal, os.environ, p.project, run_id, execute, adopt_check, sink=D1Sink(db) if db else None)
+    text = run(p.nominal, os.environ, p.project, run_id, execute, adopt_check, sink=D1Sink(db) if db else None, dry_run=dry_run)
     if out:
         Path(out).write_text(text.rstrip() + '\n')
     else:
