@@ -5,7 +5,7 @@ import { compactQuietLines } from './compact'
 import { scanTime } from '../scanSlug'
 import { type DigestCfg, deg, diffUrl, pct, tb as signed, type Quota, weekOf } from './common'
 import { bucketLink, type QuotaRows, type QuotaScan, dextra, dlink, scoped } from './quota'
-import { growth, hueStep, mark, poolMark, type PoolMark, poolUrl, QUIET_PCT, runway, type Runway, RUNWAY_WINDOWS_D, runwayText, shownDays, weeklyDeg } from './pools'
+import { growth, hueStep, mark, poolMark, type PoolMark, poolUrl, QUIET_PCT, runway, type Runway, RUNWAY_WINDOWS_D, runwayText, shownDays, shownMembers, weeklyDeg } from './pools'
 import { dayOf, fixed, grouped, hhmm, iso, md, pyRound } from './pyfmt'
 import { code } from '@disk-tree/pages-kit/emoji'
 
@@ -44,7 +44,8 @@ export interface RenderedReply {
 
 /** What a candidate overrides; absent: as the bundle was rendered. `lines`: each pool on its own line, its mark leading.
  *  `collage`: the sender avatar is one tile per pool, not the day's trend arrow. */
-export interface ReplyOverrides { marks?: ReplyMarks; total?: boolean; lines?: boolean; collage?: boolean }
+/** `stamp: false`: no reply ends with its scan's time (a Discord twin's, as `QuotaTemplate.units` for `discord`). */
+export interface ReplyOverrides { marks?: ReplyMarks; total?: boolean; lines?: boolean; collage?: boolean; stamp?: boolean }
 
 const HOURS_PER_WEEK = 168
 const ALERT_MARK = ':warning:'
@@ -180,8 +181,13 @@ function clause(g: Member[], day: DayRow, cfg: DigestCfg, marks: ReplyMarks): st
     return `${link}: ${qs.map(q => quotaClause(scoped(v, classes, q), q, cfg, brief)).join(', ')}`
   }
   const q = cfg.buckets[g[0][0]].quotas[0]
-  const parts = g.map(([b, v]) => `${bucketLink(b, day.s, day.since, cfg)} ${grouped(v, 0)}`).join(' + ')
   const total = g.reduce((a, [, v]) => a + v, 0)
+  const shown = shownMembers(g)
+  if (shown.length <= 1) {
+    const link = bucketLink((shown.length ? shown : g)[0][0], day.s, day.since, cfg)
+    return `${link}: ${q ? quotaClause(total, q, cfg, brief) : `${grouped(total, 0)} ${u.short}`}`
+  }
+  const parts = shown.map(([b, v]) => `${bucketLink(b, day.s, day.since, cfg)} ${grouped(v, 0)}`).join(' + ')
   return `${parts} ${u.short}` + (q ? `: ${quotaClause(total, q, cfg, brief)}` : '')
 }
 
@@ -350,7 +356,14 @@ export function provisionalReply(rows: QuotaRows, cfg: DigestCfg, rc: ReplyCfg, 
   return open?.provisional ? reply(open, variant, cfg, rc, rc.quota_marks, rc.total_headline, rc.reply_lines ?? false, false) : null
 }
 
-/** The month's replies as the converge posts them, newest first (`digest.replies_json`). */
+/** The one day reply that ends with its scan's time (`digest_quota.QuotaTemplate.stamp_key`): the newest scan's day's,
+ *  while the month is open; none for the weekly replies. */
+export function stampDay(rows: QuotaRows, variant: string): string | null {
+  return variant === 'weekly' || rows.closed || !rows.rows.length ? null : rows.rows[rows.rows.length - 1].scan.slice(0, 10)
+}
+
+/** The month's replies as the converge posts them, newest first (`digest.replies_json`); only `stampDay`'s ends with its
+ *  scan's time. */
 export function replies(rows: QuotaRows, cfg: DigestCfg, rc: ReplyCfg, variant: string, over: ReplyOverrides = {}): RenderedReply[] {
   const marks = over.marks ?? rc.quota_marks
   const total = over.total ?? rc.total_headline
@@ -360,5 +373,6 @@ export function replies(rows: QuotaRows, cfg: DigestCfg, rc: ReplyCfg, variant: 
     const open = dayRows(rows, variant, rc, true).at(-1)
     if (open?.provisional) days.push(open)
   }
-  return days.map(d => reply(d, variant, cfg, rc, marks, total, over.lines ?? rc.reply_lines ?? false, over.collage ?? false)).reverse()
+  const stamp = over.stamp === false ? null : stampDay(rows, variant)
+  return days.map(d => reply(d, variant, cfg, rc, marks, total, over.lines ?? rc.reply_lines ?? false, over.collage ?? false, d.date === stamp)).reverse()
 }

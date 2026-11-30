@@ -148,11 +148,22 @@ def _bucket_clause(bucket: str, tb: float, scan: str, since: dt.datetime | None,
 
 def _zone_clause(members: list[tuple[str, float]], scan: str, since: dt.datetime | None, cfg: DigestConfig, slug: str | None = None) -> str:
     """Buckets sharing a zone quota as one clause: `[<a>](…) 82 + [<b>](…) 3 Ti:
-    NN.N% of <quota> (<free> Ti free)` — the free figure is the zone's."""
+    NN.N% of <quota> (<free> Ti free)` — the free figure is the zone's. A member that rounds to 0 isn't listed
+    (`shown_members`); with one listed (or none), the clause reads as that bucket's (its link, the zone's numbers)."""
     q = cfg.buckets[members[0][0]].quota
-    parts = " + ".join(f"{_bucket_link(b, scan, since, cfg, slug)} {tb:,.0f}" for b, tb in members)
     total = sum(tb for _, tb in members)
+    shown = shown_members(members)
+    if len(shown) <= 1:
+        link = _bucket_link((shown or members)[0][0], scan, since, cfg, slug)
+        return f"{link}: " + (_quota_clause(total, q, cfg.unit, cfg.quota_marks in BRIEF_MARKS) if q else f"{total:,.0f} {cfg.unit.short}")
+    parts = " + ".join(f"{_bucket_link(b, scan, since, cfg, slug)} {tb:,.0f}" for b, tb in shown)
     return f"{parts} {cfg.unit.short}" + (f": {_quota_clause(total, q, cfg.unit, cfg.quota_marks in BRIEF_MARKS)}" if q else "")
+
+
+def shown_members(members: list[tuple[str, float]]) -> list[tuple[str, float]]:
+    """A zone's members a line lists: those holding at least what rounds to 1 of the unit (Ryan, 2026-11-30: cw's
+    `marinfold 0` beside `rno2a 54`). One that grows past it is listed again."""
+    return [(b, tb) for b, tb in members if f"{tb:,.0f}" not in ("0", "-0")]
 
 
 def _tail_sep(cfg: DigestConfig) -> str:
@@ -810,7 +821,14 @@ class QuotaTemplate:
             # date a change by), each rendered as the `body` variant's line
             days = day_rows(month, "sender", self.cfg.reply_hour)
             return weekly_units([day_line(d, self.cfg) for d in days], lambda i, j: week_summary(days[i:j + 1], self.cfg), self.cfg.op_sender())
-        return [Unit(day.date, day.scan, reply(day, variant, self.cfg)) for day in day_rows(month, variant, self.cfg.reply_hour)]
+        stamp = self.stamp_key(month, variant) if platform == "slack" else None
+        return [Unit(day.date, day.scan, reply(day, variant, self.cfg, stamp=day.date == stamp)) for day in day_rows(month, variant, self.cfg.reply_hour)]
+
+    def stamp_key(self, month: Month, variant: str) -> str | None:
+        """The one day reply that ends with its scan's time (`as_of`): the newest scan's day's, while the month is open
+        (Ryan, 2026-11-30: the stamp says which scan a day still under way reads; a later day's first scan, or the
+        month's close, takes it off). A weekly reply's day lines never carry it."""
+        return None if variant == "weekly" or month.closed or not month.rows else month.rows[-1].date
 
     def alert(self, month: Month) -> str | None:
         return alert_body(month, self.cfg)
