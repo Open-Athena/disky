@@ -22,7 +22,8 @@ import type { QueryAst } from './queryAst.js'
 import { IsoMap } from './shared.js'
 import { hexNote } from './staticFilter.js'
 import { capDiffRows, type DiffRow } from './view.js'
-import { checkResponse, deltaRows, diffBody, signRequest, type VmAnswer, vmDiffMatches, type VmNode, type VmPins, type VmSeries, vmSeriesRequest, type VmViewOpts, vmRequest, vmThreshold } from './vmAdapter.js'
+import { checkResponse, deltaRows, diffBody, nameTotals, signRequest, type VmAnswer, vmDiffMatches, type VmNode, type VmOwners, type VmPins, type VmSeries, vmSeriesRequest, type VmViewOpts, vmRequest, vmThreshold } from './vmAdapter.js'
+import type { VmRegion } from './vmRegions.js'
 
 export type VmEnv = Pick<Env, 'VMD_URL' | 'VM_TENANT' | 'VM_KEY' | 'VM_SHARE'>
 export type Backend = 'idx' | 'vm'
@@ -37,8 +38,13 @@ const PIN_MAX_AGE = 30 * 86400
  *  series (`/api/series` from `vmd`). 6: the Δ map (`dm=delta`) drawn by `vmd`'s delta rule, as the descent's rows. 7: the
  *  index reader's exact share and node bound (`exactShare`, `VMD.maxNodes`). 8: a name filter's (`q=`) match lists
  *  (`matches`, `matched`, `matchCount`, `excluded`) and marked roots. 9: a view's nodes carry `mtime` and `last_read`
- *  (`vmd`'s ages, pack format 2). */
-export const VM_RESPONSE_V = 9
+ *  (`vmd`'s ages, pack format 2). 10: a series under a name filter (`q=`) or for its match roots (`paths=`), and a
+ *  view's nodes' `provenance` (hydrated from the scan's attribution). 11: owner scopes with the live ledger's regions,
+ *  a view's nodes' `owners` and `class_bytes` (so their `provenance` too), a class scope's objects as the index reader
+ *  counts them, a class-scoped series. 12: a frontier folder whose children all folded drawn as a leaf (no lone
+ *  `(other)`). 13: an owner-scoped series (a lens or a pool with the live ledger's regions), and the objects a store
+ *  keeps only in its directories' rows (a pack built since counts them: every body over one may change). */
+export const VM_RESPONSE_V = 13
 
 /** Every knob of the `vmd` client (tests swap `fetch` and shrink the windows). */
 export const VMD = {
@@ -57,7 +63,10 @@ export const VMD = {
   maxNodes: 50_000,
 }
 
-export const vmOn = (env: VmEnv): boolean => !!(env.VMD_URL?.trim() && env.VM_TENANT?.trim() && env.VM_KEY)
+/** Whether the deployment serves VM mode: a box (`VMD_URL`), its key, and the primary's tenant. A secondary store's env
+ *  (`STORE_KEY`) has VM mode on whenever the deployment does, its own tenant or not: one without (`storeEnv` clears the
+ *  primary's) is then refused by `vmWhyNot`, said in the answer, rather than looking like VM mode off. */
+export const vmOn = (env: VmEnv): boolean => !!(env.VMD_URL?.trim() && env.VM_KEY && (env.VM_TENANT?.trim() || (env as { STORE_KEY?: string }).STORE_KEY))
 
 const asBackend = (v: string | null | undefined): Backend | null => (v === 'vm' || v === 'idx' ? v : null)
 
@@ -183,40 +192,42 @@ export function beOf(request: Request, env: VmEnv, reads: readonly Response[]): 
  *  with no tenant). Each names the spec section that says what `vmd`'s answer lacks. A name filter (`q=`, its parsed
  *  `QueryAst` and the deployment's hex-run rule as `hexQuery` compiled it) goes to `vmd` when it is in `vmd`'s language
  *  (substrings, anchored or not, `/` terms, AND / OR / NOT: specs/vm-mode.md §4.4) and the hex-run rule changes none of
- *  its matches; what the index reader refuses outright (`rejectQuery`, `rejectScope`) is refused before either. */
-export function vmWhyNot(o: { primary: boolean; store?: string; query?: { ast?: QueryAst; hexRuns?: HexRule | null }; owner?: unknown; lens?: unknown; by?: string; restricted?: boolean }): { why: string; outside?: true } | null {
-  if (!o.primary) return { why: `store '${o.store}' has no vmd tenant`, outside: true }
+ *  its matches; what the index reader refuses outright (`rejectQuery`, `rejectScope`) is refused before either. An
+ *  owner scope (`lens`, `o`, `by`) goes with the live ledger's regions under the view (`vmRegions.ts`, §2.1). */
+export function vmWhyNot(o: { primary: boolean; store?: string; tenant?: string; query?: { ast?: QueryAst; hexRuns?: HexRule | null }; owner?: unknown; lens?: unknown; by?: string; restricted?: boolean }): { why: string; outside?: true } | null {
+  // A secondary store is `vmd`'s only under a tenant of its own (`STORES_JSON` vars `VM_TENANT`; `storeEnv` clears the
+  // primary's): its own pack, never the primary's.
+  if (!o.primary && !o.tenant?.trim()) return { why: `store '${o.store}' has no vmd tenant`, outside: true }
   if (o.restricted) return { why: 'path-restricted link: never sent to vmd' }
   if (o.query) {
     const ast = o.query.ast
     if (!ast || [...ast.alts.flat(), ...ast.neg].some(m => m.kind !== 'sub')) return { why: 'name filter (q=): a glob or regex isn\'t in vmd\'s search language (specs/vm-mode.md 4.4)' }
     if (hexNote(o.query.hexRuns ?? null, ast).hexRuns) return { why: 'name filter (q=): the hex-run rule changes this term\'s matches, and vmd doesn\'t apply it (specs/vm-mode.md 4.4)' }
   }
-  if (o.lens || o.owner || o.by) return { why: 'owner scope (lens, o, by): vmd doesn\'t fold the live ledger yet (specs/vm-mode.md 2.1)' }
   return null
 }
 
-/** Why a series isn't sent to `vmd` (null: it is): `vmWhyNot`'s reasons, and the scopes `vmd`'s series doesn't take
- *  (specs/vm-mode.md §4.5): a name filter (`q=`; `vmd`'s series sums one path, every object under it), a filter's match
- *  roots (`paths=`), and a class scope (`cl=`), whose objects the index reader apportions by bytes. */
-export function vmSeriesWhyNot(o: Parameters<typeof vmWhyNot>[0] & { paths?: boolean; classes?: unknown }): { why: string; outside?: true } | null {
+/** Why a series isn't sent to `vmd` (null: it is): `vmWhyNot`'s reasons (a name filter outside `vmd`'s language, or one
+ *  the hex-run rule changes: `hexNote`), and the scopes under a name filter the response is keyed by (`filtered`) that
+ *  the index reader sums over the filter's match roots (`paths`) alone and refuses without them: a class scope (a
+ *  filter's class-scoped series is its match roots', `readRootAgg` per root) and a user lens (the static name index
+ *  holds no lens). A name filter (`q=`) in the language, a filter's match roots (`paths=`), a class scope (`cl=`) and an
+ *  owner scope (`lens=`, `o=`: with the live ledger's regions, `vmRegions.ts`; a pool under a name filter too) it sums
+ *  (specs/vm-mode.md §4.5). */
+export function vmSeriesWhyNot(o: Parameters<typeof vmWhyNot>[0] & { classes?: unknown; filtered?: boolean; paths?: boolean }): { why: string; outside?: true } | null {
   const not = vmWhyNot(o)
   if (not) return not
-  if (o.query) return { why: 'name filter (q=): vmd\'s series sums one path, unfiltered (specs/vm-mode.md 4.5)' }
-  if (o.paths) return { why: 'match roots (paths=): vmd\'s series sums one path' }
-  if (o.classes) return { why: 'class scope (cl=): vmd has no class-scoped series yet (specs/vm-mode.md 4.5)' }
+  if (o.classes && o.filtered && !o.paths) return { why: 'class scope under a name filter (cl= with q=): a filter\'s class-scoped series is its match roots\' (paths=), and none were sent' }
+  if (o.lens && o.filtered && !o.paths) return { why: 'user lens under a name filter (lens= with q=): a filter\'s lens series is its match roots\' (paths=), and none were sent' }
   return null
 }
 
-/** What a `vm` subtree's nodes leave out (specs/vm-mode.md §7.2): the badge's note on a `vm` answer. */
-export const VM_NODE_NOTE = 'nodes carry no owners, class breakdown or provenance yet (specs/vm-mode.md 7.2)'
-
-/** The notes the middleware gives answers no route stamped (a request kind `vmd` doesn't serve at all). */
+/** The notes the middleware gives answers no route stamped (a request kind `vmd` doesn't serve at all, or an answer
+ *  that left its route before the backend choice). `/api/name-summary` stamps every answer itself. */
 export const KIND_NOTES: Record<string, string> = {
   '/api/subtree': 'answered by the index reader before the backend choice',
   '/api/diff': 'answered by the index reader before the backend choice',
   '/api/series': 'answered by the index reader before the backend choice',
-  '/api/name-summary': 'search summary: vmd has no name summary yet',
 }
 
 /** The middleware's stamp on a map answer no route stamped (`KIND_NOTES`' paths): `idx`, or a `vm` session's fallback
@@ -347,22 +358,57 @@ export async function vmView(env: VmEnv, o: Omit<VmViewOpts, 'pins'>, pins: VmPi
   const r = await vmPost<VmAnswer>(env, '/v1/view', req)
   // A `vmd` built before the exact share ignores it and draws by no share at all: its answer echoes a cell without one.
   if ('answer' in r && req.cell.share && !r.answer.cell.share) return { why: VMD_NO_SHARE }
+  // One built before breakdowns and owner regions ignores both: a scoped answer without the ledger, nodes without owners.
+  if ('answer' in r && (req.breakdown || req.owner_regions) && r.answer.timing.brk_ms === undefined) return { why: VMD_NO_BREAKDOWN }
   return r
 }
 
 /** Why a view goes to the index reader when `vmd` answered without the exact share it was sent (a box not yet rebuilt). */
 export const VMD_NO_SHARE = 'vmd predates the exact cell share (its answer names none): the box needs the current vmd'
+/** …without breakdowns or owner regions (its timing has no `brk_ms`): it ignored `breakdown` and `owner_regions`. */
+export const VMD_NO_BREAKDOWN = 'vmd predates breakdowns and owner regions (its answer has no brk_ms): the box needs the current vmd'
+/** …a class-scoped series without its counts (no `cl_objects`): it ignored `classes`. */
+export const VMD_NO_CLASS_SERIES = 'vmd predates class-scoped series (its answer has no cl_objects): the box needs the current vmd'
+/** …an owner-scoped series that doesn't echo its owners: it ignored `owners` and `owner_regions`, summing every owner's. */
+export const VMD_NO_OWNER_SERIES = 'vmd predates owner-scoped series (its answer echoes no owners): the box needs the current vmd'
 
-/** A path's series from `vmd` at `pins` (`roots`: each top-level child's too), at `scans`; an answer naming other scans
- *  is a reason, never points at the wrong scans. */
-export async function vmSeries(env: VmEnv, o: { path: string; scans: readonly string[]; roots?: boolean }, pins: VmPins): Promise<{ answer: VmSeries; bytes?: number } | { why: string }> {
-  const r = await vmPost<VmSeries>(env, '/v1/series', vmSeriesRequest({ ...o, pins, deadlineMs: VMD.deadlineMs }))
+/** A path's series from `vmd` at `pins` (`roots`: each top-level child's too; `query`: only what a name filter holds on;
+ *  `paths`: a filter's match roots, summed; `classes`: in a class scope, alone or over `paths`; `owners` with the
+ *  ledger's `regions`: in an owner scope, over a path, `paths` or a `query`), at `scans`; an answer naming other scans is
+ *  a reason, never points at the wrong scans. */
+export async function vmSeries(env: VmEnv, o: { path: string; scans: readonly string[]; roots?: boolean; query?: QueryAst; paths?: readonly string[]; classes?: ReadonlySet<string>; owners?: VmOwners; regions?: readonly VmRegion[] }, pins: VmPins): Promise<{ answer: VmSeries; bytes?: number } | { why: string }> {
+  const req = vmSeriesRequest({ ...o, pins, deadlineMs: VMD.deadlineMs })
+  const r = await vmPost<VmSeries>(env, '/v1/series', req)
   if ('answer' in r && r.answer.scans.join() !== o.scans.join()) return { why: 'vmd\'s series names other scans than asked' }
+  // A `vmd` built before filtered series ignores `q` / `paths` and sums the path whole: its answer echoes neither. One
+  // built before class-scoped series ignores `classes` (each guard on its own: a box may have either and not the other).
+  if ('answer' in r && ((req.q !== undefined) !== (r.answer.q !== undefined) || (req.paths !== undefined) !== (r.answer.paths !== undefined))) return { why: VMD_NO_FILTER }
+  if ('answer' in r && o.classes && !(r.answer.cl_objects && r.answer.live)) return { why: VMD_NO_CLASS_SERIES }
+  if ('answer' in r && req.owners && !(r.answer.owners && r.answer.live)) return { why: VMD_NO_OWNER_SERIES }
   return r
+}
+
+/** Why a filtered series goes to the index reader when `vmd` answered without echoing its scope (a box not yet rebuilt). */
+export const VMD_NO_FILTER = 'vmd predates filtered series (its answer echoes no q or paths): the box needs the current vmd'
+
+/** A name summary's bucket totals at `days` from `vmd` (its literal's series at the root by bucket, specs/vm-mode.md
+ *  §4.5), and the pack that answered; `{ why }` when `vmd` can't answer now. */
+export async function vmNameTotals(env: VmEnv, key: string, days: readonly string[], origin?: string): Promise<{ totals: Record<string, Record<string, [bigint, bigint]>>; pins: VmPins; tenant: string; ms: number } | { why: string }> {
+  const ready = await vmReady(env, days, origin)
+  if ('why' in ready) return ready
+  const r = await vmSeries(env, { path: '', scans: days, roots: true, query: { alts: [[{ kind: 'sub', text: key }]], neg: [] } }, ready.pins)
+  if ('why' in r) return r
+  return { totals: nameTotals(r.answer), pins: r.answer.pins, tenant: r.answer.tenant, ms: r.answer.timing.total_ms }
 }
 
 /** One signed `POST` of a request at its pins; a `409 pins` (another pack swapped in since the status was read) is
  *  asked once more at the pins `vmd` holds, which then replace the cached status's. */
+/** Whether a fetch failed at its own deadline (`AbortSignal.timeout`): `TimeoutError`, or an abort that says so. */
+const isTimeout = (e: unknown): boolean => {
+  const err = e as { name?: string; message?: string }
+  return err?.name === 'TimeoutError' || (err?.name === 'AbortError' && /timeout|timed out/i.test(err.message ?? ''))
+}
+
 async function vmPost<A>(env: VmEnv, path: '/v1/view' | '/v1/series', req0: { pins: VmPins }): Promise<{ answer: A; bytes?: number } | { why: string }> {
   let req = req0
   for (let attempt = 0; ; attempt++) {
@@ -370,6 +416,9 @@ async function vmPost<A>(env: VmEnv, path: '/v1/view' | '/v1/series', req0: { pi
     try {
       r = await call(env, 'POST', path, JSON.stringify(req), VMD.viewTimeoutMs)
     } catch (e) {
+      // A view past its timeout is this request's, not the box's: it alone falls back (a search matching millions of
+      // roots took every VM request of the isolate down with it for `downTtlMs`, 2026-11-29). Anything else is the box.
+      if (isTimeout(e)) return { why: `vmd took more than ${VMD.viewTimeoutMs / 1000} s: answered by the index reader` }
       known.set(knownKey(env), { at: Date.now(), ttl: VMD.downTtlMs, down: `vmd unreachable: ${(e as Error).message ?? e}` })
       return { why: `vmd unreachable: ${(e as Error).message ?? e}` }
     }
@@ -451,13 +500,15 @@ export async function vmDiffBody(a0: VmAnswer, o: { from: string; to: string; pa
 }
 
 /** A view answered by `vmd`: its colo / KV entry when the pack's pins have one, else `vmd`'s answer as `body` shapes it,
- *  kept under the pins it came back with. `{ why }`: `vmd` can't answer it now; the route falls back. */
+ *  kept under the pins it came back with. `scope`: an owner scope's selection and ledger regions (`vmRegions.ts`
+ *  `vmOwnerScope`), resolved only when `vmd` is asked (the cache key already carries the ledger's head). `{ why }`:
+ *  `vmd` can't answer it now; the route falls back. */
 export const vmServe = (
   ctx: { env: Env; waitUntil?: (p: Promise<unknown>) => void },
   st: ReturnType<typeof serverTiming>,
-  o: { scans: string[]; view: Omit<VmViewOpts, 'pins'>; idxKey: Request; body: (a: VmAnswer) => unknown | Promise<unknown> },
+  o: { scans: string[]; view: Omit<VmViewOpts, 'pins'>; idxKey: Request; body: (a: VmAnswer) => unknown | Promise<unknown>; scope?: () => Promise<Pick<VmViewOpts, 'owners' | 'regions'> | undefined> },
 ): Promise<Response | { why: string }> =>
-  vmServeWith(ctx, st, { scans: o.scans, idxKey: o.idxKey, ask: pins => vmView(ctx.env, o.view, pins), body: o.body })
+  vmServeWith(ctx, st, { scans: o.scans, idxKey: o.idxKey, ask: async pins => vmView(ctx.env, { ...o.view, ...(o.scope ? await st.time('vm-scope', o.scope()) : {}) }, pins), body: o.body })
 
 /** `vmServe` for any `vmd` call (`ask`, at the status's pins: a view, a series): the `vm` entry under `idxKey` and the
  *  pins when there is one, else `ask`'s answer as `body` shapes it (awaited), kept under the pins it came back with. */

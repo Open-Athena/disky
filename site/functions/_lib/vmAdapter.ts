@@ -3,10 +3,12 @@
  * the signatures both ways (§4.3). Pure (WebCrypto only); `vmServe.ts`
  * is the routes' side (the session's pin, the `vmd` client, the fallback; specs/vm-pilot.md step 4). */
 import { descend, type Side } from './descend.js'
+import type { ExtrasView } from './extras.js'
 import type { QueryAst } from './queryAst.js'
 import type { OwnerScope } from './scope.js'
 import type { Pt, RootRow } from './series.js'
 import { ATTEN_DEFAULT, type Diff, type DiffRow, matchLists, type View, type ViewNode } from './view.js'
+import type { VmRegion } from './vmRegions.js'
 
 const { ceil, log2, max, min, round } = Math
 
@@ -40,12 +42,17 @@ export interface VmViewRequest {
   path: string
   q?: QueryAst
   owners?: VmOwners
+  /** The live ledger's effective bands under the folder (specs/vm-mode.md §2.1, `vmRegions.ts`): which owner a file's
+   *  bytes are under in `owners`' selection. */
+  owner_regions?: VmRegion[]
   classes?: number[]
   staged?: string[]
   cell: VmCell
   deadline_ms?: number
   /** A view's: each node's `mtime` and `last_read` too (a diff's rows carry none, as the index reader's). */
   ages?: true
+  /** A view's: each node's `owners`, `class_bytes` and, under a class scope, `cl_objects` too (specs/vm-mode.md §7.2). */
+  breakdown?: true
 }
 
 /** `/v1/view`'s tree: `ViewNode`'s shape, a diff's with the `to` side. */
@@ -66,6 +73,12 @@ export interface VmNode {
    *  its live object versions), and its own read day (epoch days). Absent: none; never on an `(other)`. */
   mtime?: number
   last_read?: number
+  /** A view's breakdowns (`breakdown`; specs/vm-mode.md §7.2), as the index reader's `display` names them: the named
+   *  owners' bytes in the scope, largest first; the classes' after class 1 (class id → bytes); and under a class scope
+   *  its objects as the index reader counts them there (`classRow`), which the adapter gives as its `objects`. */
+  owners?: [string, number][]
+  class_bytes?: Record<string, number>
+  cl_objects?: number
 }
 
 export interface VmAnswer {
@@ -96,7 +109,8 @@ export interface VmAnswer {
    *  heaviest: `excluded_capped`). */
   excluded?: string[]
   excluded_capped?: true
-  timing: { pass_ms: number; merge_ms: number; total_ms: number; rows: number; dirs: number; shards: number }
+  /** `brk_ms`: the breakdowns' pass (0 when none was asked); a `vmd` that predates breakdowns and owner regions gives none. */
+  timing: { pass_ms: number; merge_ms: number; brk_ms?: number; total_ms: number; rows: number; dirs: number; shards: number }
 }
 
 /** A search's match root as `vmd` lists it: its sums at the scan (a diff's `from`) and, a diff's, at `to`, with where it
@@ -148,6 +162,10 @@ export interface VmViewOpts {
   query?: QueryAst
   owner?: OwnerScope
   lens?: string
+  /** The owner selection itself, when the route resolved it (`vmRegions.ts` `vmOwnerScope`: a lens under its canonical
+   *  id too), in place of `owner` / `lens`'s; and the ledger's regions under the folder. */
+  owners?: VmOwners
+  regions?: VmRegion[]
   /** Storage-class ids (any deployment's `ClassScope` fits): sent as sorted numbers. */
   classes?: ReadonlySet<string>
   staged?: string[]
@@ -178,24 +196,34 @@ export function vmRequest(o: VmViewOpts): VmViewRequest {
   const cell: VmCell = o.floorBytes !== undefined
     ? { atten_log2: a, floor_bytes: ceil(o.floorBytes), ...rest }
     : { share: exactShare(o.w, o.h, o.minArea), atten_log2: a, ...rest }
-  const owners = vmOwners(o)
+  const owners = o.owners ?? vmOwners(o)
   return {
     pins: o.pins,
     ...(o.date ? { scan: o.date } : { from: o.from, to: o.to }),
     path: o.path.replace(/\/+$/, ''),
     ...(o.query ? { q: o.query } : {}),
     ...(owners ? { owners } : {}),
+    ...(owners && o.regions?.length ? { owner_regions: o.regions } : {}),
     ...(o.classes ? { classes: [...o.classes].map(Number).sort((x, y) => x - y) } : {}),
     ...(o.staged ? { staged: o.staged } : {}),
     cell,
     ...(o.deadlineMs ? { deadline_ms: o.deadlineMs } : {}),
-    ...(o.date ? { ages: true as const } : {}),
+    ...(o.date ? { ages: true as const, breakdown: true as const } : {}),
   }
 }
 
 /** An object's children in `vmd`'s tree are only its own bytes as an `(other)` (the merge's rest under every drawn node
  *  above the window's last level): no node of the index reader's, so dropped. */
-const kidsOf = (n: VmNode): VmNode[] => (n.kind === 'file' ? [] : n.children ?? [])
+/** A node's drawn children as the index reader draws them (`view.ts` `build`): none under a file (`vmd`'s `(other)`
+ *  there is the file's own bytes); none under a frontier folder all of whose children folded, a leaf cell (`vmd`'s lone
+ *  `(other)` is the whole folder, which drew as `<name>/(other)` on the map); the view's own folder keeps its lone
+ *  `(other)` (`folder`), as the index reader draws a flat folder of small objects. Every other rest stays, whatever
+ *  its size (specs/vm-mode.md §2.2, Ryan 2026-11-14), so a node's children sum to it. */
+const kidsOf = (n: VmNode, folder = false): VmNode[] => {
+  if (n.kind === 'file') return []
+  const kids = n.children ?? []
+  return !folder && kids.length === 1 && isOther(kids[0]) ? [] : kids
+}
 
 const isOther = (n: VmNode) => n.name === '(other)' && n.folded !== undefined
 
@@ -207,16 +235,51 @@ const ages = (n: VmNode): Pick<ViewNode, 'mtime' | 'last_read'> => ({
   ...(n.last_read != null ? { last_read: n.last_read } : {}),
 })
 
+/** A node's breakdowns as the index reader's `display` gives them: `class_bytes` and `owners` where it has any. */
+const breakdown = (n: VmNode): Pick<ViewNode, 'class_bytes' | 'owners'> => ({
+  ...(n.class_bytes && Object.keys(n.class_bytes).length ? { class_bytes: n.class_bytes } : {}),
+  ...(n.owners?.length ? { owners: n.owners } : {}),
+})
+
+/** A view's node as the index reader's: under a class scope its objects as the index reader counts them there
+ *  (`cl_objects`: each owner slice's objects scaled by its bytes in the classes; an `(other)`'s, its parent's less its
+ *  drawn children's). */
 const viewNode = (n: VmNode, parent?: VmNode): ViewNode => ({
   name: n.name,
   kind: n.kind,
   bytes: n.bytes,
-  objects: n.objects,
+  objects: n.cl_objects ?? n.objects,
   ...ages(parent && isOther(n) ? parent : n),
-  ...(kidsOf(n).length ? { children: kidsOf(n).map(c => viewNode(c, n)) } : {}),
+  ...breakdown(n),
+  ...(kidsOf(n, !parent).length ? { children: kidsOf(n, !parent).map(c => viewNode(c, n)) } : {}),
   ...(n.folded !== undefined ? { folded: n.folded } : {}),
   ...(n.matched ? { matched: true as const } : {}),
 })
+
+/** Each drawn node's `provenance` as the index reader gives it (`view.ts` `buildView`): its top owner's (the first of
+ *  its `owners`, largest first, holding a byte: the index reader's first strictly largest, its owners sorted stably)
+ *  deepest attributing prefix at or above it, from the scan's attribution (`extras.ts` `extrasFor`, which the route
+ *  reads as the index reader does); an `(other)` none. `vmd` carries no provenance: the Worker hydrates it from the
+ *  owners a node carries. In place; how many nodes got one. */
+export function hydrateProvenance(tree: ViewNode, path: string, ex: ExtrasView): number {
+  let n = 0
+  const walk = (node: ViewNode, p: string) => {
+    const top = node.owners?.[0]
+    const pv = top && top[1] > 0 ? ex.provenance(p, top[0]) : null
+    if (pv) {
+      node.provenance = pv
+      n++
+    }
+    for (const c of node.children ?? []) if (!isOtherNode(c)) walk(c, p ? `${p}/${c.name}` : c.name)
+  }
+  walk(tree, path)
+  return n
+}
+
+const isOtherNode = (n: ViewNode) => n.name === '(other)' && n.folded !== undefined
+
+/** Whether any node of a tree carries owners (what `hydrateProvenance` needs before the route reads the attribution). */
+export const carriesOwners = (n: ViewNode): boolean => !!n.owners?.length || (n.children ?? []).some(carriesOwners)
 
 /** The byte threshold a drawn child of the folder clears (what `/api/subtree`'s `threshold` reports), under the rule
  *  the answer was drawn by (`a.cell`: a capped answer's tightened one). A Δ map's (`/api/diff`'s, as the descent's
@@ -343,17 +406,29 @@ export function diffBody(a: VmAnswer): { rows: DiffRow[]; bytes_before: number; 
 }
 
 /** `/v1/series`'s request (specs/vm-mode.md §4.5): a path's bytes and objects at each of `scans`, in that order; with
- *  `roots`, each top-level child's too (the store root's only). */
+ *  `roots`, each top-level child's too (the store root's only). `q`: only the objects a name filter holds on; `paths`:
+ *  a filter's match roots, each summed whole (not with `q` or `roots`). `owners` (with `owner_regions`): an owner
+ *  scope, as a view's (not with `roots`). */
 export interface VmSeriesRequest {
   pins: VmPins
   path: string
   scans: string[]
   roots?: true
+  q?: QueryAst
+  paths?: string[]
+  /** A class scope (class ids, sorted): the path's (or each of `paths`') bytes in them, and its objects as the index
+   *  reader counts them there. Never with `q` (a filter's class-scoped series is its match roots') or `roots`. */
+  classes?: number[]
+  /** An owner scope: the owners it keeps, and the live ledger's bands (`vmRegions.ts`), as a view's (§2.1). */
+  owners?: VmOwners
+  owner_regions?: VmRegion[]
   deadline_ms?: number
 }
 
 /** `/v1/series`'s answer: per asked scan (each array aligned with `scans`), the path's bytes and objects (every
- *  object version under it live at the scan), and each top-level child's holding an object at any of them. */
+ *  object version under it live at the scan, or each one a name filter holds on), and each top-level child's holding
+ *  one at any of them. `folder_objects`: a filter's that holds on the path itself (the folder is its one match root),
+ *  the folder's objects whatever it holds on. `q` / `paths`: the request's, echoed. */
 export interface VmSeries {
   v: 1
   tenant: string
@@ -362,29 +437,59 @@ export interface VmSeries {
   scans: string[]
   bytes: number[]
   objects: number[]
+  /** A class scope's: the objects as the index reader counts them in it (`classRow`). A class or owner scope's: the live
+   *  files of any class and owner (the path is in the scan where nonzero). */
+  cl_objects?: number[]
+  live?: number[]
   roots?: { name: string; bytes: number[]; objects: number[] }[]
+  folder_objects?: number[]
+  /** The request's scope, echoed (a `vmd` that predates it echoes none). */
+  q?: QueryAst
+  paths?: string[]
+  owners?: VmOwners
   timing: { pass_ms: number; total_ms: number; rows: number; shards: number }
 }
 
-export const vmSeriesRequest = (o: { pins: VmPins; path: string; scans: readonly string[]; roots?: boolean; deadlineMs?: number }): VmSeriesRequest => ({
+export const vmSeriesRequest = (o: { pins: VmPins; path: string; scans: readonly string[]; roots?: boolean; query?: QueryAst; paths?: readonly string[]; classes?: ReadonlySet<string>; owners?: VmOwners; regions?: readonly VmRegion[]; deadlineMs?: number }): VmSeriesRequest => ({
   pins: o.pins,
   path: o.path.replace(/\/+$/, ''),
   scans: [...o.scans],
   ...(o.roots ? { roots: true as const } : {}),
+  ...(o.query ? { q: o.query } : {}),
+  ...(o.paths?.length ? { paths: [...o.paths] } : {}),
+  ...(o.classes ? { classes: [...o.classes].map(Number).sort((x, y) => x - y) } : {}),
+  ...(o.owners ? { owners: o.owners, ...(o.regions?.length ? { owner_regions: [...o.regions] } : {}) } : {}),
   ...(o.deadlineMs ? { deadline_ms: o.deadlineMs } : {}),
 })
 
 /** `/api/series`' points from a series' answer, as the index reader reads them (`readRootAgg`, `readRootRows`): a scan
- *  where the path holds no object has no point (the path isn't in that scan). With `split` (`split=roots`, the store
- *  root's), every scan has one, the sum of its roots, and its roots are those holding an object then. */
-export function seriesPoints(a: VmSeries, split: boolean): { points: Pt[]; roots: Map<string, RootRow[]> } {
+ *  where the path (or every one of `paths=`) holds no object has no point (none is in that scan). With `split`
+ *  (`split=roots`, the store root's), every scan has one, the sum of its roots, and its roots are those holding an
+ *  object then. A name filter's (`filtered`: the request's `q`), as the static name index answers it: a point at every
+ *  scan, its match roots' totals less what its negatives exclude (0 where none is live); but where the query holds on
+ *  the folder itself (`folder_objects`), the folder's own point less those, so a scan without the folder has none. A
+ *  class scope's or an owner pool's (`live`, the path's or each of `paths=`'): a point wherever one holds a file of any
+ *  class and owner, its objects (a class scope's: `cl_objects`) counted as the index reader counts them there. A user
+ *  lens's (`lens`): a point at every scan, as the index reader reads the lens's rows of the path (none where it holds
+ *  nothing, a point of 0). */
+export function seriesPoints(a: VmSeries, split: boolean, filtered = false, lens = false): { points: Pt[]; roots: Map<string, RootRow[]> } {
   const points: Pt[] = []
   const roots = new Map<string, RootRow[]>()
   a.scans.forEach((date, i) => {
     if (split) roots.set(date, (a.roots ?? []).filter(r => r.objects[i] > 0).map(r => ({ path: r.name, b: r.bytes[i], o: r.objects[i] })))
-    if (split || a.objects[i] > 0) points.push({ date, b: a.bytes[i], o: a.objects[i] })
+    const held = lens || (filtered ? !a.folder_objects || a.folder_objects[i] > 0 : a.live ? a.live[i] > 0 : a.objects[i] > 0)
+    if (split || held) points.push({ date, b: a.bytes[i], o: a.cl_objects ? a.cl_objects[i] : a.objects[i] })
   })
   return { points, roots }
+}
+
+/** A name summary's bucket totals per scan (`staticNames.ts` `Totals`, keyed by scan id) from a series' answer at the
+ *  root by bucket (`roots`) under its literal: each bucket's bytes and objects where it holds a match. */
+export function nameTotals(a: VmSeries): Record<string, Record<string, [bigint, bigint]>> {
+  return Object.fromEntries(a.scans.map((date, i) => [
+    date,
+    Object.fromEntries((a.roots ?? []).filter(r => r.objects[i] > 0).map(r => [r.name, [BigInt(r.bytes[i]), BigInt(r.objects[i])] as [bigint, bigint]])),
+  ]))
 }
 
 /** A Δ map's rows (`cell.measure: delta`, specs/vm-mode.md §2.3), as the index reader's descent draws them: its

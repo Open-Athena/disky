@@ -16,11 +16,20 @@
 //! more column on the rows, nothing on the directories. A search's match roots carry none (the index reader's
 //! `matched` list has bytes and objects only).
 //!
+//! Under an owner selection, **owner regions** (`Query::owner_regions`, `brk::regions`: the live ledger's bands as
+//! disjoint row spans, each one owner's) decide a row's owner where they hold it: `flat` sums each region's rows with
+//! the owner decided once (only the class scope splits them; a region the selection drops is skipped unread), `filtered`
+//! (row by row) finds a row's region by a cursor (`assigned_at`). A view's breakdowns (`brk::apply`) run after the
+//! merge; under a search, the pass hands them its roots' and excluded paths' rows (`ShardAnswer::hits`).
+//!
 //! A search also names its **match roots** (`query.rs` `Search::pos_lut`: the outermost paths the query matches) with
 //! each one's sums, and its **excluded** paths (the outermost paths under a root its negatives hold) with their live
 //! objects. The current path's root is kept per depth as its prefixes are entered (`Chunk::rk`); a root's rows are
 //! contiguous, so they are summed in one register (`Chunk::rcur`), never looked up per row. An excluded directory's
 //! rows, which the expression skips, are summed flat for their liveness alone (what lists it, and its root, on a side).
+//! Both are kept by key (a directory's id, an object's first row), never by path: the shard builds the paths of only
+//! those an answer may list and counts the rest (`listable`), so millions of roots (dev.r2's `marin-na` under
+//! `parquet`: 3.28M) cost sums, not strings.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -29,12 +38,14 @@ use std::time::Instant;
 use rayon::prelude::*;
 use serde::Serialize;
 
+use crate::brk;
 use crate::cell::Cut;
 use crate::index::{CLS_SHIFT, COMPLEX};
 use crate::merge::{merge, Tree};
 use crate::query::{compile_classes, compile_owners, compile_search, Query, Search};
 use crate::scan::{Answer, Timing};
-use crate::shard::{cmp_path, Floor, SNode, SRoot, ShardAnswer};
+use crate::serve::{EXCLUDED_CAP, MATCH_LIST_CAP};
+use crate::shard::{cmp_path, heaviest, Floor, Hits, SNode, SRoot, ShardAnswer};
 use crate::slim::SlimIndex;
 use crate::util::{err, Result};
 
@@ -60,8 +71,8 @@ impl Acc {
 
 /// Decided: the expression's value is fixed for every superset of the matched atoms.
 const UNDECIDED: u8 = 0;
-const YES: u8 = 1;
-const NO: u8 = 2;
+pub(crate) const YES: u8 = 1;
+pub(crate) const NO: u8 = 2;
 
 /// An object path's node key (its first row); a directory's is its id.
 const OBJ: u64 = 1 << 63;
@@ -90,6 +101,17 @@ pub struct SCompiled {
     pub staged: Option<Vec<(u32, u32)>>,
     /// A view's ages (`Query::ages`; never a diff's).
     pub ages: bool,
+    /// Send every match root and excluded path with its path (the flat answer's, for the parity checks), not only those
+    /// an answer may list (`shard_answer`).
+    pub all_roots: bool,
+    /// The owner table `owners` is over: the pack's owners, then each owner region's owner the pack doesn't name
+    /// (`brk::regions`).
+    pub owner_names: Vec<String>,
+    /// The owner regions' rows (`Query::owner_regions`): disjoint sorted `[a, b)` spans, each wholly one owner's (an
+    /// `owner_names` id); rows outside every span keep their own slices.
+    pub assigned: brk::Assigned,
+    /// A view's breakdowns (`Query::breakdown`, `brk.rs`; never a diff's).
+    pub breakdown: bool,
 }
 
 impl SCompiled {
@@ -99,7 +121,7 @@ impl SCompiled {
 }
 
 /// Per mask, whether the expression is decided for every superset (`YES` / `NO`) or not.
-fn decided(lut: &[bool], k: usize) -> Vec<u8> {
+pub(crate) fn decided(lut: &[bool], k: usize) -> Vec<u8> {
     let n = lut.len();
     let (mut all_t, mut all_f) = (lut.to_vec(), lut.iter().map(|&x| !x).collect::<Vec<_>>());
     for m in (0..n).rev() {
@@ -151,6 +173,12 @@ pub fn compile(ix: &SlimIndex, q: &Query, parts: usize) -> Result<SCompiled> {
         }
         out
     });
+    // The owner regions over this pack's rows, and the owner table a selection is over.
+    let (owner_names, assigned) = match &q.owner_regions {
+        Some(rs) => brk::regions(ix, rs),
+        None => (ix.owners.clone(), Vec::new()),
+    };
+    let owners = q.owners.as_ref().map(|sel| compile_owners(&owner_names, sel));
     Ok(SCompiled {
         sa,
         sb,
@@ -163,11 +191,15 @@ pub fn compile(ix: &SlimIndex, q: &Query, parts: usize) -> Result<SCompiled> {
         cut,
         search,
         dec,
-        owners: q.owners.as_ref().map(|sel| compile_owners(&ix.owners, sel)),
-        own_u8: q.owners.as_ref().map(|sel| compile_owners(&ix.owners, sel).iter().map(|&b| b as u8).collect()),
+        own_u8: owners.as_ref().map(|o| o.iter().map(|&b| b as u8).collect()),
+        owners,
         classes: q.classes.as_ref().map(|v| compile_classes(&ix.classes, v)).transpose()?,
         staged,
         ages: q.ages && sb.is_none(),
+        all_roots: false,
+        owner_names,
+        assigned,
+        breakdown: q.breakdown && sb.is_none(),
     })
 }
 
@@ -204,11 +236,12 @@ struct NodeOut {
     rd: u16,
 }
 
-/// A match root's sums in one chunk: what passes the query, per side, and its live objects the negatives exclude.
-#[derive(Clone, Debug)]
+/// A match root's sums in one chunk, by its key (a directory's id, an object's `OBJ | first row`, `FOLDER`): what passes
+/// the query, per side, and its live objects the negatives exclude. No path: one is built only for a root the answer
+/// lists (`shard_answer`), so a search's cost doesn't grow with its roots' paths.
+#[derive(Clone, Copy, Debug)]
 struct RootOut {
     key: u64,
-    path: String,
     a: Acc,
     b: Acc,
     xa: u64,
@@ -217,15 +250,14 @@ struct RootOut {
 
 impl RootOut {
     fn empty() -> RootOut {
-        RootOut { key: NOROOT, path: String::new(), a: Acc::default(), b: Acc::default(), xa: 0, xb: 0 }
+        RootOut { key: NOROOT, a: Acc::default(), b: Acc::default(), xa: 0, xb: 0 }
     }
 }
 
-/// An excluded path's live objects in one chunk, per side.
-#[derive(Clone, Debug)]
+/// An excluded path's live objects in one chunk, per side, by its key.
+#[derive(Clone, Copy, Debug)]
 struct ExclOut {
     key: u64,
-    path: String,
     a: Acc,
     b: Acc,
 }
@@ -370,12 +402,12 @@ struct Chunk<'a, const SEARCH: bool, const DIFF: bool, const FILT: bool, const A
     edge_first: bool,
     edge_last: bool,
     /// A search's current path, per depth (the folder's and below): the match root of its prefix at that depth
-    /// (`NOROOT`: none yet; `FOLDER`: the folder), that root's depth, and the prefix's name id.
+    /// (`NOROOT`: none yet; `FOLDER`: the folder).
     rk: [u64; 257],
-    rkd: [u8; 257],
-    nm: [u32; 257],
     /// The root the latest rows were summed into (`NOROOT`: none): flushed to `out.roots` when another starts.
     rcur: RootOut,
+    /// `assigned_at`'s cursor into the owner regions' spans.
+    rp: usize,
 }
 
 #[inline(never)]
@@ -485,42 +517,20 @@ impl<'a, const SEARCH: bool, const DIFF: bool, const FILT: bool, const AGE: bool
     fn set_root(&mut self, d: usize, key: u64) {
         if self.rk[d - 1] != NOROOT {
             self.rk[d] = self.rk[d - 1];
-            self.rkd[d] = self.rkd[d - 1];
         } else {
             let s = self.ctx.c.search.as_ref().unwrap();
             let m = self.mask[d] as usize;
             self.rk[d] = if s.pos_lut[m] && s.lut[m] { key } else { NOROOT };
-            self.rkd[d] = d as u8;
         }
     }
 
-    /// The path of the current path's prefix at depth `d` (the folder's, for `FOLDER`), or with `file`, of that object
-    /// under the prefix at `d − 1`.
-    fn path_at(&self, key: u64, d: usize, file: Option<u32>) -> String {
-        let c = self.ctx.c;
-        if key == FOLDER {
-            return c.path.clone();
-        }
-        let dict = &self.ctx.ix.dict;
-        let mut p = c.path.clone();
-        let last = if file.is_some() { d } else { d + 1 };
-        let names = (c.dp as usize + 1..last).map(|x| self.nm[x]).chain(file);
-        for id in names {
-            if !p.is_empty() {
-                p.push('/');
-            }
-            p.push_str(dict.orig(id));
-        }
-        p
-    }
-
-    /// The register on root `key` at depth `d` (an object root: `file`, its name), the last one flushed when it differs:
-    /// a root's rows are contiguous, so its sums are one register's.
+    /// The register on root `key`, the last one flushed when it differs: a root's rows are contiguous, so its sums are
+    /// one register's.
     #[inline]
-    fn root_at(&mut self, key: u64, d: usize, file: Option<u32>) -> &mut RootOut {
+    fn root_at(&mut self, key: u64) -> &mut RootOut {
         if self.rcur.key != key {
             self.flush_root();
-            self.rcur = RootOut { key, path: self.path_at(key, d, file), ..RootOut::empty() };
+            self.rcur = RootOut { key, ..RootOut::empty() };
         }
         &mut self.rcur
     }
@@ -539,8 +549,7 @@ impl<'a, const SEARCH: bool, const DIFF: bool, const FILT: bool, const AGE: bool
         if key == NOROOT || !(x.nonzero() || y.nonzero()) {
             return;
         }
-        let rd = self.rkd[d] as usize;
-        let r = self.root_at(key, rd, None);
+        let r = self.root_at(key);
         r.a.add(x);
         r.b.add(y);
     }
@@ -575,10 +584,10 @@ impl<'a, const SEARCH: bool, const DIFF: bool, const FILT: bool, const AGE: bool
         (x, y)
     }
 
-    /// An excluded path at depth `d` (directory `key`'s rows `[a, b)`, or the versions of object `file`) when a match
-    /// root holds it (the prefix at `d − 1`'s): its live objects listed, and counted toward its root's presence on each
-    /// side. Whether its rows were read.
-    fn excluded(&mut self, key: u64, d: usize, a: usize, b: usize, file: Option<u32>) -> bool {
+    /// An excluded path at depth `d` (directory `key`'s rows `[a, b)`, or an object's versions, `key` `OBJ | first row`)
+    /// when a match root holds it (the prefix at `d − 1`'s): its live objects listed, and counted toward its root's
+    /// presence on each side. Whether its rows were read.
+    fn excluded(&mut self, key: u64, d: usize, a: usize, b: usize) -> bool {
         let up = self.rk[d - 1];
         if up == NOROOT {
             return false;
@@ -587,12 +596,10 @@ impl<'a, const SEARCH: bool, const DIFF: bool, const FILT: bool, const AGE: bool
         if x.files == 0 && y.files == 0 {
             return true;
         }
-        let rd = self.rkd[d - 1] as usize;
-        let r = self.root_at(up, rd, None);
+        let r = self.root_at(up);
         r.xa += x.files;
         r.xb += y.files;
-        let path = self.path_at(key, d, file);
-        self.out.excl.push(ExclOut { key, path, a: x, b: y });
+        self.out.excl.push(ExclOut { key, a: x, b: y });
         true
     }
 
@@ -643,18 +650,13 @@ impl<'a, const SEARCH: bool, const DIFF: bool, const FILT: bool, const AGE: bool
         let name = self.k.name[r];
         self.atom_bits(name, d);
         if !self.ctx.c.search.as_ref().unwrap().lut[self.mask[d] as usize] {
-            self.excluded(OBJ | start as u64, d, r, e, Some(name));
+            self.excluded(OBJ | start as u64, d, r, e);
             return (false, Acc::default(), Acc::default());
         }
         let (x, y) = self.sum_path(r, e);
         if x.nonzero() || y.nonzero() {
             let up = self.rk[d - 1];
-            let root = if up != NOROOT {
-                let rd = self.rkd[d - 1] as usize;
-                self.root_at(up, rd, None)
-            } else {
-                self.root_at(OBJ | start as u64, d, Some(name))
-            };
+            let root = self.root_at(if up != NOROOT { up } else { OBJ | start as u64 });
             root.a.add(x);
             root.b.add(y);
         }
@@ -676,6 +678,21 @@ impl<'a, const SEARCH: bool, const DIFF: bool, const FILT: bool, const AGE: bool
         }
         let k = self.k;
         let f = k.cls[r];
+        // A file in an owner region is wholly its owner's: the selection keeps it or not, the class scope alone splits it.
+        if let Some(x) = self.assigned_at(r) {
+            if !c.owners.as_ref().map_or(true, |o| o[x as usize]) {
+                return (0, 0);
+            }
+            if f & COMPLEX == 0 {
+                return if c.classes.map_or(true, |m| m >> ((f >> CLS_SHIFT) & 3) & 1 != 0) { (k.size[r], 1) } else { (0, 0) };
+            }
+            let cx = ix.complex_of(r);
+            return match c.classes {
+                None => (k.size[r], 1),
+                Some(m) if cx.cls_mask & m != 0 => ((0..4).filter(|j| m >> j & 1 != 0 && cx.cls_mask >> j & 1 != 0).map(|j| cx.cls[j]).sum(), 1),
+                Some(_) => (0, 0),
+            };
+        }
         if f & COMPLEX == 0 {
             let own = c.owners.as_ref().map_or(true, |o| o[k.owner[r] as usize]);
             let cls = c.classes.map_or(true, |m| m >> ((f >> CLS_SHIFT) & 3) & 1 != 0);
@@ -709,6 +726,25 @@ impl<'a, const SEARCH: bool, const DIFF: bool, const FILT: bool, const AGE: bool
             }
         };
         if own_pass && cls_pass { (bytes, 1) } else { (0, 0) }
+    }
+
+    /// The owner region row `r` is in under an owner selection (`brk::Assigned`), as its owner's id; `None` outside
+    /// every region, or with no selection (a region changes nothing else the pass sums). Rows come in order within a
+    /// chunk, so a cursor (`rp`) finds it; a row before the cursor's span looks it up again.
+    #[inline]
+    fn assigned_at(&mut self, r: usize) -> Option<u32> {
+        let c = self.ctx.c;
+        let asg = &c.assigned;
+        if asg.is_empty() || c.owners.is_none() {
+            return None;
+        }
+        if self.rp > 0 && asg[self.rp - 1].1 as usize > r {
+            self.rp = asg.partition_point(|s| (s.1 as usize) <= r);
+        }
+        while self.rp < asg.len() && (asg[self.rp].1 as usize) <= r {
+            self.rp += 1;
+        }
+        (self.rp < asg.len() && asg[self.rp].0 as usize <= r).then(|| asg[self.rp].2)
     }
 
     #[inline(always)]
@@ -761,61 +797,26 @@ impl<'a, const SEARCH: bool, const DIFF: bool, const FILT: bool, const AGE: bool
             return;
         }
         self.out.t.filtered += n;
-        let ix = self.ctx.ix;
-        let cx = ix.complex_rows.partition_point(|&r| (r as usize) < a);
-        if !(cx < ix.complex_rows.len() && (ix.complex_rows[cx] as usize) < b) {
-            // Every row a whole slice: branchless, a staged scope as the row spans it keeps.
-            let own: &[u8] = c.own_u8.as_deref().unwrap_or(&[]);
-            let cm = c.classes.unwrap_or(0);
-            let sum = |lo: usize, hi: usize| -> (Acc, Acc) {
-                match (c.owners.is_some(), c.classes.is_some(), am) {
-                    (true, true, false) => sum_filt::<DIFF, true, true, false>(&k, lo, hi, own, cm, sa, sb),
-                    (true, false, false) => sum_filt::<DIFF, true, false, false>(&k, lo, hi, own, cm, sa, sb),
-                    (false, true, false) => sum_filt::<DIFF, false, true, false>(&k, lo, hi, own, cm, sa, sb),
-                    (false, false, false) => sum_filt::<DIFF, false, false, false>(&k, lo, hi, own, cm, sa, sb),
-                    (true, true, true) => sum_filt::<DIFF, true, true, true>(&k, lo, hi, own, cm, sa, sb),
-                    (true, false, true) => sum_filt::<DIFF, true, false, true>(&k, lo, hi, own, cm, sa, sb),
-                    (false, true, true) => sum_filt::<DIFF, false, true, true>(&k, lo, hi, own, cm, sa, sb),
-                    (false, false, true) => sum_filt::<DIFF, false, false, true>(&k, lo, hi, own, cm, sa, sb),
+        let (mut x, mut y) = (Acc::default(), Acc::default());
+        if c.owners.is_none() || c.assigned.is_empty() {
+            (x, y) = self.flat_piece(a, b, None);
+        } else {
+            // Owner regions: each region's rows wholly its owner's, the others their own slices.
+            let asg = &c.assigned;
+            let mut i = asg.partition_point(|s| (s.1 as usize) <= a);
+            let mut o = a;
+            while o < b {
+                let inside = i < asg.len() && (asg[i].0 as usize) <= o;
+                let e = if inside { (asg[i].1 as usize).min(b) } else if i < asg.len() { (asg[i].0 as usize).min(b) } else { b };
+                let (p, q) = self.flat_piece(o, e, inside.then(|| asg[i].2));
+                x.add(p);
+                y.add(q);
+                if inside {
+                    i += 1;
                 }
-            };
-            let (mut x, mut y) = (Acc::default(), Acc::default());
-            match &c.staged {
-                None => {
-                    let (p, q) = sum(a, b);
-                    x.add(p);
-                    y.add(q);
-                }
-                Some(st) => {
-                    // Only the spans' rows are read.
-                    self.out.t.rows -= n;
-                    self.out.t.filtered -= n;
-                    let mut i = st.partition_point(|s| (s.1 as usize) <= a);
-                    while i < st.len() && (st[i].0 as usize) < b {
-                        let (lo, hi) = ((st[i].0 as usize).max(a), (st[i].1 as usize).min(b));
-                        self.out.t.rows += (hi - lo) as u64;
-                        self.out.t.filtered += (hi - lo) as u64;
-                        let (p, q) = sum(lo, hi);
-                        x.add(p);
-                        y.add(q);
-                        i += 1;
-                    }
-                }
+                o = e;
             }
-            self.st[t].a.add(x);
-            self.run_a += x.bytes;
-            if DIFF {
-                self.st[t].b.add(y);
-                self.run_b += y.bytes;
-            }
-            if SEARCH {
-                self.to_root(rd, x, y);
-            }
-            self.publish(n);
-            return;
         }
-        // Some row's slices are complex: row by row.
-        let (x, y) = self.sum_path(a, b);
         self.st[t].a.add(x);
         self.run_a += x.bytes;
         if DIFF {
@@ -825,7 +826,69 @@ impl<'a, const SEARCH: bool, const DIFF: bool, const FILT: bool, const AGE: bool
         if SEARCH {
             self.to_root(rd, x, y);
         }
-        self.publish((b - a) as u64);
+        self.publish(n);
+    }
+
+    /// `flat`'s filtered rows `[a, b)`, all in one owner region (`who`: its owner) or none: per side, what passes. Every
+    /// row a whole slice: branchless, a staged scope as the row spans it keeps, a region's owner decided once (only the
+    /// class scope splits its rows). Else row by row (`sum_path`).
+    fn flat_piece(&mut self, a: usize, b: usize, who: Option<u32>) -> (Acc, Acc) {
+        let c = self.ctx.c;
+        let n = (b - a) as u64;
+        if who.is_some_and(|x| !c.owners.as_ref().is_some_and(|o| o[x as usize])) {
+            // A region whose owner the selection leaves out: none of its rows count, none is read.
+            self.out.t.rows -= n;
+            self.out.t.filtered -= n;
+            return (Acc::default(), Acc::default());
+        }
+        let ix = self.ctx.ix;
+        let cx = ix.complex_rows.partition_point(|&r| (r as usize) < a);
+        if cx < ix.complex_rows.len() && (ix.complex_rows[cx] as usize) < b {
+            // Some row's slices are complex: row by row.
+            return self.sum_path(a, b);
+        }
+        let k = self.k;
+        let (sa, sb) = (c.sa, c.sb.unwrap_or(0));
+        let am = self.am();
+        let own: &[u8] = c.own_u8.as_deref().unwrap_or(&[]);
+        let cm = c.classes.unwrap_or(0);
+        let own_on = c.owners.is_some() && who.is_none();
+        let sum = |lo: usize, hi: usize| -> (Acc, Acc) {
+            match (own_on, c.classes.is_some(), am) {
+                (true, true, false) => sum_filt::<DIFF, true, true, false>(&k, lo, hi, own, cm, sa, sb),
+                (true, false, false) => sum_filt::<DIFF, true, false, false>(&k, lo, hi, own, cm, sa, sb),
+                (false, true, false) => sum_filt::<DIFF, false, true, false>(&k, lo, hi, own, cm, sa, sb),
+                (false, false, false) => sum_filt::<DIFF, false, false, false>(&k, lo, hi, own, cm, sa, sb),
+                (true, true, true) => sum_filt::<DIFF, true, true, true>(&k, lo, hi, own, cm, sa, sb),
+                (true, false, true) => sum_filt::<DIFF, true, false, true>(&k, lo, hi, own, cm, sa, sb),
+                (false, true, true) => sum_filt::<DIFF, false, true, true>(&k, lo, hi, own, cm, sa, sb),
+                (false, false, true) => sum_filt::<DIFF, false, false, true>(&k, lo, hi, own, cm, sa, sb),
+            }
+        };
+        let (mut x, mut y) = (Acc::default(), Acc::default());
+        match &c.staged {
+            None => {
+                let (p, q) = sum(a, b);
+                x.add(p);
+                y.add(q);
+            }
+            Some(st) => {
+                // Only the spans' rows are read.
+                self.out.t.rows -= n;
+                self.out.t.filtered -= n;
+                let mut i = st.partition_point(|s| (s.1 as usize) <= a);
+                while i < st.len() && (st[i].0 as usize) < b {
+                    let (lo, hi) = ((st[i].0 as usize).max(a), (st[i].1 as usize).min(b));
+                    self.out.t.rows += (hi - lo) as u64;
+                    self.out.t.filtered += (hi - lo) as u64;
+                    let (p, q) = sum(lo, hi);
+                    x.add(p);
+                    y.add(q);
+                    i += 1;
+                }
+            }
+        }
+        (x, y)
     }
 
     /// Rows `[a, b)`: the direct object children (at depth `d`) of an undecided frame at the window's deepest level,
@@ -912,14 +975,13 @@ impl<'a, const SEARCH: bool, const DIFF: bool, const FILT: bool, const AGE: bool
             // Enter directory `j`, a child of `cur`.
             let dj = cur + 1;
             self.atom_bits(k.dname[j], dj);
-            self.nm[dj] = k.dname[j];
             self.set_root(dj, j as u64);
             dirs += 1;
             let jhi = k.dhi[j] as usize;
             match c.dec[self.mask[dj] as usize] {
                 NO => {
                     let z = jhi.min(e);
-                    if !self.excluded(j as u64, dj, o, z, None) {
+                    if !self.excluded(j as u64, dj, o, z) {
                         self.out.t.skipped += (z - o) as u64;
                     }
                     o = z;
@@ -1171,7 +1233,6 @@ impl<'a, const SEARCH: bool, const DIFF: bool, const FILT: bool, const AGE: bool
         let mut matched = false;
         if SEARCH {
             let du = d as usize;
-            self.nm[du] = k.dname[j];
             if parent_dec == UNDECIDED {
                 self.atom_bits(k.dname[j], du);
                 dec = self.ctx.c.dec[self.mask[du] as usize];
@@ -1180,7 +1241,6 @@ impl<'a, const SEARCH: bool, const DIFF: bool, const FILT: bool, const AGE: bool
             } else {
                 // Decided above: a decided-true parent's root holds it (a decided-false one's children aren't pushed).
                 self.rk[du] = self.rk[du - 1];
-                self.rkd[du] = self.rkd[du - 1];
             }
         }
         self.out.t.dirs += 1;
@@ -1261,7 +1321,6 @@ impl<'a, const SEARCH: bool, const DIFF: bool, const FILT: bool, const AGE: bool
             // The folder is the one match root when the query matches its path (or holds no positive term).
             let s = c.search.as_ref().unwrap();
             self.rk[c.dp as usize] = if s.pos_lut[m] && s.lut[m] { FOLDER } else { NOROOT };
-            self.rkd[c.dp as usize] = c.dp;
         }
         for &g in chain.iter().filter(|&&g| ix.ddepth[g as usize] > c.dp) {
             if self.mode(self.st.len() - 1).is_some() {
@@ -1296,7 +1355,7 @@ impl<'a, const SEARCH: bool, const DIFF: bool, const FILT: bool, const AGE: bool
                     } else {
                         // A directory a negative excludes under a match root: read for its liveness alone.
                         let d = self.st[ti].depth as usize;
-                        let read = SEARCH && ti > 0 && self.st[ti].dec == NO && self.excluded(self.st[ti].node, d, o, e, None);
+                        let read = SEARCH && ti > 0 && self.st[ti].dec == NO && self.excluded(self.st[ti].node, d, o, e);
                         if !read {
                             self.out.t.skipped += (e - o) as u64;
                         }
@@ -1398,9 +1457,8 @@ impl Ctx<'_> {
                     edge_first: self.ix.edge.as_ref().is_some_and(|e| e.first_cont),
                     edge_last: self.ix.edge.as_ref().is_some_and(|e| e.last_cont),
                     rk: [NOROOT; 257],
-                    rkd: [0; 257],
-                    nm: [0; 257],
                     rcur: RootOut::empty(),
+                    rp: 0,
                 }
                 .run()
             }};
@@ -1485,7 +1543,8 @@ pub fn shard_pass(
     }
     let mut touched = Touched::default();
     outs.iter().for_each(|o| touched.add(&o.t));
-    Ok((shard_answer(ix, c, range, floor, outs), touched, spans.len() as u64))
+    // On the pool: the roots' sort (`by_key`) runs on its threads.
+    Ok((pool.install(|| shard_answer(ix, c, range, floor, outs)), touched, spans.len() as u64))
 }
 
 /// A Δ map's (`Cut::delta`) lower bound on its totals, what a shard's pass cuts against (specs/vm-mode.md §2.3):
@@ -1531,38 +1590,16 @@ fn shard_answer(ix: &SlimIndex, c: &SCompiled, range: (usize, usize), floor: Flo
     let mut root_kids = 0u64;
     let mut nodes: Vec<NodeOut> = Vec::new();
     let mut pieces: HashMap<u64, NodeOut> = HashMap::new();
-    // A search's roots and excluded paths, each chunk's piece of one summed by key.
-    let mut roots: HashMap<u64, RootOut> = HashMap::new();
-    let mut excl: HashMap<u64, ExclOut> = HashMap::new();
+    // A search's roots and excluded paths, each chunk's piece of one summed by key (below).
+    let mut roots: Vec<RootOut> = Vec::new();
+    let mut excl: Vec<ExclOut> = Vec::new();
     for o in outs {
         ta.add(o.a);
         tb.add(o.b);
         root_kids += o.root_kids;
         nodes.extend(o.done);
-        for r in o.roots {
-            match roots.get_mut(&r.key) {
-                Some(x) => {
-                    x.a.add(r.a);
-                    x.b.add(r.b);
-                    x.xa += r.xa;
-                    x.xb += r.xb;
-                }
-                None => {
-                    roots.insert(r.key, r);
-                }
-            }
-        }
-        for r in o.excl {
-            match excl.get_mut(&r.key) {
-                Some(x) => {
-                    x.a.add(r.a);
-                    x.b.add(r.b);
-                }
-                None => {
-                    excl.insert(r.key, r);
-                }
-            }
-        }
+        roots.extend(o.roots);
+        excl.extend(o.excl);
         for p in o.partial {
             pieces
                 .entry(p.key)
@@ -1623,6 +1660,8 @@ fn shard_answer(ix: &SlimIndex, c: &SCompiled, range: (usize, usize), floor: Flo
     // (depth, rows end, path, opens) of the nodes kept so far that may hold the next one; the folder at the bottom.
     let mut stack: Vec<(u8, u64, String, bool)> = vec![(c.dp, u64::MAX, c.path.clone(), true)];
     let mut out = Vec::with_capacity(nodes.len());
+    // The nodes sent, by key: a root one is may be drawn, so it is listed whatever its weight.
+    let mut sent: HashMap<u64, String> = HashMap::new();
     for n in nodes {
         let (p, _, _) = pos(n.key);
         while stack.len() > 1 && (stack.last().unwrap().0 >= n.depth || stack.last().unwrap().1 <= p) {
@@ -1637,6 +1676,9 @@ fn shard_answer(ix: &SlimIndex, c: &SCompiled, range: (usize, usize), floor: Flo
         let (name_id, hi) = if obj { (ix.name[p as usize], p + 1) } else { (ix.dname[n.key as usize], ix.dhi[n.key as usize] as u64) };
         let name = ix.dict.orig(name_id);
         let path = if top.2.is_empty() { name.to_string() } else { format!("{}/{}", top.2, name) };
+        if n.matched {
+            sent.insert(n.key, path.clone());
+        }
         out.push(SNode {
             path: path.clone(),
             depth: n.depth,
@@ -1652,19 +1694,135 @@ fn shard_answer(ix: &SlimIndex, c: &SCompiled, range: (usize, usize), floor: Flo
         stack.push((n.depth, hi, path, opens(&n)));
     }
     out.sort_by(|x, y| cmp_path(&x.path, &y.path));
-    // In no particular order: the merge sums them by path and sorts them once.
-    let roots: Vec<SRoot> = roots.into_values().map(|r| SRoot { path: r.path, a: [r.a.bytes, r.a.files], b: [r.b.bytes, r.b.files], x: [r.xa, r.xb] }).collect();
-    let excluded: Vec<SRoot> = excl.into_values().map(|r| SRoot { path: r.path, a: [r.a.bytes, r.a.files], b: [r.b.bytes, r.b.files], x: [0, 0] }).collect();
+    let roots = by_key(roots, |r| r.key, |x, y| {
+        x.a.add(y.a);
+        x.b.add(y.b);
+        x.xa += y.xa;
+        x.xb += y.xb;
+    });
+    let excl = by_key(excl, |r| r.key, |x, y| {
+        x.a.add(y.a);
+        x.b.add(y.b);
+    });
+    // A view's breakdowns under a search: the rows every root and excluded path holds here, by key (`brk.rs`), before
+    // `listable` keeps only those an answer may list.
+    let hits = (c.breakdown && c.search.is_some()).then(|| {
+        let span = |key: u64| -> (u32, u32) {
+            if key == FOLDER {
+                (c.lo as u32, c.hi as u32)
+            } else if key & OBJ != 0 {
+                let (a, e) = ix.obj_rows((key & !OBJ) as usize);
+                (a as u32, e as u32)
+            } else {
+                (ix.dlo[key as usize], ix.dhi[key as usize])
+            }
+        };
+        Hits { roots: roots.iter().map(|r| span(r.key)).collect(), excl: excl.iter().map(|r| span(r.key)).collect() }
+    });
+    let (roots, roots_rest, excluded, excluded_rest) = listable(ix, c, range, roots, excl, &sent);
     ShardAnswer {
         total: [ta.bytes, ta.files, tb.bytes, tb.files],
         root_kids,
         nodes: out,
         roots,
+        roots_rest,
         excluded,
+        excluded_rest,
         ages: c.ages,
         mtime: ta.m,
         last_read: if c.ages { day(root_read(ix, c)) } else { None },
+        hits,
     }
+}
+
+/// `v`'s items by key (sorted on the pool), each key's pieces summed into its first (`add`): a sort, not a map, so
+/// millions of roots cost no hashing.
+fn by_key<T: Send>(mut v: Vec<T>, key: impl Fn(&T) -> u64 + Sync, add: impl Fn(&mut T, &T)) -> Vec<T> {
+    v.par_sort_unstable_by_key(|x| key(x));
+    let mut out: Vec<T> = Vec::with_capacity(v.len());
+    for x in v {
+        match out.last_mut() {
+            Some(l) if key(l) == key(&x) => add(l, &x),
+            _ => out.push(x),
+        }
+    }
+    out
+}
+
+/// A match root's or an excluded path's full path, from its key: the folder's, a directory's, an object's.
+fn key_path(ix: &SlimIndex, c: &SCompiled, key: u64) -> String {
+    if key == FOLDER {
+        c.path.clone()
+    } else if key & OBJ != 0 {
+        ix.obj_path((key & !OBJ) as usize)
+    } else {
+        ix.dir_path(key as usize)
+    }
+}
+
+/// The match roots and excluded paths a shard sends, with their paths (`SCompiled::all_roots`: every one), and what it
+/// counts of the rest (specs/vm-mode.md §4.2). The roots an answer lists are those its tree draws and then the
+/// `MATCH_LIST_CAP` heaviest others (`serve.rs` `say_matches`); a drawn root is a node some shard sends, and a root wholly
+/// in one shard is that shard's alone, so the shard sends every root a node it sends is (`sent`), every root across its
+/// edge (the merge sums those by path), and the `MATCH_LIST_CAP` heaviest of its other listed roots, and counts the rest
+/// with their listed sums (`roots_rest`). Excluded paths: every one across its edge and the `EXCLUDED_CAP` heaviest live
+/// at the scan, the rest counted. Paths are built for those alone: a search with millions of roots builds a few hundred.
+fn listable(
+    ix: &SlimIndex,
+    c: &SCompiled,
+    range: (usize, usize),
+    roots: Vec<RootOut>,
+    excl: Vec<ExclOut>,
+    sent: &HashMap<u64, String>,
+) -> (Vec<SRoot>, [u64; 3], Vec<SRoot>, u64) {
+    let diff = c.sb.is_some();
+    let root = |path: String, r: &RootOut| SRoot { path, a: [r.a.bytes, r.a.files], b: [r.b.bytes, r.b.files], x: [r.xa, r.xb] };
+    let ex = |path: String, r: &ExclOut| SRoot { path, a: [r.a.bytes, r.a.files], b: [r.b.bytes, r.b.files], x: [0, 0] };
+    if c.all_roots {
+        let rs = roots.iter().map(|r| root(key_path(ix, c, r.key), r)).collect();
+        let es = excl.iter().map(|r| ex(key_path(ix, c, r.key), r)).collect();
+        return (rs, [0; 3], es, 0);
+    }
+    let edge = |key: u64| key == FOLDER || out_of_shard(ix, key, range);
+    // Where a root is listed (bit 1: at the scan, a diff's `from`; 2: at `to`), and the sums it is listed at.
+    let listed = |r: &RootOut| -> Option<[u64; 2]> {
+        let on = (r.a.files + r.xa > 0) as u8 | (((r.b.files + r.xb > 0) as u8) << 1);
+        let shown = if diff { on != 0 } else { on & 1 != 0 };
+        shown.then(|| if diff && on & 2 != 0 { [r.b.bytes, r.b.files] } else { [r.a.bytes, r.a.files] })
+    };
+    let mut out = Vec::new();
+    // The roots a sent node is, by index (`roots` is by key): walked beside it, never looked up per root.
+    let mut named: Vec<(usize, &String)> = sent.iter().filter_map(|(k, p)| roots.binary_search_by_key(k, |r| r.key).ok().map(|i| (i, p))).collect();
+    named.sort_unstable_by_key(|x| x.0);
+    let mut next = named.iter().peekable();
+    // The others listed: `(bytes, (index, objects))` at their listed sums.
+    let mut others: Vec<(u64, (usize, u64))> = Vec::new();
+    for (i, r) in roots.iter().enumerate() {
+        if let Some((_, p)) = next.next_if(|x| x.0 == i) {
+            out.push(root((*p).clone(), r));
+        } else if edge(r.key) {
+            out.push(root(key_path(ix, c, r.key), r));
+        } else if let Some(s) = listed(r) {
+            others.push((s[0], (i, s[1])));
+        }
+    }
+    for (_, (i, _)) in heaviest(&mut others, MATCH_LIST_CAP, |(i, _)| key_path(ix, c, roots[i].key)) {
+        out.push(root(key_path(ix, c, roots[i].key), &roots[i]));
+    }
+    let rest = others.iter().fold([0u64; 3], |s, &(bytes, (_, objects))| [s[0] + 1, s[1] + bytes, s[2] + objects]);
+    let mut ex_out = Vec::new();
+    let mut live: Vec<(u64, usize)> = Vec::new();
+    for (i, r) in excl.iter().enumerate() {
+        if edge(r.key) {
+            ex_out.push(ex(key_path(ix, c, r.key), r));
+        } else if r.a.files > 0 {
+            live.push((r.a.bytes, i));
+        }
+    }
+    for (_, i) in heaviest(&mut live, EXCLUDED_CAP, |i| key_path(ix, c, excl[i].key)) {
+        ex_out.push(ex(key_path(ix, c, excl[i].key), &excl[i]));
+    }
+    (out, rest, ex_out, live.len() as u64)
 }
 
 /// A read day as the answer says it: `day + 1` → the day; 0 → none.

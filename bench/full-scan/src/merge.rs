@@ -18,7 +18,7 @@
 //! The cut is final only here: it needs the view's total, which no shard has alone.
 
 use std::cmp::{Ordering, Reverse};
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 
 use serde::Serialize;
 
@@ -55,6 +55,15 @@ pub struct TreeNode {
     pub mtime: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_read: Option<u32>,
+    /// A view's breakdowns (asked for, `brk.rs`): its bytes by owner (`[name, bytes]`, the named owners, largest
+    /// first), by class (class id → bytes, the classes after 1 that hold any), and under a class scope its objects as
+    /// the index reader counts them (each owner slice's objects scaled by its bytes in the scope).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub owners: Vec<(String, u64)>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub class_bytes: BTreeMap<String, u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cl_objects: Option<u64>,
 }
 
 pub const OTHER: &str = "(other)";
@@ -78,9 +87,15 @@ pub struct Tree {
     /// node at its path; the folder's root is the tree's own).
     #[serde(skip)]
     pub roots: Vec<(SRoot, bool)>,
+    /// The roots the shards counted but didn't send (`ShardAnswer::roots_rest`): `[count, bytes, objects]`.
+    #[serde(skip)]
+    pub roots_rest: [u64; 3],
     /// …and its excluded paths.
     #[serde(skip)]
     pub excluded: Vec<SRoot>,
+    /// The live excluded paths the shards counted but didn't send.
+    #[serde(skip)]
+    pub excluded_rest: u64,
     /// Asked for ages (any shard's answer was).
     #[serde(skip)]
     pub ages: bool,
@@ -212,6 +227,13 @@ pub fn merge(mut answers: Vec<ShardAnswer>, cut: &Cut, path: &str, diff: bool) -
     }
     let roots = sum_roots(answers.iter_mut().map(|a| std::mem::take(&mut a.roots)).collect());
     let excluded = sum_roots(answers.iter_mut().map(|a| std::mem::take(&mut a.excluded)).collect());
+    let (mut roots_rest, mut excluded_rest) = ([0u64; 3], 0u64);
+    for a in &answers {
+        for k in 0..3 {
+            roots_rest[k] += a.roots_rest[k];
+        }
+        excluded_rest += a.excluded_rest;
+    }
     let mut nodes = kway(&answers);
     let at: HashMap<String, usize> = nodes.iter().enumerate().map(|(i, n)| (n.path.clone(), i)).collect();
     let nonzero = |n: &SNode| n.a != [0, 0] || n.b != [0, 0];
@@ -277,6 +299,9 @@ pub fn merge(mut answers: Vec<ShardAnswer>, cut: &Cut, path: &str, diff: bool) -
         open: false,
         mtime: 0,
         last_read: None,
+        owners: Vec::new(),
+        class_bytes: BTreeMap::new(),
+        cl_objects: None,
     };
     let maxd = cut.maxd();
     // A Δ map marks what opens (the folder: `None`); a node that doesn't has no children and no `(other)`.
@@ -347,7 +372,7 @@ pub fn merge(mut answers: Vec<ShardAnswer>, cut: &Cut, path: &str, diff: bool) -
             (r, d)
         })
         .collect();
-    Tree { path: path.to_string(), diff, total, nodes: count, root, capped: (tight > 0).then_some(*cut), delta_total: delta_g, roots, excluded, ages }
+    Tree { path: path.to_string(), diff, total, nodes: count, root, capped: (tight > 0).then_some(*cut), delta_total: delta_g, roots, roots_rest, excluded, excluded_rest, ages }
 }
 
 impl Tree {
@@ -457,7 +482,7 @@ mod tests {
     }
 
     fn dir(name: &str, x: [u64; 2], children: Vec<TreeNode>) -> TreeNode {
-        TreeNode { name: name.into(), kind: "dir", bytes: x[0], objects: x[1], bytes_to: None, objects_to: None, matched: false, children, folded: None, open: false, mtime: 0, last_read: None }
+        TreeNode { name: name.into(), kind: "dir", bytes: x[0], objects: x[1], bytes_to: None, objects_to: None, matched: false, children, folded: None, open: false, mtime: 0, last_read: None, owners: vec![], class_bytes: BTreeMap::new(), cl_objects: None }
     }
 
     fn other(x: [u64; 2], folded: u64) -> TreeNode {
@@ -522,7 +547,7 @@ mod tests {
     }
 
     fn side(name: &str, kind: &'static str, a: [u64; 2], b: [u64; 2], open: bool, children: Vec<TreeNode>) -> TreeNode {
-        TreeNode { name: name.into(), kind, bytes: a[0], objects: a[1], bytes_to: Some(b[0]), objects_to: Some(b[1]), matched: false, children, folded: None, open, mtime: 0, last_read: None }
+        TreeNode { name: name.into(), kind, bytes: a[0], objects: a[1], bytes_to: Some(b[0]), objects_to: Some(b[1]), matched: false, children, folded: None, open, mtime: 0, last_read: None, owners: vec![], class_bytes: BTreeMap::new(), cl_objects: None }
     }
 
     fn rest(a: [u64; 2], b: [u64; 2], folded: u64) -> TreeNode {

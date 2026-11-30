@@ -1,12 +1,11 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Env } from '../_lib/auth'
-import { classKey } from '../_lib/scope'
 import { sqliteD1 } from '../_lib/testD1'
 import { type D1Variant, fixtureR2, readJson, seedGeneration } from '../_lib/testStore'
 import { A as UA, C as UC, unionDeployment, Z as UZ } from '../_lib/testUnion'
 import { deltaAnswer, fakeVmd, type FakeVmd, seriesOver, type Sides, sidesAt, VM_ENV } from '../_lib/testVmd'
 import { subtreeBody, type VmAnswer, type VmPins } from '../_lib/vmAdapter'
-import { beOfResponse, resetVmd, VM_NODE_NOTE, VM_OFF_NOTE, vmDiffBody, VMD, type VmdStatus, vmMeta } from '../_lib/vmServe'
+import { beOfResponse, resetVmd, VM_OFF_NOTE, vmDiffBody, VMD, VMD_NO_FILTER, VMD_NO_OWNER_SERIES, type VmdStatus, vmMeta } from '../_lib/vmServe'
 import { onRequestGet as diff } from './diff'
 import { onRequestGet as series } from './series'
 import { onRequestGet as subtree } from './subtree'
@@ -38,7 +37,7 @@ const VIEW: VmAnswer = {
   v: 1, tenant: 't1', pins: PINS, scan: A, path: '', cell: { share: [12, 983_040], atten_log2: 1 },
   total: { bytes: 2048, objects: 9 }, nodes: 2,
   tree: { name: '', kind: 'dir', bytes: 2048, objects: 9, children: [{ name: 'bk', kind: 'dir', bytes: 2048, objects: 9, children: [{ name: 'keep', kind: 'dir', bytes: 2048, objects: 9 }] }] },
-  timing: { pass_ms: 3, merge_ms: 0, total_ms: 3.2, rows: 9, dirs: 4, shards: 1 },
+  timing: { pass_ms: 3, merge_ms: 0, brk_ms: 0.2, total_ms: 3.2, rows: 9, dirs: 4, shards: 1 },
 }
 const DIFF: VmAnswer = {
   v: 1, tenant: 't1', pins: PINS, from: A, to: B, path: 'bk', cell: { share: [12, 983_040], atten_log2: 1 },
@@ -76,13 +75,13 @@ describe('/api/subtree', () => {
     expect(idx).toEqual({ ...plain, be: 'idx' })
     expect(vmd.calls).toEqual([])
 
-    expect(await read(await get(subtree, MAP, { cookie: 'disky_be=vm' }))).toEqual({ status: 200, be: 'vm', note: VM_NODE_NOTE, body: MAP_VM })
-    expect(vmd.views).toEqual([{ pins: PINS, scan: A, path: '', cell: { share: [12, 983_040], atten_log2: 1, max_nodes: VMD.maxNodes }, deadline_ms: VMD.deadlineMs, ages: true }])
+    expect(await read(await get(subtree, MAP, { cookie: 'disky_be=vm' }))).toEqual({ status: 200, be: 'vm', body: MAP_VM })
+    expect(vmd.views).toEqual([{ pins: PINS, scan: A, path: '', cell: { share: [12, 983_040], atten_log2: 1, max_nodes: VMD.maxNodes }, deadline_ms: VMD.deadlineMs, ages: true, breakdown: true }])
 
     // Each session again, both answers now in the cache: the `idx` session still gets the index reader's, and the `vm`
     // one `vmd`'s from its own entry (no second view).
     expect(await read(await get(subtree, MAP))).toEqual({ ...plain, be: 'idx' })
-    expect(await read(await get(subtree, `${MAP}&be=vm`))).toEqual({ status: 200, be: 'vm', note: VM_NODE_NOTE, body: MAP_VM })
+    expect(await read(await get(subtree, `${MAP}&be=vm`))).toEqual({ status: 200, be: 'vm', body: MAP_VM })
     expect(vmd.calls).toEqual(['GET /v1/status', 'POST /v1/view'])
   })
 
@@ -210,8 +209,8 @@ describe('a union root', () => {
     expect(plain.status).toEqual(200)
     const total = (plain.body.tree as { bytes: number }).bytes
     const r = await read(await at('disky_be=vm'))
-    expect([r.status, r.be, r.note]).toEqual([200, 'vm', `${VM_NODE_NOTE}; store 'meta' has no vmd tenant`])
-    expect(vmd.views).toEqual([{ pins: PINS, scan: UA, path: '', cell: { atten_log2: 1, floor_bytes: Math.ceil(total * 12 / (1280 * 768)), depth: 18, max_nodes: VMD.maxNodes }, deadline_ms: VMD.deadlineMs, ages: true }])
+    expect([r.status, r.be, r.note]).toEqual([200, 'vm', 'store \'meta\' has no vmd tenant'])
+    expect(vmd.views).toEqual([{ pins: PINS, scan: UA, path: '', cell: { atten_log2: 1, floor_bytes: Math.ceil(total * 12 / (1280 * 768)), depth: 18, max_nodes: VMD.maxNodes }, deadline_ms: VMD.deadlineMs, ages: true, breakdown: true }])
   })
 })
 
@@ -260,14 +259,44 @@ describe('/api/series', () => {
       const idx = await text(await get(series, qs, { vm: false }))
       expect([qs, await text(await get(series, qs, { cookie: 'disky_be=vm' }))]).toEqual([qs, { ...idx, be: 'idx-fallback', note }])
     }
-    // class 1 is every deployment's (its letter is the branch's: `s` on cloud, `p` on hf)
-    await at(`path=bk&cl=${classKey(new Set(['1'] as const))}`, 'class scope (cl=): vmd has no class-scoped series yet (specs/vm-mode.md 4.5)')
+    await at('path=bk&q=keep&lens=user:alice', 'user lens under a name filter (lens= with q=): a filter\'s lens series is its match roots\' (paths=), and none were sent')
     expect(vmd.calls).toEqual([])
+    // An owner scope goes to `vmd`; one that predates owner-scoped series answers it unscoped, echoing no owners.
+    await at('path=bk&o=owned', VMD_NO_OWNER_SERIES)
+    expect([vmd.series.length, vmd.series[0].owners]).toEqual([1, { not_in: [''] }])
     vmd = fakeVmd({ status: () => HOT, series: seriesOver({ [B]: OBJECTS[B] }, PINS) })
     await at('path=bk/keep', `vmd 400: bad-request: no scan ${A}`)
     resetVmd()
     VMD.fetch = async () => { throw new Error('connect refused') }
     await at('path=bk/tiny', 'vmd unreachable: connect refused')
+  })
+
+  it('a name filter (`q=`) and a filter\'s match roots (`paths=`): vmd\'s, each scan\'s own matches', async () => {
+    const KEEP = { alts: [[{ kind: 'sub', text: 'keep' }]], neg: [] }
+    // Match roots alone, and a query with them (this deployment has no static name index: the index reader sums the
+    // match roots the page sent, each scan; `vmd` sums the query's own matches, each scan): the same bodies.
+    for (const qs of ['path=&paths=bk%2Fdel%2Cbk%2Fkeep', 'path=&q=keep&paths=bk%2Fkeep', 'path=bk&q=keep&paths=bk%2Fkeep']) {
+      const idx = await text(await get(series, qs, { vm: false }))
+      expect([qs, idx.status, await text(await get(series, qs, { cookie: 'disky_be=vm' }))]).toEqual([qs, 200, { status: 200, be: 'vm', text: idx.text }])
+    }
+    expect(vmd.series.map(s => [s.path, s.q ?? null, s.paths ?? null])).toEqual([['', null, ['bk/del', 'bk/keep']], ['', KEEP, null], ['bk', KEEP, null]])
+    // Where they differ, `vmd` is the static index's answer: `bk/del` is gone at B, so the match roots the page sent sum
+    // to no point there (a gap), where the query's own matches are none (a 0).
+    const body = async (qs: string, vm: boolean) => JSON.parse((await text(await get(series, qs, vm ? { cookie: 'disky_be=vm' } : { vm: false }))).text) as { points: unknown[] }
+    const del = 'path=&q=del&paths=bk%2Fdel'
+    expect([(await body(del, false)).points, (await body(del, true)).points]).toEqual([
+      [{ date: A, bytes: 896 * MiB, objects: 4 }],
+      [{ date: A, bytes: 896 * MiB, objects: 4 }, { date: B, bytes: 0, objects: 0 }],
+    ])
+    // A query its folder's path holds, with no negative: the folder's plain series (no query sent).
+    await get(series, 'path=bk%2Fkeep&q=keep', { cookie: 'disky_be=vm' })
+    expect(vmd.series.at(-1)).toEqual(asked('bk/keep'))
+    // A `vmd` that predates filtered series sums the path whole and echoes no scope: the index reader's, saying why.
+    const whole = seriesOver(OBJECTS, PINS)
+    vmd = fakeVmd({ status: () => HOT, series: b => whole({ ...b, q: undefined, paths: undefined }) })
+    const qs = 'path=bk&q=del&paths=bk%2Fdel'
+    const idx = await text(await get(series, qs, { vm: false }))
+    expect(await text(await get(series, qs, { cookie: 'disky_be=vm' }))).toEqual({ ...idx, be: 'idx-fallback', note: VMD_NO_FILTER })
   })
 
   it('a union root: the primary\'s series from vmd, the store without a tenant\'s from the index reader', async () => {
