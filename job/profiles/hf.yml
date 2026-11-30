@@ -100,3 +100,6 @@ options:
   # `post`): the data store's root would find no state and post a second OP.
   digest: {template: quota, config: /app/job/digest.yml, root: "r2://oa-hf-usage-index/{snapshots}"}
   cf-usage: {config: /app/site/wrangler.toml}
+  # each run's report by job; `billing`: the billing export, whose lines (a day late) each report of the last 7 days gets
+  # (`hf-usage-job` reads it: infra/gcp `bigquery.jobUser` + `dataViewer` on `billing_export`)
+  run-cost: {billing: oa-internal-450019.billing_export.gcp_billing_export_resource_v1_018322_7B6BBC_1763CC}

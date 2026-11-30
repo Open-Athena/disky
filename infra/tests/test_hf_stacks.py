@@ -145,7 +145,8 @@ def test_gcp_stack(monkeypatch: pytest.MonkeyPatch):
             ("pulumi:providers:gcp", "hf-labeled"),
             ("disky:gcp:JobAccount", "hf-usage-job"),
             ("gcp:serviceaccount/account:Account", "hf-usage-job"),
-            *[("gcp:projects/iAMMember:IAMMember", f"hf-usage-job-{r}") for r in ("batch.agentReporter", "batch.jobsEditor", "logging.logWriter")],
+            *[("gcp:projects/iAMMember:IAMMember", f"hf-usage-job-{r}") for r in ("batch.agentReporter", "batch.jobsEditor", "logging.logWriter", "bigquery.jobUser")],
+            ("gcp:bigquery/datasetIamMember:DatasetIamMember", "hf-usage-job-billing-export-reader"),
             *[("gcp:serviceaccount/iAMMember:IAMMember", f"hf-usage-job-actor-{a}") for a in ("hf-usage-job", "hf-usage-scheduler")],
             ("gcp:storage/bucket:Bucket", "hf-usage-data"),
             ("gcp:storage/bucketIAMMember:BucketIAMMember", "hf-usage-data-job"),
@@ -240,6 +241,10 @@ def test_gcp_stack(monkeypatch: pytest.MonkeyPatch):
             ({"age": 7, "matchesPrefixes": ["scratch/"]}, {"type": "Delete"}),
             ({"age": 30, "matchesPrefixes": ["nf/runs/"], "matchesSuffixes": ["/report.html", "/timeline.html"]}, {"type": "Delete"}),
         ]
+        # `run-cost`'s `billing`: read-only on the billing export's one dataset
+        assert {k: m.inputs("hf-usage-job-billing-export-reader")[k] for k in ("project", "datasetId", "role", "member")} == {
+            "project": project, "datasetId": "billing_export", "role": "roles/bigquery.dataViewer", "member": f"serviceAccount:{sa}",
+        }
         assert {k: m.inputs("hf-usage-data-job")[k] for k in ("bucket", "role", "member")} == {
             "bucket": "oa-hf-usage-data", "role": "roles/storage.objectAdmin", "member": f"serviceAccount:{sa}",
         }

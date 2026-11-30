@@ -87,10 +87,22 @@ job = JobAccount(
         "roles/batch.agentReporter",
         "roles/batch.jobsEditor",   # the head submits its step tasks, and cancels them on a stop
         "roles/logging.logWriter",
+        # the billing export's queries (`run-cost`'s `billing`: what each run's jobs billed): run as this account
+        "roles/bigquery.jobUser",
     ],
     actors=[scheduler.email_literal],
     actor_deps=[scheduler],
     adopt=adopt,
+)
+
+# The billing export's rows (`billing_export`, the billing account's Cloud Billing export): read-only on that one dataset.
+# It holds every project's lines on the billing account; the job's queries select `labels.deployment = hf`.
+gcp.bigquery.DatasetIamMember(
+    "hf-usage-job-billing-export-reader",
+    project=project,
+    dataset_id="billing_export",
+    role="roles/bigquery.dataViewer",
+    member=job.member,
 )
 
 # The scan's data store + Nextflow's work dir (job/profiles/hf.yml `data` / `work`). Durable: the listings' layer-2s and
