@@ -5,7 +5,7 @@ import { type D1Variant, fixtureR2, readJson, seedGeneration } from '../_lib/tes
 import { A as UA, C as UC, unionDeployment, Z as UZ } from '../_lib/testUnion'
 import { deltaAnswer, fakeVmd, type FakeVmd, seriesOver, type Sides, sidesAt, VM_ENV } from '../_lib/testVmd'
 import { subtreeBody, type VmAnswer, type VmPins } from '../_lib/vmAdapter'
-import { beOfResponse, resetVmd, VM_OFF_NOTE, vmDiffBody, VMD, VMD_NO_FILTER, VMD_NO_OWNER_SERIES, type VmdStatus, vmMeta } from '../_lib/vmServe'
+import { beOfResponse, resetVmd, VM_OFF_NOTE, vmDiffBody, VMD, VMD_NO_FILTER, VMD_NO_OWNER_SERIES, VMD_NO_REBASE, type VmdStatus, vmMeta } from '../_lib/vmServe'
 import { onRequestGet as diff } from './diff'
 import { onRequestGet as series } from './series'
 import { onRequestGet as subtree } from './subtree'
@@ -60,8 +60,8 @@ const envOf = (vm: boolean): Env => ({
   CACHE_KV: { get: async (k: string) => kv.get(k) ?? null, put: async (k: string, body: string) => { kv.set(k, body) } } as unknown as KVNamespace,
   ...(vm ? VM_ENV : {}),
 })
-const get = (route: typeof subtree, qs: string, o: { vm?: boolean; cookie?: string } = {}) =>
-  route({ request: new Request(`http://localhost/api/x?${qs}`, o.cookie ? { headers: { cookie: o.cookie } } : {}), env: envOf(o.vm ?? true) })
+const get = (route: typeof subtree, qs: string, o: { vm?: boolean; cookie?: string; waitUntil?: (p: Promise<unknown>) => void } = {}) =>
+  route({ request: new Request(`http://localhost/api/x?${qs}`, o.cookie ? { headers: { cookie: o.cookie } } : {}), env: envOf(o.vm ?? true), ...(o.waitUntil ? { waitUntil: o.waitUntil } : {}) })
 const read = async (r: Response) => ({ status: r.status, ...beOfResponse(r), body: await r.json() as Record<string, unknown> })
 
 const MAP = `date=${A}&path=&w=1280&h=768`
@@ -106,7 +106,11 @@ describe('/api/subtree', () => {
     expect(await read(await get(subtree, MAP, { cookie: 'disky_be=vm' }))).toEqual({ ...plain, be: 'idx-fallback', note: 'vmd unreachable: connect refused' })
     resetVmd()
     vmd = fakeVmd({ status: () => ({ ...HOT, current: { ...HOT.current!, newest: '2026-09-01T0000' } }) })
-    expect(await read(await get(subtree, MAP, { cookie: 'disky_be=vm' }))).toEqual({ ...plain, be: 'idx-fallback', note: `scan ${A} is newer than vmd's pack (newest 2026-09-01T0000)` })
+    const later: Promise<unknown>[] = []
+    expect(await read(await get(subtree, MAP, { cookie: 'disky_be=vm', waitUntil: p => { later.push(p) } }))).toEqual({ ...plain, be: 'idx-fallback', note: `scan ${A} is newer than vmd's pack (newest 2026-09-01T0000)` })
+    // A pack older than the scan asked also asks vmd for the tenant's pack sync, in the background.
+    await Promise.all(later)
+    expect([vmd.calls, vmd.syncs]).toEqual([['GET /v1/status', 'POST /v1/sync'], [{ scan: A }]])
   })
 
   it('VM mode off: `?be=vm` is ignored with a note, and no backend is named', async () => {
@@ -140,9 +144,9 @@ describe('a name filter (`q=`)', () => {
   const KEEP = { alts: [[{ kind: 'sub', text: 'keep' }]], neg: [] }
   const FVIEW: VmAnswer = {
     ...VIEW, tree: { name: '', kind: 'dir', bytes: 2048, objects: 9, children: [{ name: 'bk', kind: 'dir', bytes: 2048, objects: 9, children: [{ name: 'keep', kind: 'dir', bytes: 2048, objects: 9, matched: true }] }] },
-    matched: [{ path: 'bk/keep', bytes: 2048, objects: 9 }], match_count: { count: 1, bytes: 2048, objects: 9 }, excluded: [],
+    matched: [{ path: 'bk/keep', bytes: 2048, objects: 9 }], match_count: { count: 1, bytes: 2048, objects: 9 }, excluded: [], q_rebased: true,
   }
-  const FDIFF: VmAnswer = { ...DIFF, matched: [{ path: 'bk/keep', bytes: 100, objects: 1, bytes_to: 100, objects_to: 1, on: 3 }], match_count: { count: 1, bytes: 100, objects: 1 } }
+  const FDIFF: VmAnswer = { ...DIFF, matched: [{ path: 'bk/keep', bytes: 100, objects: 1, bytes_to: 100, objects_to: 1, on: 3 }], match_count: { count: 1, bytes: 100, objects: 1 }, q_rebased: true }
 
   it('a `vm` session\'s filtered map and diff come from vmd: the query sent as its `QueryAst`, the bodies with the index reader\'s match fields', async () => {
     vmd = fakeVmd({ status: () => HOT, view: b => ({ status: 200, body: b.scan ? FVIEW : FDIFF }) })
@@ -152,6 +156,16 @@ describe('a name filter (`q=`)', () => {
       [KEEP, KEEP], 200, 'vm', 'keep', ['bk/keep'], [{ path: 'bk/keep', bytes: 2048, objects: 9 }], { count: 1, bytes: 2048, objects: 9 },
       200, 'vm', 'keep', [{ path: 'bk/keep', bytes: 100, objects: 1 }], { count: 1, bytes: 100, objects: 1 },
     ])
+  })
+
+  it('a vmd that predates the rebased rule (no `q_rebased`) leaves a filtered map and diff to the index reader, saying why', async () => {
+    const old = (a: VmAnswer): VmAnswer => ({ ...a, q_rebased: undefined })
+    vmd = fakeVmd({ status: () => HOT, view: b => ({ status: 200, body: old(b.scan ? FVIEW : FDIFF) }) })
+    const [mapQs, diffQs] = [`${MAP}&q=keep`, `from=${A}&to=${B}&path=bk&w=1280&h=768&q=keep`]
+    const [map, d] = [await read(await get(subtree, mapQs, { vm: false })), await read(await get(diff, diffQs, { vm: false }))]
+    expect([await read(await get(subtree, mapQs, { cookie: 'disky_be=vm' })), await read(await get(diff, diffQs, { cookie: 'disky_be=vm' }))])
+      .toEqual([{ ...map, be: 'idx-fallback', note: VMD_NO_REBASE }, { ...d, be: 'idx-fallback', note: VMD_NO_REBASE }])
+    expect(vmd.calls).toEqual(['GET /v1/status', 'POST /v1/view', 'POST /v1/view'])
   })
 
   it('a query outside vmd\'s language (a regex) is the index reader\'s, saying why', async () => {

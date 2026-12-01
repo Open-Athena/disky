@@ -1201,11 +1201,18 @@ def static_lag(ctx: Ctx, probe: bool = False) -> dict | None:
                               "that many tiers; run `dt-cloud static-names runs merge`")
     if lag and lag["episode"] == "start":
         why = " (this deployment skips its static-names step)" if "static-names" in ctx.profile.skip else (
-            f" (static-names skipped: {r})" if (r := ctx.recorded_skip("static-names")) else "")
+            f" ({skip_kind(r)})" if (r := ctx.recorded_skip("static-names")) else "")
         ctx.run.alert("warn", f"static name index lags: its newest scan is {lag['newest']}, {len(lag['behind'])} published scans behind "
                               f"({lag['behind'][0]} … {lag['behind'][-1]}, {lag['s'] / 3600:.1f} h){why}; search refuses them until the "
                               "catch-up appends them")
     return lag
+
+
+def skip_kind(skip: str) -> str:
+    """A recorded skip (`Ctx.recorded_skip`: `<phase> skipped (<kind>): <reason>`) as `<phase> skipped: <kind>` (bare
+    `<phase> skipped` without a kind), for a line beside the skip's own alert, which carries its reason."""
+    m = re.match(r"(.+? skipped)(?: \(([^)]*)\))?: ", skip)
+    return skip if not m else f"{m[1]}: {m[2]}" if m[2] else m[1]
 
 
 #: A staged append refused the scan (`append_runner.NOT_NEXT`, with `-c`: a newer scan was appended first, or its
@@ -2170,8 +2177,10 @@ def vm_pack(ctx: Ctx, arg: str | None) -> None:
     when the job runs this task's image; without it the step is skipped, said in its note.
 
     A pack built here is then warmed (`options.vm-pack.warm`, default on, with the job's `SITE_TOKEN`): phase `warm-vm`,
-    `warm-cache -b vm -v VM_WARM_WAIT_S`, which waits for the site to answer the scan from `vmd` (the VM's pack sync
-    pulls it within ~10 min), then replays the page's requests with `be=vm`; a site without VM mode says so at once."""
+    `warm-cache -b vm -v VM_WARM_WAIT_S`, which waits for the site to answer the scan from `vmd` (its waiting requests,
+    answered from the indexes, ask `vmd` for the pack sync: the VM pulls it within about a minute, or within its 10-minute
+    timer for a `vmd` without `/v1/sync`), then replays the page's requests with `be=vm`; a site without VM mode says so
+    at once."""
     if ctx.reproc:
         err("REPROC: not writing a VM pack")
         return
@@ -2202,7 +2211,8 @@ def vm_pack(ctx: Ctx, arg: str | None) -> None:
                    fatal=False, warn=f"VM views not warmed for {ctx.scan} (their first viewer pays)")
 
 
-#: How long `vm-pack`'s warm-up waits for the VM to serve the new pack (its pack sync pulls every 10 min).
+#: How long `vm-pack`'s warm-up waits for the VM to serve the new pack (its pack sync pulls on the site's request, else
+#: every 10 min).
 VM_WARM_WAIT_S = 1200
 
 
