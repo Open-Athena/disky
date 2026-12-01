@@ -17,17 +17,18 @@ data: gs://oa-cw-s3-usage-data
 layout:
   layer2: cw-l2/{scan}/
   snapshots: cw
-# The primary first. The 02a listing is CPU-bound (22.8 min on 16 vCPUs, 33–42 on 8) and stages its shards + import on
-# a local SSD; the small buckets fit an e2 (which takes no local SSD) and its boot disk. Still queued 10 min after submit (a
-# GCE stockout: 02a waited 26 min for an n2-standard-16, 2026-10-27), a task moves to the next type, an N2D (its own pool).
+# The primary first. The 02a listing is CPU-bound (~14 of 16 vCPUs busy: 34.4 min for 120M objects, 2026-12-01; 33–42 on
+# 8 at its October size) and stages its shards + import on a local SSD; the small buckets fit an e2 (which takes no local
+# SSD) and its boot disk. Still queued 10 min after submit (a GCE stockout: 02a waited 26 min for an n2-standard-16,
+# 2026-10-27), a task moves to the next type, an N2D (its own pool).
 sources:
   - {uri: s3://marin-us-east-02a, endpoint: https://cwobject.com, machine: n2-standard-16, disk: {request: 375, type: local-ssd},
      fallback: [n2d-standard-16], queue_timeout: 10}
   - {uri: s3://hero-checkpoints, endpoint: https://cwobject.com}
   - {uri: s3://marin-us-east-06a, endpoint: https://cwobject.com}
   - {uri: s3://rhoarnet-us-east-08a, endpoint: https://cwobject.com}
-  # 50M objects (2026-11-16) and growing: 66 min CPU-bound (~390% of an e2-standard-4) + 12 min import, the scan's critical
-  # path (02a's list + import is ~36 min), so it lists as 02a does
+  # 148M objects (2026-12-01; 50M on 11-16, when an e2-standard-4 took 66 min CPU-bound) and growing: 41.6 min listing + 11
+  # min import, the scan's critical path (02a's list + import is ~46 min), so it lists as 02a does
   - {uri: s3://marin-us-east-08a, endpoint: https://cwobject.com, machine: n2-standard-16, disk: {request: 375, type: local-ssd},
      fallback: [n2d-standard-16], queue_timeout: 10}
   - {uri: s3://marin-us-west-04a, endpoint: https://cwobject.com}
