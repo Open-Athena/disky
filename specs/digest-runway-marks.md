@@ -19,7 +19,7 @@ For each quota group (a bucket, or a zone's buckets summed), at a scan:
 
 Knobs: Python `quota_marks: runway` (beside `warning`, `circles`); the site's OP params `q=r` (beside `q=o` off, `q=c` circles). The quota alert keeps `alert_pct` as its threshold.
 
-**The quota alert** (`digest_cw.alert_body`; Ryan, 2026-11-17): each pool at or over `alert_pct` with its runway text as above, under whatever `quota_marks` the replies use (e.g. `:warning: **Quota alert**: [02a](…): 96.5% of 1P (31.6 Ti free), +12.9 Ti/d over 1d, ≈2d to full · _as of 11/17 12:02Z_`). A pool not filling within 60 days, or already over, has none; its clause says so. The trailing "(≥ 90% of a quota; removed once every quota is back under)" is gone. A posted alert is edited in place when its text changes (`digest.converge_slack`).
+**The quota alert** (`digest_cw.alert_body`; Ryan, 2026-11-17): each pool at or over `alert_pct` with its runway text as above, under whatever `quota_marks` the replies use (e.g. `**Quota alert**: [02a](…): 96.5% of 1P (31.6 Ti free), +12.9 Ti/d over 1d, ≈2d to full · _as of 11/17 12:02Z_`). A pool not filling within 60 days, or already over, has none; its clause says so. The trailing "(≥ 90% of a quota; removed once every quota is back under)" is gone. A posted alert is edited in place when its text changes (`digest.converge_slack`).
 
 ## 3. Hue sweep (phase 2, built)
 
