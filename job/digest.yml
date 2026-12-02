@@ -34,7 +34,8 @@ provisional: true
 # the current month's thread is pinned in the channel, last month's unpinned (the bot's `pins:write`, `channels:join`)
 pin: true
 # the quota alert: one reply also sent to the channel (thrds `post(broadcast=True)`) while any pool's `≈Nd to full`
-# reads `alert_days` or less (its fastest net fill over the last 1, 3 and 7 days, the runway its chip's color reads;
+# reads `alert_days` or less (its fastest net fill since any scan of the last 7 days, one under a day back only once
+# it added a quarter of what's free: the runway its chip's color reads;
 # rounded, so 3 means under 3.5 days: a Friday-evening alert still leaves Monday, Ryan 2026-11-29), edited as its
 # numbers move, struck through (kept) once every pool is further out. No fill trigger (`alert_pct`): 02a sits at
 # 88–90% of its quota for weeks, which only churned the alert (Ryan, 2026-11-29)
@@ -43,8 +44,9 @@ alert_days: 3
 # a pool's rate and `≈Nd to full` show only while it fills within this many days (the default)
 runway_text_days: 60
 # each pool's mark, in config order: a white arrow on a square (`:pool-chip-N-D:`, `dt-cloud emoji build -k pool`). Its color is the
-# runway, free ÷ the fastest net fill over the last 1/3/7 days; its arrow that fill as a share of what the pool holds. A pool
-# filling within 60 days adds `, +N Ti/d over Wd, ≈Nd to full`, W the window that fill came from (specs/digest-runway-marks.md)
+# runway, free ÷ the fastest net fill since any scan of the last 7 days (`digest_quota._growth`); its arrow that fill as a
+# share of what the pool holds. A pool filling within 60 days adds `, +N Ti/d over W, ≈Nd to full`, W the span that fill was
+# measured over (`12h`, `3d`, `1d6h`; specs/digest-runway-marks.md)
 quota_marks: arrow-chip
 # the OP's text + plot request are the site's (`POST /api/digest-op`, the renderer /admin/slack previews with), under
 # `params` (its codec string, e.g. `qc,pp`; "" = the defaults): `qs,pp,lp` = each pool on its own line with its chip,
