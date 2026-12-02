@@ -31,7 +31,7 @@
  },
  "ssd_gb": 750,
  "spot": true,
- "append_tasks": 16,
+ "append_tasks": 4,
  "measure_tasks": 8,
  "anchor_tasks": 8,
  "fold_tasks": 8,
