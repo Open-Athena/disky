@@ -16,6 +16,7 @@ from datetime import date
 from pathlib import Path
 
 import pytest
+from thrds.mrkdwn import to_slack
 from thrds.slack import SlackClient
 
 from dt_cloud import digest as E
@@ -269,38 +270,51 @@ def test_tail_circles_fullest_first():
 
 
 def test_runway_rules():
-    """`quota_marks: runway` (specs/digest-runway-marks.md §2): growth is the fastest net fill over 1, 3 and 7 days (a
-    one-day jump over a flat week shows); runway = free ÷ growth; the mark by runway, ≥ 95% full never calmer than 🟠;
-    the rate text only under 60 days. The site's `digest/pools.ts` mirrors these (its own spec, same numbers)."""
+    """`quota_marks: runway` (specs/digest-runway-marks.md §2): growth is the fastest net fill since any scan of the last
+    7 days (a one-day jump over a flat week shows), one under a day back only once it added a quarter of what's free;
+    runway = free ÷ growth; the mark by runway, ≥ 95% full never calmer than 🟠; the rate text only under 60 days. The
+    site's `digest/pools.ts` mirrors these (its own spec, same numbers)."""
     t = dt.datetime(2026, 9, 23, 12, tzinfo=UTC)
     flat_then_jump = [(t - dt.timedelta(days=d), 80.0) for d in (7, 3, 1)]
-    # the rate with the window (days) it came from and the point it was measured from; a tie names the longest
+    # the rate with the look-back it spans and the point it was measured from; a tie names the longest
     days = [t - dt.timedelta(days=d) for d in (7, 3, 1)]
-    assert D._growth(flat_then_jump, t, 90.0) == (10.0, 1, days[2])
-    assert D._growth(list(zip(days, (46.0, 77.0, 83.0))), t, 85.0) == (39 / 7, 7, days[0])
-    assert D._growth([(t - dt.timedelta(days=d), 90.0 - 2 * d) for d in (7, 3, 1)], t, 90.0) == (2.0, 7, days[0])
-    assert D._growth([(t - dt.timedelta(hours=12), 80.0)], t, 90.0) is None  # nothing a whole day back
-    assert [D._runway(15.0, (5.0, 3, t)), D._runway(15.0, (0.0, 1, t)), D._runway(15.0, (-2.0, 7, t)), D._runway(15.0, None),
-            D._runway(-1.3, (4.0, 1, t))] == [
-        D.Runway(3.0, 5.0, window_d=3, since=t), D.Runway(D.math.inf, 0.0, window_d=1, since=t),
-        D.Runway(D.math.inf, -2.0, window_d=7, since=t), D.Runway(D.math.inf, None), D.Runway(0.0, 4.0, window_d=1, since=t)]
+    assert D._growth(flat_then_jump, t, 90.0, 10.0) == (10.0, "1d", days[2])
+    assert D._growth(list(zip(days, (46.0, 77.0, 83.0))), t, 85.0, 15.0) == (39 / 7, "7d", days[0])
+    assert D._growth([(t - dt.timedelta(days=d), 90.0 - 2 * d) for d in (7, 3, 1)], t, 90.0, 10.0) == (2.0, "7d", days[0])
+    # every scan counts, not just 1, 3 and 7 days back: the steepest is 2 days back, and a missed scan names its span
+    two, odd = t - dt.timedelta(days=2), t - dt.timedelta(days=1, hours=6)
+    assert D._growth([(days[0], 80.0), (two, 80.0), (days[2], 87.0)], t, 90.0, 10.0) == (5.0, "2d", two)
+    assert D._growth([(days[0], 89.0), (odd, 80.0)], t, 90.0, 10.0) == (8.0, "1d6h", odd)
+    # nothing older than the latest scan at or before 7 days back: a 9-day-old low doesn't count
+    assert D._growth([(t - dt.timedelta(days=9), 0.0), (days[0], 83.0)], t, 90.0, 10.0) == (1.0, "7d", days[0])
+    # under a day back, a span counts only once it added a quarter of what's free (here 40): 12 hours that added 10
+    # do, 6 that added 9.9 don't; a scan that drifted a minute (23h59m) reads `1d` and counts as one
+    h12, h6, drift = t - dt.timedelta(hours=12), t - dt.timedelta(hours=6), t - dt.timedelta(hours=23, minutes=59)
+    assert D._growth([(days[2], 58.0), (h12, 50.0)], t, 60.0, 40.0) == (20.0, "12h", h12)
+    assert D._growth([(days[2], 58.0), (h6, 50.1)], t, 60.0, 40.0) == (2.0, "1d", days[2])
+    assert D._growth([(h12, 50.1), (h6, 55.0)], t, 60.0, 40.0) is None
+    assert D._growth([(drift, 59.0)], t, 60.0, 40.0) == (1.0 / (86340 / 86400), "1d", drift)
+    assert [D._runway(15.0, (5.0, "3d", t)), D._runway(15.0, (0.0, "1d", t)), D._runway(15.0, (-2.0, "7d", t)), D._runway(15.0, None),
+            D._runway(-1.3, (4.0, "1d", t))] == [
+        D.Runway(3.0, 5.0, span="3d", since=t), D.Runway(D.math.inf, 0.0, span="1d", since=t),
+        D.Runway(D.math.inf, -2.0, span="7d", since=t), D.Runway(D.math.inf, None), D.Runway(0.0, 4.0, span="1d", since=t)]
     R, O, Y, G = D.RED_MARK, D.ORANGE_MARK, D.YELLOW_MARK, D.GREEN_MARK
     marks = [D._runway_mark(D.Runway(d, 1.0), fill) for d, fill in [
         (0.0, 101.0), (2.9, 50.0), (3.0, 50.0), (13.9, 50.0), (14.0, 50.0), (14.0, 95.0), (29.9, 50.0), (30.0, 50.0),
         (D.math.inf, 88.5), (D.math.inf, 96.0)]]
     assert marks == [R, R, O, O, Y, O, Y, G, G, O]
     texts = [D._runway_text(r, CFG) for r in [
-        D.Runway(8.2, 4.1, window_d=3), D.Runway(0.5, 30.0, window_d=1), D.Runway(59.9, 1.0, window_d=7),
-        D.Runway(8.2, 4.1), D.Runway(60.0, 1.0, window_d=7), D.Runway(D.math.inf, 0.0, window_d=1), D.Runway(0.0, 4.0, window_d=1)]]
-    assert texts == [", +4.1 Ti/d over 3d, ≈8d to full", ", +30.0 Ti/d over 1d, ≈<1d to full", ", +1.0 Ti/d over 7d, ≈60d to full",
+        D.Runway(8.2, 4.1, span="3d"), D.Runway(0.5, 30.0, span="12h"), D.Runway(59.9, 1.0, span="7d"),
+        D.Runway(8.2, 4.1), D.Runway(60.0, 1.0, span="7d"), D.Runway(D.math.inf, 0.0, span="1d"), D.Runway(0.0, 4.0, span="1d")]]
+    assert texts == [", +4.1 Ti/d over 3d, ≈8d to full", ", +30.0 Ti/d over 12h, ≈<1d to full", ", +1.0 Ti/d over 7d, ≈60d to full",
                      ", +4.1 Ti/d, ≈8d to full", "", "", ""]
     # `runway_text_days` moves the cutoff: under 30 days, the 59.9-day pool's text goes; at 90, the 60-day one's comes
     near, far = replace(CFG, runway_text_days=30), replace(CFG, runway_text_days=90)
-    assert [D._runway_text(D.Runway(d, 1.0, window_d=7), c) for d, c in [(29.9, near), (59.9, near), (60.0, far), (90.0, far)]] == [
+    assert [D._runway_text(D.Runway(d, 1.0, span="7d"), c) for d, c in [(29.9, near), (59.9, near), (60.0, far), (90.0, far)]] == [
         ", +1.0 Ti/d over 7d, ≈30d to full", "", ", +1.0 Ti/d over 7d, ≈60d to full", ""]
     # given the pool's url over the look-back, `over Nd` links it
     url = "https://x.test/?d=0914-3d&g=z#over-time"
-    assert D._runway_text(D.Runway(8.2, 4.1, window_d=3), CFG, url) == f", +4.1 Ti/d [over 3d]({url}), ≈8d to full"
+    assert D._runway_text(D.Runway(8.2, 4.1, span="3d"), CFG, url) == f", +4.1 Ti/d [over 3d]({url}), ≈8d to full"
 
 
 def test_pool_url_zone_is_its_bucket_group():
@@ -1350,9 +1364,8 @@ def test_quota_alert_is_broadcast_while_over_and_struck_through_once_under(tmp_p
     assert ([c[0] for c in calls], "alert" in state) == (["post"], False)
 
     state, calls = step(SEPT[1:2])
-    # the alert carries each pool's runway as the replies show it (here under `warning` marks, whose replies don't);
-    # one filling too slowly to reach full within `runway_text_days` (9/2's) has none
-    over = alert("26090112", f"78.4% of 1P (197.0 Ti free), +8.0 Ti/d [over 1d]({u('26090112-1d')}), ≈25d to full", "9/1 12:00")
+    # the alert carries each pool's runway as the replies show it (here under `warning` marks, whose replies don't)
+    over = alert("26090112", f"78.4% of 1P (197.0 Ti free), +8.7 Ti/d [over 1d12h]({u('26090112-1d12h')}), ≈23d to full", "9/1 12:00")
     assert calls[1:] == [("post", f":warning: [main]({u('26090112-1d')}): 78.4% of 1P (197.0 Ti free)\n_as of 9/1 12:00Z_", "m1", "9/1 — 713 TiB (+8.0, 1.1%)",
                           f"{AV}50.png?v=4", None),
                          ("post", over, "m1", *sender)]
@@ -1366,13 +1379,166 @@ def test_quota_alert_is_broadcast_while_over_and_struck_through_once_under(tmp_p
         ("edit", "m3", f"~{over}~\n:white_check_mark: Resolved: every quota is back under 78.3% · _as of 9/2 00:00Z_")], False)
 
     state, calls = step(SEPT[3:4])
-    over = alert("26090212", "78.6% of 1P (195.0 Ti free)", "9/2 12:00")
+    over = alert("26090212", f"78.6% of 1P (195.0 Ti free), +6.0 Ti/d [over 2d12h]({u('26090212-2d12h')}), ≈32d to full", "9/2 12:00")
     assert calls[1:] == [("post", f":warning: [main]({u('26090212-1d')}): 78.6% of 1P (195.0 Ti free)\n_as of 9/2 12:00Z_", "m1", "9/2 — 715 TiB (+2.0, 0.3%)",
                           f"{AV}30.png?v=4", None),
                          ("post", over, "m1", *sender)]
     # a closed month's thread carries no alert: the next month's does
     month = D.load_month(str(root), SEP, P)
     assert (D.alert_body(month, tpl.cfg), D.alert_body(replace(month, closed=True), tpl.cfg)) == (over, None)
+
+
+@thrds_fake(SlackClient)
+class _ThreadStore:
+    """The thread as Slack stores it: each post's and edit's text in wire form (`to_slack`; Slack's own `rich_text`
+    rendering as its blocks), read back and rewritten through the Web API calls thrds's rewrite makes
+    (`conversations.replies`, `chat.update`). ``calls`` records `edit`s and the rewrite's updates. A text-only
+    message's `rich_text` block gets a fresh `block_id` on every read, as Slack makes one up each time."""
+
+    channel = "C0DIGEST1"
+    bot_ids = ("U1", "B1")
+    RICH = [{"type": "rich_text", "elements": []}]
+
+    def __init__(self):
+        self.messages: dict[str, dict] = {}
+        self.calls: list[tuple] = []
+        self.reads = 0
+
+    def post(self, content, thread_id=None, *, username=None, icon_url=None, icon_emoji=None, broadcast=False):
+        ts = f"{1001 + len(self.messages)}.000000"
+        self.messages[ts] = {"ts": ts, "text": to_slack(content), "blocks": self.RICH, "bot_id": "B1", "username": username,
+                             "subtype": "thread_broadcast" if broadcast else "bot_message", **({"thread_ts": thread_id} if thread_id else {})}
+        return _Msg(ts)
+
+    def edit(self, ts, content):
+        self.messages[ts]["text"] = to_slack(content)
+        self.calls.append(("edit", ts, content))
+        return _Msg(ts)
+
+    def permalink(self, ts):
+        return f"https://slack.example.org/archives/C0DIGEST1/p{ts}"
+
+    def iter_thread_raw(self, channel, thread_ts):
+        return iter([m for m in self.messages.values() if thread_ts in (m["ts"], m.get("thread_ts"))])
+
+    def _request(self, api, args, **kw):
+        # (thrds passes the HTTP verb as `method=`)
+        if api == "conversations.replies":
+            m = self.messages.get(args["ts"])
+            if m is None:
+                return {"messages": []}
+            self.reads += 1
+            blocks = [{**b, "block_id": f"derived{self.reads}"} for b in m["blocks"]] if m["blocks"] is self.RICH else m["blocks"]
+            return {"messages": [{**m, "blocks": blocks}]}
+        if api == "chat.update":
+            self.messages[args["ts"]].update(text=args["text"], blocks=args["blocks"] or self.RICH)
+            self.calls.append(("update", args["ts"], args["text"]))
+            return {"ok": True}
+        raise AssertionError(f"unexpected Slack call {api}")
+
+
+def test_backlinks_land_under_the_replies_and_alert_they_name(tmp_path: Path, monkeypatch):
+    """Ryan, 2026-12-03: a reply or the quota alert that a public message elsewhere links to or forwards gains a line per
+    such message (`digest_backlinks`). Found, the lines are written into the message as Slack stores it, never a
+    re-render (a reply keeps the figures it was posted with); an edit the converge makes anyway (the alert's
+    resolution, a reply's stamp dropped) and a re-apply carry them; a closed month's are added by the next month's
+    scheduled run; none is written twice."""
+    import thrds.rewrite
+
+    from dt_cloud.digest_backlinks import Backlink
+
+    monkeypatch.setattr(thrds.rewrite.time, "sleep", lambda s: None)  # thrds paces its rewrites
+    tpl = E.template(replace(CFG, alert_pct=78.3))
+    root = tmp_path / "snapshots" / "cw"
+    u = lambda d: f"{SITE}/main-data?d={d}#over-time"  # noqa: E731
+    ana = Backlink("1788300000.000500", "https://ws.example.org/archives/C0OPS0001/p1788300000000500", "ops", "Ana")
+    bo = Backlink("1788341400.000200", "https://ws.example.org/archives/C0GEN0001/p1788341400000200", "general", "Bo")
+    found: dict[str, list[Backlink]] = {}
+
+    class Finder:
+        calls: list[tuple] = []
+
+        def find(self, channel, targets, after):
+            self.calls.append((channel, sorted(targets), after))
+            return {t: bs for t, bs in found.items() if t in targets}
+
+    finder, fake = Finder(), _ThreadStore()
+    op, reply_ts, alert_ts = "1001.000000", "1002.000000", "1003.000000"
+
+    def step(scans):
+        _publish(root, scans)
+        fake.calls.clear()
+        state = E.converge_slack(tpl, str(root), SEP, fake, "C0DIGEST1", "sender", backlinks=finder)
+        return state, [c for c in fake.calls if c[1] != op]
+
+    # the first run has nothing posted to look up
+    state, _ = step(LEAD + SEPT[:2])
+    over = f"**Quota alert**: [main]({u('26090112')}): 78.4% of 1P (197.0 Ti free), +8.7 Ti/d [over 1d12h]({u('26090112-1d12h')}), ≈23d to full · _as of 9/1 12:00Z_"
+    reply = f":warning: [main]({u('26090112-1d')}): 78.4% of 1P (197.0 Ti free)"
+    assert (state["posted"]["2026-09-01"]["ts"], state["alert"]["ts"], Finder.calls) == (reply_ts, alert_ts, [])
+
+    # 9/1's reply as it was posted, in an older format than today's: its backlink goes under that text
+    fake.messages[reply_ts]["text"] = posted = f"<{u('26090112-1d')}|02a>: 78.4% of 1P"
+    found.update({alert_ts: [ana], reply_ts: [bo]})
+    state, calls = step([])
+    assert calls == [("update", reply_ts, f"{posted}\n{bo.wire()}"), ("update", alert_ts, f"{to_slack(over)}\n{ana.wire()}")]
+    assert (state["backlinks"], Finder.calls) == ({reply_ts: [bo.to_json()], alert_ts: [ana.to_json()]},
+                                                  [("C0DIGEST1", [reply_ts, alert_ts], date(2026, 8, 31))])
+
+    # found again: nothing to write
+    assert step([])[1] == []
+
+    # 9/2's first scan drops 9/1's stamp and resolves the alert: both edits (renders, as before) carry the lines
+    state, calls = step(SEPT[2:3])
+    resolved = f"~{over}~\n:white_check_mark: Resolved: every quota is back under 78.3% · _as of 9/2 00:00Z_"
+    assert calls == [("edit", reply_ts, f"{reply}\n{bo.line()}"), ("edit", alert_ts, f"{resolved}\n{ana.line()}")]
+    assert ("alert" in state, state["resolved_alerts"], state["backlinks"]) == (
+        False, [alert_ts], {reply_ts: [bo.to_json()], alert_ts: [ana.to_json()]})
+    assert E.apply_slack(tpl, str(root), SEP, fake, "C0DIGEST1", "sender", days=["2026-09-01"], dry_run=True) == [
+        E.Change("2026-09-01", reply_ts, f"{reply}\n{bo.line()}")]
+
+    # a later forward of the resolved alert, once the month has closed: the next month's scheduled run adds it
+    # (`close_previous`'s backlinks pass, `apply_backlinks`), its earlier line replaced, nothing else touched; found
+    # again, nothing
+    cy = Backlink("1788458400.000300", "https://ws.example.org/archives/C0OPS0001/p1788458400000300", "ops", "Cy")
+    found[alert_ts] = [ana, cy]
+    for want in ([("update", alert_ts, f"{to_slack(resolved)}\n{ana.wire()}\n{cy.wire()}")], []):
+        fake.calls.clear()
+        E.close_previous(tpl, str(root), date(2026, 10, 1), fake, "C0DIGEST1", "sender", backlinks=finder)
+        assert fake.calls == want
+
+    # the dry run's preview (`digest -n`): every message with backlinks, `+` on those a run would add; nothing written
+    dee = Backlink("1788458401.000000", "https://ws.example.org/archives/C0GEN0001/p1788458401000000", "general", "Dee")
+    found[reply_ts] = [bo, dee]
+    fake.calls.clear()
+    assert E.backlinks_preview(tpl, str(root), SEP, "C0DIGEST1", "sender", finder).split("\n") == [
+        "--- backlinks: 1 message(s) gain lines ---",
+        f"reply 2026-09-01 {reply_ts}", f"    {bo.line()}", f"  + {dee.line()}",
+        f"resolved quota alert {alert_ts}", f"    {ana.line()}", f"    {cy.line()}"]
+    assert fake.calls == []
+
+
+class _EditedMeanwhile(_ThreadStore):
+    """A thread whose message someone edits right after the rewrite reads it."""
+
+    def _request(self, api, args, **kw):
+        out = super()._request(api, args, **kw)
+        if api == "conversations.replies":
+            self.messages[args["ts"]] = {**self.messages[args["ts"]], "text": "edited meanwhile"}
+        return out
+
+
+def test_a_backlink_rewrite_that_isnt_written_says_why(capsys):
+    """A message the backlinks rewrite doesn't write (here: changed between its read and the write) is a warning naming
+    the rewrite's outcome, and doesn't count as showing its backlinks, so the next run tries again."""
+    from dt_cloud.digest_backlinks import Backlink
+
+    fake = _EditedMeanwhile()
+    ts = fake.post("body", "1000.000000").id
+    ana = Backlink("1788458400.000300", "https://ws.example.org/archives/C0OPS0001/p1788458400000300", "ops", "Ana")
+    assert E._rewrite_backlinks(fake, fake.channel, {ts: [ana.to_json()]}) == set()
+    assert (capsys.readouterr().err.splitlines(), fake.calls) == (
+        [f"digest: WARN backlinks not added under {ts}: edit (stale: changed since planning)"], [])
 
 
 def test_a_month_ending_over_quota_moves_its_alert_to_the_next_months_thread(tmp_path: Path):
