@@ -119,7 +119,9 @@ options:
   publish-r2: {args: [-S], barrier: true, require: ["{snapshots}/{scan}/meta.json"]}
   # A failed append (3 of 106 scans in the 3 weeks to 2026-11-06) still lists the scan, and this site reads only R2.
   # ~26 min a scan at 40 GB (2026-11-16, 5.5M new rows in r0002); 150m lets a run catch up ~5 scans after a miss.
-  interval-store: {timeout: 150m, mem: 40GB, source: data, publish_on_failure: true}
+  # a due compaction (every 32nd scan) is a Batch job of its own (`add -J`), not this step's: 1 h of the step's 150 min on
+  # 2026-12-03 and growing with the store; its box and `-j` from the c003h.c003 → c004 race (highmem-8 at -j 2: 2487 s)
+  interval-store: {timeout: 150m, mem: 40GB, source: data, publish_on_failure: true, compact_job: {profile: /app/job/interval-compact.json}}
   over-time: {mem: 16GB}
   # `SLACK_SEARCH_TOKEN`: Ryan's user token on the CoreWeave Usage Bot app (`search:read`; a bot token can't search), for
   # the digest's backlinks (`backlinks` in job/digest.yml); this step's alone

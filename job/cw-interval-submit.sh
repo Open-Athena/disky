@@ -16,6 +16,10 @@
 #     DISK_TYPE=local-ssd DISK_GB=375 job/cw-interval-submit.sh add -j 2
 #                                               # a race of `add`'s compaction: <gen> as it stood (base + runs) copied to a
 #                                               # scratch store, compacted there (that store's CURRENT moves, the live one's never)
+#   STORE=r2://oa-cw-s3-usage-index/races/<name> SEED_GEN=<gen> SEED_RUNS=1 INTERVAL_STORE_GEN=<gen> MACHINE=n2-highmem-8 MEM=40GB \
+#     DISK_TYPE=local-ssd DISK_GB=375 job/cw-interval-submit.sh add -J /app/job/interval-compact.json
+#                                               # a rehearsal of the scan step's compaction job: `add -J` submits it on
+#                                               # this job's image (`INTERVAL_STORE_IMAGE`) against the scratch R2 prefix
 #
 # Same image, SA and R2 secrets as the scan job (cw-batch-submit.sh); R2 through `job/r2-profile.sh`. Never
 # over a generation: `build` refuses an existing one. Standard (not spot) VM: a build has no resume.
@@ -84,7 +88,9 @@ print(json.dumps({
             "maxRunDuration": "21600s",
             "environment": {
                 "variables": {"R2_BUCKET": os.environ["R2_BUCKET"], "AWS_DEFAULT_REGION": "auto", "AWS_EC2_METADATA_DISABLED": "true",
-                              "DISKY_LABELS": "app=disky,deployment=cw"},
+                              "DISKY_LABELS": "app=disky,deployment=cw",
+                              # a job `add -J` submits runs this job's image, not its profile's (`interval_compact_job.IMAGE_ENV`)
+                              "INTERVAL_STORE_IMAGE": os.environ["IMAGE"]},
                 "secretVariables": {
                     "R2_ENDPOINT": f"projects/{P}/secrets/cw-s3-r2-endpoint/versions/latest",
                     "R2_ACCESS_KEY_ID": f"projects/{P}/secrets/cw-s3-isolated-r2-access-key-id/versions/latest",

@@ -1,0 +1,24 @@
+{
+ "name": "cw",
+ "bucket": "oa-cw-s3-usage-data",
+ "scratch": "oa-cw-s3-usage-scratch",
+ "r2_bucket": "oa-cw-s3-usage-index",
+ "r2_secrets": {
+  "endpoint": "cw-s3-r2-endpoint",
+  "key_id": "cw-s3-isolated-r2-access-key-id",
+  "secret": "cw-s3-isolated-r2-secret-access-key"
+ },
+ "project": "oa-internal-450019",
+ "region": "us-east1",
+ "image": "us-central1-docker.pkg.dev/oa-internal-450019/cw-s3-usage/scan:latest",
+ "sa": "cw-s3-job@oa-internal-450019.iam.gserviceaccount.com",
+ "r2_sa": "cw-s3-job@oa-internal-450019.iam.gserviceaccount.com",
+ "machine": "n2-highmem-8",
+ "ssd_gb": 375,
+ "spot": false,
+ "compact_jobs": 2,
+ "record_secrets": {
+  "CLOUDFLARE_API_TOKEN": "cw-s3-cf-pages-token"
+ },
+ "events_topic": "projects/oa-internal-450019/topics/cw-scan-events"
+}
