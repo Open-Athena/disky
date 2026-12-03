@@ -26,6 +26,7 @@ CW = DG.DigestConfig(
     quota_marks="arrow-chip",
     params="qs,pp,lp",
     split_reply=False,
+    backlinks=True,
     total_headline=True,
     reply_lines=True,
     preview="r2://oa-cw-s3-usage-index/digest/preview/{channel}/{variant}",

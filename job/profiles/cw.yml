@@ -121,7 +121,9 @@ options:
   # ~26 min a scan at 40 GB (2026-11-16, 5.5M new rows in r0002); 150m lets a run catch up ~5 scans after a miss.
   interval-store: {timeout: 150m, mem: 40GB, source: data, publish_on_failure: true}
   over-time: {mem: 16GB}
-  digest: {template: quota, config: /app/job/digest.yml}
+  # `SLACK_SEARCH_TOKEN`: Ryan's user token on the CoreWeave Usage Bot app (`search:read`; a bot token can't search), for
+  # the digest's backlinks (`backlinks` in job/digest.yml); this step's alone
+  digest: {template: quota, config: /app/job/digest.yml, secrets: {SLACK_SEARCH_TOKEN: cw-s3-slack-search-token}}
   # cw's own GCS buckets (the CoreWeave buckets and R2 bill elsewhere); compute: every Batch job `$DISKY_LABELS` selects
   gcp-cost: {buckets: [oa-cw-s3-usage-data, oa-cw-s3-usage-scratch]}
   # each run's report by job; `billing`: the billing export, whose lines (a day late) each report of the last 7 days gets

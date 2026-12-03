@@ -54,6 +54,9 @@ quota_marks: arrow-chip
 params: qs,pp,lp
 # one reply under the OP, as its sender, with the plot as two image blocks (the chart, then the diff map), edited each run; false: none (Ryan, #81), and a recorded one is deleted
 split_reply: false
+# a line under the quota alert and each daily reply per public message elsewhere that links to or forwards it, found with
+# one search a run under the user token `SLACK_SEARCH_TOKEN` (the digest step's secret, `profiles/cw.yml`) (Ryan, 2026-12-03)
+backlinks: true
 primary: marin-us-east-02a
 # a reply's headline (the sender name + arrow): the primary's size, or every bucket's when true
 total_headline: true
