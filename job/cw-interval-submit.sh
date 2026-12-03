@@ -12,6 +12,10 @@
 #                                               # generation carrying churn; then verify, `interval-store current -s <new>`
 #   TASKS=8 job/cw-interval-submit.sh verify -s A,B,…  # … split over 8 Batch tasks (each its share of the scans)
 #   DRY=1 job/cw-interval-submit.sh build       # print the body only
+#   STORE=gs://<scratch>/races/<arm> SEED_GEN=<gen> SEED_RUNS=1 INTERVAL_STORE_GEN=<gen> MACHINE=n2-highmem-8 MEM=40GB \
+#     DISK_TYPE=local-ssd DISK_GB=375 job/cw-interval-submit.sh add -j 2
+#                                               # a race of `add`'s compaction: <gen> as it stood (base + runs) copied to a
+#                                               # scratch store, compacted there (that store's CURRENT moves, the live one's never)
 #
 # Same image, SA and R2 secrets as the scan job (cw-batch-submit.sh); R2 through `job/r2-profile.sh`. Never
 # over a generation: `build` refuses an existing one. Standard (not spot) VM: a build has no resume.
@@ -31,14 +35,16 @@ GEN=${INTERVAL_STORE_GEN:-2026-10-14cw}
 MACHINE=${MACHINE:-n2-highmem-16}
 MEM=${MEM:-100GB}
 DISK_GB=${DISK_GB:-1000}
+DISK_TYPE=${DISK_TYPE:-pd-ssd}  # `local-ssd` as the scan's interval step stages (DISK_GB a multiple of 375)
 JOB_ID=${JOB_ID:-cw-iv-$CMD-$(date -u +%Y%m%d-%H%M%S)}
 STORE=${STORE:-}
 SEED_GEN=${SEED_GEN:-}
+SEED_RUNS=${SEED_RUNS:-}  # with SEED_GEN: its runs and manifests too (`iv-seed.py -r`)
 TASKS=${TASKS:-1}
 
 TO_GEN=${TO_GEN:-}
 
-export PROJECT SA IMAGE R2_BUCKET GEN MACHINE MEM DISK_GB CMD STORE SEED_GEN TASKS TO_GEN
+export PROJECT SA IMAGE R2_BUCKET GEN MACHINE MEM DISK_GB DISK_TYPE CMD STORE SEED_GEN SEED_RUNS TASKS TO_GEN
 body=$(python3 - "$@" <<'EOF'
 import json, os, shlex, sys
 extra = " ".join(shlex.quote(a) for a in sys.argv[1:])
@@ -54,8 +60,9 @@ elif CMD == "backfill-churn":  # GEN's source and CURRENT.json stay as they are
 else:
     run = (f"dt-cloud interval-store {CMD} -g {GEN} -L 'cw-l2/{{id}}/index/{{gen}}/path-index.parquet'"
            f' -s "$R2_ARCHIVE" -o {out} -w /stage/iv -M {os.environ["MEM"]} -p "$(nproc)" {extra}\n')
-if SEED:  # a store at the base's scans, which `add` re-appends from: the generation's base files, server-side
-    run = f'python job/iv-seed.py "$R2_ARCHIVE" {out} {shlex.quote(SEED)}\n' + run
+if SEED:  # a store at the base's scans, which `add` re-appends from: the generation's base files (+ runs: SEED_RUNS)
+    seed_runs = " -r" if os.environ["SEED_RUNS"] else ""
+    run = f'python job/iv-seed.py{seed_runs} "$R2_ARCHIVE" {out} {shlex.quote(SEED)}\n' + run
 cmd = (
     "set -euo pipefail\n"
     ". job/r2-profile.sh\n"
@@ -90,7 +97,7 @@ print(json.dumps({
         "instances": [{"policy": {
             "machineType": os.environ["MACHINE"], "provisioningModel": "STANDARD",
             "bootDisk": {"type": "pd-balanced", "sizeGb": "50"},
-            "disks": [{"newDisk": {"type": "pd-ssd", "sizeGb": os.environ["DISK_GB"]}, "deviceName": "stage"}],
+            "disks": [{"newDisk": {"type": os.environ["DISK_TYPE"], "sizeGb": os.environ["DISK_GB"]}, "deviceName": "stage"}],
         }}],
         "serviceAccount": {"email": os.environ["SA"]},
     },
