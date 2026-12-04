@@ -14,6 +14,9 @@
 #   NF=0 ./job/cw-batch-submit.sh         # the one-VM driver (job/cw-run.sh)
 #   IMAGE=…@sha256:D DT_SCAN_IMAGE=…@sha256:D ./job/cw-batch-submit.sh  # a candidate image, head AND tasks (a scan
 #                                         # before it is promoted: `IMAGE` alone moves only the head)
+#   SNAP_ID=<scan> GEN=<its gen> ONLY=interval-store ./job/cw-batch-submit.sh  # those steps of that scan again
+#                                         # (`scan head --only`, specs/scan-step-rerun.md phase 1): unrecorded, e.g. a
+#                                         # promote's check of the step it changed; `scan-run rerun` re-runs a failed one, recorded
 #
 # Prereq (one-time): the CAIOS S3 keypair in Secret Manager, readable by the SA.
 #   printf %s "$KEY_ID" | gcloud secrets create cw-s3-access-key-id --data-file=-
@@ -24,7 +27,7 @@ set -euo pipefail
 # byte-identical regardless of the caller's shell (the IaC in infra/gcp
 # generates the Cloud Scheduler body from `PIN=1 DRY=1`). Must precede the
 # ${VAR:-default} knobs below; the python vars() honors PIN too.
-if [ -n "${PIN:-}" ]; then unset IMAGE MACHINE MEMORY_MIB DATA_BUCKET SWEEP_BUCKET; fi
+if [ -n "${PIN:-}" ]; then unset IMAGE MACHINE MEMORY_MIB DATA_BUCKET SWEEP_BUCKET ONLY; fi
 
 PROJECT=oa-internal-450019
 # A head only orchestrates, so it stays beside the image; the one-VM driver (`NF=0`) mounts the data bucket, so it runs beside that.
@@ -168,7 +171,10 @@ t = j["taskGroups"][0]["taskSpec"]
 c = t["runnables"][0]["container"]
 if os.environ["NF"] == "scan":
     c["entrypoint"] = "dt-cloud"
-    c["commands"] = ["scan", "head", os.environ["PROFILE"]]
+    only = [s for s in os.environ.get("ONLY", "").split(",") if s]
+    if only and not os.environ.get("SNAP_ID"):
+        sys.exit("ONLY re-runs steps of a scan: name it (SNAP_ID, GEN)")
+    c["commands"] = ["scan", "head", *(a for s in only for a in ("--only", s)), os.environ["PROFILE"]]
 else:
     c["entrypoint"] = "bash"
     c["commands"] = ["job/nf/cw-head.sh"]
