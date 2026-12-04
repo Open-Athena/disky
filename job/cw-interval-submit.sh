@@ -20,14 +20,18 @@
 #     DISK_TYPE=local-ssd DISK_GB=375 job/cw-interval-submit.sh add -J /app/job/interval-compact.json
 #                                               # a rehearsal of the scan step's compaction job: `add -J` submits it on
 #                                               # this job's image (`INTERVAL_STORE_IMAGE`) against the scratch R2 prefix
+#   IMAGE=<image> INTERVAL_STORE_GEN=<gen> ROUNDS=3 MACHINE=n2-highmem-8 MEM=40GB DISK_TYPE=local-ssd DISK_GB=375 \
+#     job/cw-interval-submit.sh mirror           # a race of the store's read alone (what `add` mirrors of <gen>), ROUNDS
+#                                               # times into fresh dirs; the same driver on any image (`interval-store
+#                                               # mirror`'s body), so two images side by side compare the copy path only
 #
 # Same image, SA and R2 secrets as the scan job (cw-batch-submit.sh); R2 through `job/r2-profile.sh`. Never
 # over a generation: `build` refuses an existing one. Standard (not spot) VM: a build has no resume.
 set -euo pipefail
 
-if [ $# -eq 0 ]; then echo "usage: $0 build|add|verify|backfill-churn [args…]" >&2; exit 2; fi
+if [ $# -eq 0 ]; then echo "usage: $0 build|add|verify|backfill-churn|mirror [args…]" >&2; exit 2; fi
 CMD=$1; shift
-case $CMD in build|add|verify|backfill-churn) ;; *) echo "$0: build, add, verify or backfill-churn, not $CMD" >&2; exit 2 ;; esac
+case $CMD in build|add|verify|backfill-churn|mirror) ;; *) echo "$0: build, add, verify, backfill-churn or mirror, not $CMD" >&2; exit 2 ;; esac
 if [ "$CMD" = backfill-churn ] && [ -z "${TO_GEN:-}" ]; then echo "$0 backfill-churn: set TO_GEN (the new generation)" >&2; exit 2; fi
 
 PROJECT=oa-internal-450019
@@ -45,10 +49,11 @@ STORE=${STORE:-}
 SEED_GEN=${SEED_GEN:-}
 SEED_RUNS=${SEED_RUNS:-}  # with SEED_GEN: its runs and manifests too (`iv-seed.py -r`)
 TASKS=${TASKS:-1}
+ROUNDS=${ROUNDS:-3}  # mirror: reads, each into a fresh dir
 
 TO_GEN=${TO_GEN:-}
 
-export PROJECT SA IMAGE R2_BUCKET GEN MACHINE MEM DISK_GB DISK_TYPE CMD STORE SEED_GEN SEED_RUNS TASKS TO_GEN
+export PROJECT SA IMAGE R2_BUCKET GEN MACHINE MEM DISK_GB DISK_TYPE CMD STORE SEED_GEN SEED_RUNS TASKS TO_GEN ROUNDS
 body=$(python3 - "$@" <<'EOF'
 import json, os, shlex, sys
 extra = " ".join(shlex.quote(a) for a in sys.argv[1:])
@@ -58,6 +63,11 @@ out = shlex.quote(STORE) if STORE else '"$R2_ARCHIVE"'
 if CMD == "verify":  # every case's lines + summary land in /stage/verify (and the generation's verify/ on R2); the summary is printed
     # each task its share of the sampled scans (`-i` defaults to $BATCH_TASK_INDEX); each scan's marker lands in the generation's verify/
     run = f'dt-cloud interval-store verify -b "$R2_ARCHIVE" -g {GEN} -n {os.environ["TASKS"]} -T /stage/tmp -o /stage {extra}\n'
+elif CMD == "mirror":  # reads only: nothing is written to the store
+    read = ("python -c 'import sys; from pathlib import Path; from dt_cloud import interval_compact as ic, interval_local as il, static_local as sl; "
+            "from dt_cloud.blobstore import Store; s = Store(sys.argv[1]); g = ic.resolve_gen(s, sys.argv[2]); p = f\"{il.PREFIX}/{g}\"; "
+            "print(sl.read_gen(s, None, p, Path(sys.argv[3]) / \"store\" / p, il.reads, label=f\"mirror {g}: read\")[0])'")
+    run = "".join(f"{read} {out} {GEN} /stage/m{i} && rm -rf /stage/m{i}\n" for i in range(1, int(os.environ["ROUNDS"]) + 1))
 elif CMD == "backfill-churn":  # GEN's source and CURRENT.json stay as they are
     run = (f'dt-cloud interval-store backfill-churn -g {GEN} -O {shlex.quote(os.environ["TO_GEN"])} -o {out} -w /stage/iv'
            f' -M {os.environ["MEM"]} -p "$(nproc)" {extra}\n')
