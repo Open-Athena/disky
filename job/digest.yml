@@ -52,7 +52,8 @@ units: TB
 primary: open-athena
 # `path: ""`: the site serves the org at its root, not `/open-athena`. The quotas are the org's allowances (the billing
 # page; `HF_ALLOWANCES` in site/src/stores/hf.tsx), each over its storage class (`meta.json` `class_bytes`): public (1)
-# and private (5); unbilled git files (6) count toward neither; the headline is the total. Each is a schedule (`changes`:
+# and private (5), each pool marked 🌎 / 🔒 before the org's name in the OP (`icon`); unbilled git files (6) count
+# toward neither; the headline is the total. Each is a schedule (`changes`:
 # every reply and the plot measure a scan against the value then in force; a change within `quota_notice_days` is named
 # in the replies and raises the alert when the pool would be over it), from the page's grant and add-on dates (read
 # 2026-12-05; `privateGrant` / `publicGrant`), each `known` from its grant (or from when it was first seen):
@@ -69,6 +70,7 @@ buckets:
         name: 253 TB public
         short: 253T public
         classes: [1]
+        icon: ":earth_americas:"
         changes:
           - {at: 2026-12-05, bytes: 251.9 TB, name: 252 TB public, short: 252T public, why: seen on the billing page, known: 2026-12-05}
           - {at: 2027-09-07, bytes: 6.9 TB, name: 6.9 TB public, short: 6.9T public, why: the 245 TB add-on ends, known: "2026-09-02T14:43Z"}
@@ -76,6 +78,7 @@ buckets:
         name: 5.1 TB private
         short: 5.1T private
         classes: [5]
+        icon: ":lock:"
         changes:
           - {at: "2026-12-04T13:35Z", bytes: 100.1 TB, name: 100 TB private, short: 100T private, why: HF's 100 TB grant, known: "2026-12-04T13:35Z"}
           - {at: 2027-02-10, bytes: 0.1 TB, name: 0.1 TB private, short: 0.1T private, why: the HF grant ends, known: "2026-12-04T13:35Z"}
