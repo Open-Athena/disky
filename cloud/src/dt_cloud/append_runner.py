@@ -1932,6 +1932,33 @@ def r2_publish(bucket: str, root: str, manifest: str, *, served: tuple[str, ...]
 # ── The chain ──────────────────────────────────────────────────────────────
 
 
+def record_job_env(p: Any, name: str, spec: dict, environ: Mapping[str, str], log: Callable[[str], None] = err) -> dict:
+    """`spec` (a merge or compaction job, named `name`, of profile `p`) with what its run's record on `/scans` needs
+    (`maint_runs`): its job facts (`DT_JOB_NAME`, `DT_JOB_REGION`, `DT_JOB_MACHINE`, `DT_JOB_SPOT`, `DT_JOB_IMAGE`), and
+    when the profile names the D1 token's secret (`record_secrets`) and `environ` has `$D1_DB_ID` and
+    `$CLOUDFLARE_ACCOUNT_ID`, those (with `$SCAN_RUNS_PROFILE`, for the cost) and the token from Secret Manager. Without
+    them the job runs unrecorded (it says so in its log)."""
+    from .maint_runs import FACT_ENV, PASS_ENV
+
+    env = spec["taskGroups"][0]["taskSpec"].setdefault("environment", {})
+    v = env.setdefault("variables", {})
+    inst = spec["allocationPolicy"]["instances"][0]["policy"]
+    image = spec["taskGroups"][0]["taskSpec"]["runnables"][0]["container"]["imageUri"].rsplit("/", 1)[-1]
+    facts = {"job_name": name, "region": p.region, "machine": inst["machineType"],
+             "spot": "1" if inst["provisioningModel"] == "SPOT" else "0", "image": image}
+    v.update({FACT_ENV[k]: x for k, x in facts.items() if x})
+    secrets = dict(getattr(p, "record_secrets", None) or {})
+    missing = [k for k in ("D1_DB_ID", "CLOUDFLARE_ACCOUNT_ID") if not (environ.get(k) or "").strip()]
+    if secrets and not missing:
+        v.update({k: environ[k].strip() for k in PASS_ENV if (environ.get(k) or "").strip()})
+        env.setdefault("secretVariables", {}).update({k: f"projects/{p.project}/secrets/{x}/versions/latest" for k, x in sorted(secrets.items())})
+    else:
+        # said here, where it's decided: the job only logs that it isn't recorded (c001's 16 h compaction never reached /scans)
+        log(f"{name}: not recorded on /scans: " + (f"no {', '.join('$' + k for k in missing)} in the submitter's environment"
+                                                   if secrets else "the profile names no `record_secrets`"))
+    return spec
+
+
 @dataclass(kw_only=True)
 class Runner:
     """A store's append chain over injectable effects (tests pass fakes): `exists(key)` / `count(prefix, suffix)` /
@@ -2193,30 +2220,8 @@ class Runner:
         return read_from_arg(self.p)
 
     def record_env(self, name: str, spec: dict) -> dict:
-        """`spec` (a merge or compaction job, named `name`) with what its run's record on `/scans` needs (`maint_runs`):
-        its job facts (`DT_JOB_NAME`, `DT_JOB_REGION`, `DT_JOB_MACHINE`, `DT_JOB_SPOT`, `DT_JOB_IMAGE`), and when the
-        profile names the D1 token's secret (`record_secrets`) and this process has `$D1_DB_ID` and
-        `$CLOUDFLARE_ACCOUNT_ID`, those (with `$SCAN_RUNS_PROFILE`, for the cost) and the token from Secret Manager.
-        Without them the job runs unrecorded (it says so in its log)."""
-        from .maint_runs import FACT_ENV, PASS_ENV
-
-        env = spec["taskGroups"][0]["taskSpec"].setdefault("environment", {})
-        v = env.setdefault("variables", {})
-        inst = spec["allocationPolicy"]["instances"][0]["policy"]
-        image = spec["taskGroups"][0]["taskSpec"]["runnables"][0]["container"]["imageUri"].rsplit("/", 1)[-1]
-        facts = {"job_name": name, "region": self.p.region, "machine": inst["machineType"],
-                 "spot": "1" if inst["provisioningModel"] == "SPOT" else "0", "image": image}
-        v.update({FACT_ENV[k]: x for k, x in facts.items() if x})
-        secrets = dict(getattr(self.p, "record_secrets", None) or {})
-        missing = [k for k in ("D1_DB_ID", "CLOUDFLARE_ACCOUNT_ID") if not (self.environ.get(k) or "").strip()]
-        if secrets and not missing:
-            v.update({k: self.environ[k].strip() for k in PASS_ENV if (self.environ.get(k) or "").strip()})
-            env.setdefault("secretVariables", {}).update({k: f"projects/{self.p.project}/secrets/{x}/versions/latest" for k, x in sorted(secrets.items())})
-        else:
-            # said here, where it's decided: the job only logs that it isn't recorded (c001's 16 h compaction never reached /scans)
-            self.log(f"{name}: not recorded on /scans: " + (f"no {', '.join('$' + k for k in missing)} in the submitter's environment"
-                                                            if secrets else "the profile names no `record_secrets`"))
-        return spec
+        """`record_job_env` with this run's profile, environment and log."""
+        return record_job_env(self.p, name, spec, self.environ, self.log)
 
     def compact_jobs(self, scan: str) -> list[tuple[str, dict]]:
         """The compaction's Batch jobs, in order: `compact` (one task: `run_compaction`, GCS, then R2 when the job can hold
@@ -2987,7 +2992,8 @@ def compact_generation(store, c: Compactor, gen: str, mount: Path, work: Path, *
     the new generation, then its pointer last); then (`c.prune`) the predecessors past the grace leave the data bucket.
     `read_from` `gcs`: the generation is read in place from `mount` (`<mount>/<prefix>/<gen>/`, the bucket's mount);
     `r2`: what the fold reads (`c.keep`) is mirrored from the R2 copy (`source`, default `R2Source()`) first, refused
-    when it lacks any of it (`read_tree`). Idempotent: a rerun after a compaction finds the successor, which isn't due.
+    when it lacks any of it (`read_tree`); `store`: mirrored from `store` itself (a store no job mounts: the one-machine
+    path's, `interval_compact_job`). Idempotent: a rerun after a compaction finds the successor, which isn't due.
     `promote` off: a candidate (`compact_store`), nothing pruned; `promote_gen` points at it later. Returns `{gen, why,
     compact, predecessors}`.
 
@@ -3009,9 +3015,10 @@ def compact_generation(store, c: Compactor, gen: str, mount: Path, work: Path, *
     rec.start(scans[-1], prefix)
     try:
         with phase(rec, "read") as ph:
-            if read_from == "r2":
+            if read_from in ("r2", "store"):
                 gen_dir = work / "read" / prefix
-                reads = read_tree(source or R2Source(), prefix, gen_dir, keep=c.keep, want=store.listing(prefix), label=f"compact {gen}: read", log=log)
+                src = store if read_from == "store" else source or R2Source()
+                reads = read_tree(src, prefix, gen_dir, keep=c.keep, want=store.listing(prefix), label=f"compact {gen}: read", log=log)
             else:
                 gen_dir = Path(mount) / prefix
                 reads = in_place({k: n for k, n in store.listing(prefix).items() if c.keep(k[len(prefix) + 1:])}, f"{store.root} (mount)",
@@ -3141,8 +3148,12 @@ class R2Source:
 def read_tree(src, prefix: str, dst: Path, *, keep: Callable[[str], bool] = lambda rel: True, want: dict[str, int] | None = None,
               workers: int = 8, label: str = "read", log: Callable[[str], None] = err) -> dict:
     """`prefix`'s files (those `keep(rel)` takes) from `src` (a `blobstore.Store` or `R2Source`) into `dst` (`dst/<rel>`;
-    a file already there with the same size is kept). `want`: the data bucket's listing of the same keys: refused
-    (`SystemExit`) when `src` lacks one of them or holds it with another size. Returns `{source, files, bytes, s}`."""
+    a file already there with the same size is kept): a `Store`'s through `blobstore.fetch` (a URL's in ranged slices),
+    an `R2Source`'s `workers` files at a time (boto3's own multipart download each). `want`: the data bucket's listing of
+    the same keys: refused (`SystemExit`) when `src` lacks one of them or holds it with another size. Returns `{source,
+    files, bytes, s}`."""
+    from .blobstore import Store, fetch
+
     t0 = monotonic()
     have = src.listing(prefix)
     rel = lambda k: k[len(prefix.rstrip("/")) + 1:]  # noqa: E731
@@ -3152,8 +3163,11 @@ def read_tree(src, prefix: str, dst: Path, *, keep: Callable[[str], bool] = lamb
             raise SystemExit(f"{label}: {src.root} lacks {len(bad)} of the data bucket's files under {prefix}/ (e.g. {bad[0]}): "
                              "it holds the readers' files only; read from gcs")
     todo = [(k, dst / rel(k)) for k, n in sorted(have.items()) if keep(rel(k)) and not ((dst / rel(k)).is_file() and (dst / rel(k)).stat().st_size == n)]
-    with ThreadPoolExecutor(workers) as ex:
-        list(ex.map(lambda kd: src.get(*kd), todo))
+    if isinstance(src, Store):
+        fetch(src, prefix.rstrip("/"), {rel(k): have[k] for k, _ in todo}, dst, label=label, log=log)
+    else:
+        with ThreadPoolExecutor(workers) as ex:
+            list(ex.map(lambda kd: src.get(*kd), todo))
     doc: dict[str, Any] = {"source": src.root, "files": sum(1 for k in have if keep(rel(k))), "bytes": sum(n for k, n in have.items() if keep(rel(k))),
            "fetched": sum(have[k] for k, _ in todo), "s": round(monotonic() - t0, 1)}
     log(f"{label}: {doc['files']} files, {doc['bytes'] / 2**30:.3f} GiB from {doc['source']} ({doc['fetched'] / 2**30:.3f} GiB fetched) in {doc['s']}s")
