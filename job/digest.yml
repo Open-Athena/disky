@@ -50,16 +50,33 @@ provisional: false
 # HF bills in decimal TB (the billing page: 15.72 TB of the 253 TB allowance), so the digest speaks TB, not TiB
 units: TB
 primary: open-athena
-# `path: ""`: the site serves the org at its root, not `/open-athena`. The quotas are the org's allowances (billing
-# page, 2026-12-05; `HF_ALLOWANCES` in site/src/stores/hf.tsx), each over its storage class (`meta.json`
-# `class_bytes`): public (1) 251.9 TB (a 245 TB contract add-on, until 2027-09-07) and private (5) 100.1 TB (a 100 TB
-# grant from HF, 2026-12-04 to 2027-02-10; 5.1 TB before it). Unbilled git files (6) count toward neither; the headline
-# is the total
+# `path: ""`: the site serves the org at its root, not `/open-athena`. The quotas are the org's allowances (the billing
+# page; `HF_ALLOWANCES` in site/src/stores/hf.tsx), each over its storage class (`meta.json` `class_bytes`): public (1)
+# and private (5); unbilled git files (6) count toward neither; the headline is the total. Each is a schedule (`changes`:
+# every reply and the plot measure a scan against the value then in force; a change within `quota_notice_days` is named
+# in the replies and raises the alert when the pool would be over it), from the page's grant and add-on dates (read
+# 2026-12-05; `privateGrant` / `publicGrant`), each `known` from its grant (or from when it was first seen):
+# - private: 5.1 TB (incl. a 5 TB add-on, 2026-10-14) until HF's 100 TB grant (2026-12-04 13:35Z), to 2027-02-10, then
+#   the page's limit without it (100.1 − 100 TB)
+# - public: 253 TB (2026-10-14) until 251.9 TB, first seen 2026-12-05 (when it changed is unknown); the 245 TB contract
+#   add-on ends 2027-09-07, leaving 6.9 TB
 buckets:
   open-athena:
     label: open-athena
     path: ""
     quota:
-      - {bytes: 251.9 TB, name: 252 TB public, short: 252T public, classes: [1]}
-      - {bytes: 100.1 TB, name: 100 TB private, short: 100T private, classes: [5]}
+      - bytes: 253 TB
+        name: 253 TB public
+        short: 253T public
+        classes: [1]
+        changes:
+          - {at: 2026-12-05, bytes: 251.9 TB, name: 252 TB public, short: 252T public, why: seen on the billing page, known: 2026-12-05}
+          - {at: 2027-09-07, bytes: 6.9 TB, name: 6.9 TB public, short: 6.9T public, why: the 245 TB add-on ends, known: "2026-09-02T14:43Z"}
+      - bytes: 5.1 TB
+        name: 5.1 TB private
+        short: 5.1T private
+        classes: [5]
+        changes:
+          - {at: "2026-12-04T13:35Z", bytes: 100.1 TB, name: 100 TB private, short: 100T private, why: HF's 100 TB grant, known: "2026-12-04T13:35Z"}
+          - {at: 2027-02-10, bytes: 0.1 TB, name: 0.1 TB private, short: 0.1T private, why: the HF grant ends, known: "2026-12-04T13:35Z"}
 prices: {}
