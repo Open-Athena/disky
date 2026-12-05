@@ -2,14 +2,15 @@
 // one bucket, listed daily by the scan's `list` step (`disk-tree bulk-list hf://open-athena`).
 import type { ExternalLink, Store } from '../stores'
 
-/** The org's storage allowances, as declared values: the Hub has no API for them. Source: the org's billing page
- *  (huggingface.co/organizations/open-athena/settings/billing), read 2026-10-14 — public storage 15.7 TB used of
- *  253 TB (incl. a 245 TB contract add-on), private 0.02 TB of 5.1 TB (incl. a 5 TB add-on), egress 5.12 TB of
- *  30 TB this month. Update them here when the contract changes. Bytes are decimal (TB = 10¹²), as the page shows. */
+/** The org's storage allowances, as declared values: no Hub API serves them (the billing page renders them for a
+ *  signed-in admin; a token sees the logged-out page). Source: the org's billing page
+ *  (huggingface.co/organizations/open-athena/settings/billing), read 2026-12-05: public storage 97.3 TB used of
+ *  251.9 TB (incl. a 245 TB contract add-on, until 2027-09-07), private 80.8 TB of 100.1 TB (incl. a 100 TB grant
+ *  from HF, 2026-12-04 to 2027-02-10; 5.1 TB before it). The page no longer states an egress allowance. Update them
+ *  here and in `job/digest.yml` when the contract changes. Bytes are decimal (TB = 10¹²), as the page shows. */
 export const HF_ALLOWANCES = {
-  publicStorage: 253e12,
-  privateStorage: 5.1e12,
-  egressPerMonth: 30e12,
+  publicStorage: 251.9e12,
+  privateStorage: 100.1e12,
 } as const
 
 const HUB = 'https://huggingface.co'
@@ -61,8 +62,8 @@ const store: Store = {
         Plain git files (READMEs, small JSON) are listed at their size but aren’t billed.
       </p>
       <p>
-        The org’s allowances (billing page, as of 2026-10-14): public storage {TB(HF_ALLOWANCES.publicStorage)},
-        private storage {TB(HF_ALLOWANCES.privateStorage)}, egress {TB(HF_ALLOWANCES.egressPerMonth)} a month.
+        The org’s allowances (billing page, as of 2026-12-05): public storage {TB(HF_ALLOWANCES.publicStorage)},
+        private storage {TB(HF_ALLOWANCES.privateStorage)} (a 100 TB grant from Hugging Face, until 2027-02-10).
       </p>
     </>
   ),
@@ -81,11 +82,11 @@ const store: Store = {
   externalLink: hubLink,
   allowances: {
     rows: [
-      { label: 'Public storage', bytes: HF_ALLOWANCES.publicStorage, name: '253 TB', classes: [1] },
-      { label: 'Private storage', bytes: HF_ALLOWANCES.privateStorage, name: '5.1 TB', classes: [5] },
+      { label: 'Public storage', bytes: HF_ALLOWANCES.publicStorage, name: '252 TB', classes: [1] },
+      { label: 'Private storage', bytes: HF_ALLOWANCES.privateStorage, name: '100 TB', classes: [5] },
     ],
-    source: { label: 'billing page', href: `${HUB}/organizations/open-athena/settings/billing`, asof: '2026-10-14' },
-    note: <>Plain git files (READMEs, small JSON) count toward neither. Egress (downloads) has a separate {TB(HF_ALLOWANCES.egressPerMonth)} a month, which listings can’t measure.</>,
+    source: { label: 'billing page', href: `${HUB}/organizations/open-athena/settings/billing`, asof: '2026-12-05' },
+    note: <>Plain git files (READMEs, small JSON) count toward neither. Private storage’s 100 TB grant runs until 2027-02-10.</>,
   },
   objectsNote: 'A repo file’s time is its last commit; an old version’s is when it was pushed; a Storage Bucket file’s is its upload.',
   wall: {

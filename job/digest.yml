@@ -51,13 +51,15 @@ provisional: false
 units: TB
 primary: open-athena
 # `path: ""`: the site serves the org at its root, not `/open-athena`. The quotas are the org's allowances (billing
-# page, 2026-10-14; `HF_ALLOWANCES` in site/src/stores/hf.tsx), each over its storage class (`meta.json`
-# `class_bytes`): public (1) and private (5). Unbilled git files (6) count toward neither; the headline is the total
+# page, 2026-12-05; `HF_ALLOWANCES` in site/src/stores/hf.tsx), each over its storage class (`meta.json`
+# `class_bytes`): public (1) 251.9 TB (a 245 TB contract add-on, until 2027-09-07) and private (5) 100.1 TB (a 100 TB
+# grant from HF, 2026-12-04 to 2027-02-10; 5.1 TB before it). Unbilled git files (6) count toward neither; the headline
+# is the total
 buckets:
   open-athena:
     label: open-athena
     path: ""
     quota:
-      - {bytes: 253 TB, name: 253 TB public, short: 253T public, classes: [1]}
-      - {bytes: 5.1 TB, name: 5.1 TB private, short: 5.1T private, classes: [5]}
+      - {bytes: 251.9 TB, name: 252 TB public, short: 252T public, classes: [1]}
+      - {bytes: 100.1 TB, name: 100 TB private, short: 100T private, classes: [5]}
 prices: {}
