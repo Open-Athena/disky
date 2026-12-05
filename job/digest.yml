@@ -43,6 +43,9 @@ alert_pct: null
 alert_days: 3
 # a pool's rate and `≈Nd to full` show only while it fills within this many days (the default)
 runway_text_days: 60
+# a scheduled quota change (a quota's `changes`) this many days out or nearer is named in the replies and the OP, and raises
+# the alert when a pool would be full under it (the default)
+quota_notice_days: 30
 # each pool's mark, in config order: a white arrow on a square (`:pool-chip-N-D:`, `dt-cloud emoji build -k pool`). Its color is the
 # runway, free ÷ the fastest net fill since any scan of the last 7 days (`digest_quota._growth`); its arrow that fill as a
 # share of what the pool holds. A pool filling within 60 days adds `, +N Ti/d over W, ≈Nd to full`, W the span that fill was
