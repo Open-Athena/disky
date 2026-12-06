@@ -33,7 +33,10 @@ KIND=catchup; [ -n "$MERGE" ] && KIND=merge
 JOB_ID=${JOB_ID:-cw-sn-$KIND-$(date -u +%Y%m%d-%H%M%S)}
 
 NO_MERGE=${NO_MERGE:-}
-export PROJECT SA IMAGE MACHINE SCAN NO_MERGE MERGE
+# its end goes to the scan job's Batch events (`batch-events serve`, `batch_events.COORDINATOR`): a failure alerts.
+# Nothing waits on it (the scan's step submits it and moves on), so nothing else would see one (12-05: seven, unseen)
+STATIC_PROFILE=$(dirname "$0")/static-names.json
+export PROJECT SA IMAGE MACHINE SCAN NO_MERGE MERGE STATIC_PROFILE
 body=$(python3 <<'EOF'
 import json, os, shlex
 cmd = (
@@ -65,8 +68,10 @@ print(json.dumps({
                                   "bootDisk": {"type": "pd-balanced", "sizeGb": "100"}}}],
         "serviceAccount": {"email": os.environ["SA"]},
     },
-    "labels": {"app": "disky", "deployment": "cw", "component": "static-names"},
+    "labels": {"app": "disky", "deployment": "cw", "component": "static-names", "stage": "coordinator", "events": "alert"},
     "logsPolicy": {"destination": "CLOUD_LOGGING"},
+    "notifications": [{"pubsubTopic": json.load(open(os.environ["STATIC_PROFILE"]))["events_topic"],
+                       "message": {"type": "JOB_STATE_CHANGED"}}],
 }, indent=1))
 EOF
 )
