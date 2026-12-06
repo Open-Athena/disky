@@ -161,7 +161,9 @@ ready = [job, site_dispatch, secrets, *shared_ready, *isolation_ready]
 # recording it (cancelled from /scans, a lost VM) is marked failed and the run thread in #cw-admin converged as it
 # happens, not at the next scan. Runs as the job account, with the scan profile's D1 and the head's CF + Slack secrets
 # (the site token by name, `nominal.site_token_secret`); the scan spec (below, `notify`) names the topic. Re-pointed at
-# `:latest` on each promote (job/build.json `repoint`).
+# `:latest` on each promote (job/build.json `repoint`). The site's plan-sweep runs, undos and purges publish there too
+# (`BATCH_EVENTS_TOPIC` in site/wrangler.toml): their end reads `/api/plan-sweep/jobs` on one of `SITE_ORIGINS` with
+# `SITE_TOKEN` (the job grant), the service's own, never a token or host the job names (`batch_events.site_refresh`).
 scan_env = yaml.safe_load((job_dir / "profiles" / "cw.yml").read_text())["env"]
 events = BatchEvents(
     "cw-scan-events",
@@ -171,8 +173,9 @@ events = BatchEvents(
     command=["dt-cloud", "batch-events", "serve"],
     run_as=job.email_literal,
     account_id="cw-scan-events-push",
-    env={k: scan_env[k] for k in ("SCAN_RUNS_PROFILE", "D1_DB_ID", "CLOUDFLARE_ACCOUNT_ID")},
-    secret_env={"CLOUDFLARE_API_TOKEN": "cw-s3-cf-pages-token", "SLACK_BOT_TOKEN": "cw-s3-slack-bot-token"},
+    env={**{k: scan_env[k] for k in ("SCAN_RUNS_PROFILE", "D1_DB_ID", "CLOUDFLARE_ACCOUNT_ID")},
+         "SITE_ORIGINS": "https://cw.oa.dev,https://dev.cw.oa.dev"},
+    secret_env={"CLOUDFLARE_API_TOKEN": "cw-s3-cf-pages-token", "SLACK_BOT_TOKEN": "cw-s3-slack-bot-token", "SITE_TOKEN": "cw-s3-job-grant"},
     opts=pulumi.ResourceOptions(depends_on=ready),
 )
 pulumi.export("scan_events_topic", events.topic_path)
