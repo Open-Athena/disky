@@ -118,6 +118,9 @@ CW_SECRETS = [
     "cw-s3-r2-secret-access-key",
     "cw-s3-r2-endpoint",
     "cw-s3-slack-search-token",
+    # a CoreWeave API token holding Observability Viewer only: the `quota-check` step's `COREWEAVE_API_TOKEN`
+    # (`cwobject_quota_info`, each zone's quota as CoreWeave states it; #113)
+    "cw-s3-coreweave-api-token",
 ]
 secrets = Secrets(
     "cw-secrets",
