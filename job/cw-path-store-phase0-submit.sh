@@ -61,6 +61,7 @@ cat > "$spec" <<EOF
 EOF
 
 if [ -n "${DRY:-}" ]; then cat "$spec"; rm -f "$spec"; exit 0; fi
-DISKY_LABELS=${DISKY_LABELS:-app=disky,deployment=cw} dt-cloud batch submit -c analysis -p "$PROJECT" -L "$REGION" "$JOB_ID" "$spec" >&2
+# `-w`: a one-shot someone runs by hand and reads the end of (its log), not a pipeline step: nothing alerts on it
+DISKY_LABELS=${DISKY_LABELS:-app=disky,deployment=cw} dt-cloud batch submit -c analysis -p "$PROJECT" -L "$REGION" -w "$JOB_ID" "$spec" >&2
 rm -f "$spec"
 echo "$JOB_ID"

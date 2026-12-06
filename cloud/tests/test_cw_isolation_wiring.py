@@ -68,6 +68,28 @@ def test_scan_crons_run_the_head_on_cw_profiles(script: str, profile: str, tmp_p
     }
 
 
+def test_a_hand_submitted_head_publishes_to_the_scan_events(tmp_path: Path) -> None:
+    """Nothing waits on a head submitted by hand: its spec carries the scan events' notifications (the cron's get them
+    from infra), so `dt-cloud batch submit` takes it as a scan head that alerts (`batch.unalerted`), detached (no `-w`)."""
+    from dt_cloud.batch import unalerted
+
+    stub = tmp_path / "bin" / "dt-cloud"
+    stub.parent.mkdir()
+    stub.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$@" > "$OUT/args"\nfor a; do last=$a; done\ncp "$last" "$OUT/spec.json"\n')
+    stub.chmod(0o755)
+    run(["bash", str(ROOT / "job/cw-batch-submit.sh")], capture_output=True, text=True, check=True, cwd=ROOT,
+        env={"PATH": f"{stub.parent}:{os.environ['PATH']}", "OUT": str(tmp_path), "JOB_ID": "cw-scan-hand", "TMPDIR": str(tmp_path),
+             "DISKY_LABELS": "app=disky,deployment=cw"})
+    args = (tmp_path / "args").read_text().splitlines()
+    spec = json.loads((tmp_path / "spec.json").read_text())
+    assert (args[:-1], Path(args[-1]).parent, spec["notifications"], unalerted(spec)) == (
+        ["batch", "submit", "-c", "scan", "-p", PROJECT, "-L", "us-central1", "cw-scan-hand"],
+        tmp_path,
+        [{"pubsubTopic": f"projects/{PROJECT}/topics/cw-scan-events", "message": {"type": "JOB_STATE_CHANGED"}}],
+        None,
+    )
+
+
 def test_static_profile_uses_isolated_data_scratch_image_and_publisher() -> None:
     profile = json.loads((ROOT / "job/static-names.json").read_text())
     assert {name: profile[name] for name in ("bucket", "scratch", "image", "r2_secrets", "gen")} == {

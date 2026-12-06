@@ -121,6 +121,7 @@ EOF
 )
 if [ -n "${DRY:-}" ]; then echo "$body"; exit 0; fi
 spec=$(mktemp); echo "$body" > "$spec"
-DISKY_LABELS=${DISKY_LABELS:-app=disky,deployment=cw} dt-cloud batch submit -c recompress -p "$PROJECT" -L "$REGION" "$JOB_ID" "$spec" >&2
+# `-w`: a one-shot someone runs by hand and reads the end of (its log), not a pipeline step: nothing alerts on it
+DISKY_LABELS=${DISKY_LABELS:-app=disky,deployment=cw} dt-cloud batch submit -c recompress -p "$PROJECT" -L "$REGION" -w "$JOB_ID" "$spec" >&2
 rm -f "$spec"
 echo "$JOB_ID"
