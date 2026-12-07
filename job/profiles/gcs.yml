@@ -45,7 +45,7 @@ machines:
   # default disk filled on 2026-10-21 and every step after retire failed; and its DuckDB is tuned for 80 GB (a 32 GB
   # machine was killed mid-verify the same day). Scans appended since the check need neither (specs/scan-cs3.md item 4)
   post: {type: e2-highmem-16, disk: 400}
-steps: [access-ingest, healthcheck, retire, dups, cf-usage, gcp-cost, soft-delete, non-live, store-gc, staged-card, access-requesters, access-jobs, run-cost]
+steps: [access-ingest, healthcheck, retire, dups, cf-usage, gcp-cost, soft-delete, non-live, store-gc, staged-card, access-requesters, access-jobs, egress, run-cost]
 # over-time groups and the generation-file sweep (`index-gc -F`) aren't in the one-VM job yet: each is its own change
 skip: [bucket-check, over-time, index-gc]
 secrets:
@@ -138,6 +138,10 @@ options:
     batch: {image: us-central1-docker.pkg.dev/oa-internal-450019/cloud-run-source-deploy/gcs-access-jobs:latest,
             region: us-central1, cross_region: true, env: {FINELOG_READ_BUDGET_GB: "5"},
             events_topic: projects/oa-internal-450019/topics/gcs-scan-events}
+  # what Marin's VMs send out of Google Cloud, per host and hour (Monitoring's `vm_flow`, free), and the Iris jobs on
+  # each host (`access-jobs`' tables): `egress/{hosts,attributed}/<day>.parquet` (specs/vm-egress.md). The job's
+  # account holds `monitoring.viewer` on the project
+  egress: {projects: [hai-gcp-models]}
   # after each scan, the per-scan files the interval store + static index hold (specs/lean-scans.md §2) and the raw
   # listing shards (`layer1`, once the store's `generation` matches them), retired for real since the hand-run retires
   # of 2026-10-18/19; the interval-store append writes each scan's verify marker (a row-for-row check), and a scan
