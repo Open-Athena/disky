@@ -132,10 +132,12 @@ options:
   access-requesters: {mem: 48GB, threads: 8, hourly: 3, attribute: true}
   # which Iris tasks ran on which VMs each hour, from Marin's Finelog: `job/finelog/`'s image (Marin's own client,
   # pinned there) as its own Batch job, in us-central1 beside Finelog's us-central2 bucket; its writes to the data
-  # bucket (us-east1) are a few MB a day. Finelog reads are capped at 5 GB a run (a day: ~0.2 GB)
+  # bucket (us-east1) are a few MB a day. Finelog reads are capped at 5 GB a run (a day: ~0.2 GB). Nothing waits on
+  # the job: it publishes its end to the scan events, whose service alerts in #gcs-admin on a failure
   access-jobs:
     batch: {image: us-central1-docker.pkg.dev/oa-internal-450019/cloud-run-source-deploy/gcs-access-jobs:latest,
-            region: us-central1, cross_region: true, env: {FINELOG_READ_BUDGET_GB: "5"}}
+            region: us-central1, cross_region: true, env: {FINELOG_READ_BUDGET_GB: "5"},
+            events_topic: projects/oa-internal-450019/topics/gcs-scan-events}
   # after each scan, the per-scan files the interval store + static index hold (specs/lean-scans.md §2) and the raw
   # listing shards (`layer1`, once the store's `generation` matches them), retired for real since the hand-run retires
   # of 2026-10-18/19; the interval-store append writes each scan's verify marker (a row-for-row check), and a scan
