@@ -121,6 +121,30 @@ browse = JobAccount(
     adopt=adopt,
     existing=True,
 )
+# Cloud Build's account for `job/build.sh` (`job/build.json` `cloudbuild.service_account`), in place of the project's
+# default compute account: it reads the uploaded context under the scratch bucket's `builds/` (`staging_dir`), pulls the
+# cache image and pushes the build to the two repositories (`repository` + `mirrors`), and writes its logs
+# (`CLOUD_LOGGING_ONLY`). Promote and re-point run as whoever runs `build.sh`, not as this account.
+builder = JobAccount(
+    "gcs-usage-builder",
+    project=project,
+    account_id="gcs-usage-builder",
+    display_name="gcs image builder",
+    description="Builds gcs's scan image from the scratch bucket's builds/ and pushes it to gcs's two image repositories",
+    roles=["roles/logging.logWriter"],
+    acts_as_self=False,
+    adopt=adopt,
+)
+# The primary repository is the project's Cloud Run source-deploy repository, which other packages share; Artifact
+# Registry grants are per repository, so this one reaches them too.
+gcp.artifactregistry.RepositoryIamMember(
+    "gcs-usage-builder-run-images-writer",
+    project=project,
+    location=region,
+    repository="cloud-run-source-deploy",
+    role="roles/artifactregistry.writer",
+    member=builder.member,
+)
 
 secrets = Secrets(
     "gcs-secrets",
@@ -279,7 +303,7 @@ if alert_channels:
 # ingest them hourly as they land instead of in the daily scan; the scan's `index` reads `access/agg` as it stands.
 # It runs in the data bucket's region (us-east1), whose writes (~35 GiB a day of `access/agg`) would otherwise cross
 # regions, and pulls the job image from that region's copy (`east_images`), which `job/build.sh` pushes beside `:latest`.
-east_images = DeploymentImages("gcs", project=project, region="us-east1", adopt=adopt)
+east_images = DeploymentImages("gcs", project=project, region="us-east1", writers=[builder.member], adopt=adopt)
 pulumi.export("image_us_east1", east_images.image)
 access_ingest = BatchCron(
     "gcs-access-ingest-hourly",
@@ -388,6 +412,18 @@ scratch = gcp.storage.Bucket(
     ],
 )
 grant_bucket(f"{SCRATCH_BUCKET}-job", bucket=scratch.name, role="roles/storage.objectAdmin", member=job.member, member_email=job.email_literal, adopt=adopt)
+# The builder reads only the build contexts `job/build.sh` uploads (`staging_dir`), which the 7-day rule deletes.
+gcp.storage.BucketIAMMember(
+    f"{SCRATCH_BUCKET}-builder-reader",
+    bucket=scratch.name,
+    role="roles/storage.objectViewer",
+    member=builder.member,
+    condition={
+        "title": "build-contexts",
+        "description": "Only the build contexts under builds/",
+        "expression": f'resource.name.startsWith("projects/_/buckets/{SCRATCH_BUCKET}/objects/builds/")',
+    },
+)
 
 # What can't be regenerated (D1 exports taken before a destructive migration, a
 # `scan retire -b` target): soft delete kept (7 days), public access off. The job
