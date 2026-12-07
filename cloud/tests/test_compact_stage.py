@@ -110,7 +110,8 @@ def test_compact_jobs_run_long_on_standard_vms():
 
 def test_compact_jobs_publish_their_ends_when_the_profile_names_a_topic():
     """#82 (2): with `events_topic`, the compaction's jobs name it in `notifications`, the last (the pointer's) labelled
-    `events: catch-up`, and carry the run's profile for the catch-up; a candidate's (`-N`) and a topicless profile's don't."""
+    `events: catch-up`, and carry the run's profile for the catch-up; a candidate's (`-N`) only alerts (it publishes no
+    pointer, so nothing to catch up); a topicless profile's publish nothing."""
     topic = "projects/p/topics/d-scan-events"
 
     def ends(r):
@@ -121,7 +122,7 @@ def test_compact_jobs_publish_their_ends_when_the_profile_names_a_topic():
     r.profile_ref = "/app/job/interval-store.json"
     assert ends(r) == [("compact", "catch-up", [{"pubsubTopic": topic, "message": {"type": "JOB_STATE_CHANGED"}}], "/app/job/interval-store.json")]
     r.candidate = True
-    assert ends(r) == [("compact", None, None, None)]
+    assert ends(r) == [("compact", "alert", [{"pubsubTopic": topic, "message": {"type": "JOB_STATE_CHANGED"}}], "/app/job/interval-store.json")]
     assert ends(IvFake(["2026-08-03"], compact_level=1).runner(merge_wait=None)) == [("compact", None, None, None)]
 
 
@@ -158,7 +159,8 @@ def test_static_compact_jobs_split_by_account():
 
 def test_static_compact_jobs_publish_their_ends_when_the_profile_names_a_topic():
     """With `events_topic`, every static-names compaction job names it in `notifications`, labelled `events: alert` (a
-    failure alerts; nothing follows a success); a candidate's and a topicless profile's don't."""
+    failure alerts; nothing follows a success), a candidate's too (cw's 12-04 candidate fold failed its R2 copy unseen);
+    a topicless profile's don't."""
     topic = "projects/p/topics/d-scan-events"
 
     def ends(r):
@@ -170,7 +172,7 @@ def test_static_compact_jobs_publish_their_ends_when_the_profile_names_a_topic()
     note = [{"pubsubTopic": topic, "message": {"type": "JOB_STATE_CHANGED"}}]
     assert ends(r) == [("compact", "alert", note), ("compact-r2", "alert", note)]
     r.candidate = True
-    assert ends(r) == [("compact", None, None), ("compact-r2", None, None)]
+    assert ends(r) == [("compact", "alert", note), ("compact-r2", "alert", note)]
 
 
 def test_a_candidate_runners_compact_jobs_pass_n():
@@ -421,6 +423,18 @@ def test_promote_checks_r2_for_what_the_appends_copied(tmp_path, monkeypatch):
     base = [k for k in keys if k.startswith(f"{gp}/") and not k.startswith((f"{gp}/manifests/", f"{gp}/deltas/", f"{gp}/verify/"))]
     assert sorted(o.key for o in ar.r2_wanted("b", store, gp, ("served/",), ("verify/",))) == sorted(
         [*base, f"{gp}/{newest}", *(k for k in keys if k.startswith(f"{run}served/"))])
+
+
+def test_the_static_promote_checks_r2_for_its_runs_served_files_only(monkeypatch):
+    """`static_merge promote -r` asks R2 for each run's `R2_SERVED` files, what `r2_publish` copies: a run merged into a
+    candidate while it caught up keeps its census and drill state on GCS alone (cw's c005, 12-06: 5 such files refused
+    the promote, `static-names/<gen>/deltas/<run>/anchors/census-end.parquet` first)."""
+    from dt_cloud import static_merge as sm
+
+    got: dict[str, object] = {}
+    monkeypatch.setattr(ar, "promote_gen", lambda store, prefix, gen, **kw: (got.update(gen=gen, **kw), {"gen": gen})[1])
+    res = CliRunner().invoke(sm.cli, ["promote", "-r", "-b", "data", "g.c001"], catch_exceptions=False)
+    assert (res.exit_code, got) == (0, {"gen": "g.c001", "r2_bucket": "data", "served": sn.R2_SERVED})
 
 
 def test_a_promoting_compaction_refuses_a_candidate(tmp_path):
