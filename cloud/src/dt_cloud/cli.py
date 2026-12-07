@@ -2998,11 +2998,13 @@ def access_attribute_cmd(data_bucket: str | None, root: str | None, skip_unchang
 @option("-r", "--root", default=None, help="Output root (default `gs://$DATA_BUCKET/access/jobs`): `<root>/<day>/{workers,tasks}.parquet`")
 @option("-s", "--secret", "secret_items", multiple=True, help="VAR=SECRET (a Secret Manager secret in the project) into the job (repeatable)")
 @option("-S", "--no-spot", is_flag=True, help="A standard VM, not spot")
+@option("-t", "--events-topic", help="The deployment's Batch events topic (projects/<p>/topics/<t>): the job publishes its end there, labelled `events: alert`, so its failure alerts")
 @option("-X", "--cross-region", is_flag=True, help="Allow the root's bucket outside the job's region")
 @argument("days", nargs=-1, required=True)
 def access_jobs_cmd(service_account: str | None, data_bucket: str | None, env_items: tuple[str, ...], image: str,
                     region: str | None, machine: str | None, dry_run: bool, project: str | None, root: str | None,
-                    secret_items: tuple[str, ...], no_spot: bool, cross_region: bool, days: tuple[str, ...]) -> None:
+                    secret_items: tuple[str, ...], no_spot: bool, events_topic: str | None, cross_region: bool,
+                    days: tuple[str, ...]) -> None:
     """Submit the deployment's job-table image (`access_jobs.py`) as its own Batch job for those of DAYS (YYYY-MM-DD)
     not yet written: each day's hourly workers (internal address) and tasks, the VM → job leg of attributing requests
     (`specs/access-job-attribution.md`). Not waited on; none missing, no job. Exit 3 when a day other than the newest is
@@ -3023,7 +3025,7 @@ def access_jobs_cmd(service_account: str | None, data_bucket: str | None, env_it
         raise SystemExit(f"access jobs: need {', '.join(missing)}")
     out = submit(root, days, image=image, service_account=service_account or "", region=region or "", project=project or "",
                  machine=machine or MACHINE, spot=not no_spot, env=pairs(env_items, "-e"), secrets=pairs(secret_items, "-s"),
-                 cross_region=cross_region, dry_run=dry_run)
+                 cross_region=cross_region, events_topic=events_topic, dry_run=dry_run)
     print(json.dumps(out, indent=2 if dry_run else None))
     if out["overdue"]:
         err(f"access jobs: {', '.join(out['overdue'])} still missing (an earlier job failed or left them uncovered)")
@@ -3073,6 +3075,59 @@ def access_readers(by: str, data_bucket: str | None, from_: str | None, as_json:
     for r in [*out["rows"], {**{c: "" for c in cols[1:]}, cols[0]: "total", **out["total"]}]:
         print("  ".join(f"{str(r[c])[:60]:{n}}" for c, n in zip(cols, w)) + f"  {r['a_per_day'] / 1e6:8.2f}  {r['b_per_day'] / 1e6:8.1f}  {r['usd_per_day']:7.0f}")
 
+
+@main.group()
+def egress() -> None:
+    """The bytes VMs send out of the cloud, per host and hour, and the jobs that sent them (`egress.py`, specs/vm-egress.md)."""
+
+
+def _egress_root(root: str | None, data_bucket: str | None, cmd: str, sub: str = "egress") -> str:
+    if root:
+        return root
+    if not data_bucket:
+        raise SystemExit(f"egress {cmd}: -r or -d/$DATA_BUCKET")
+    return f"gs://{data_bucket}/{sub}"
+
+
+@egress.command("hosts")
+@option("-d", "--data-bucket", envvar="DATA_BUCKET", default=None, help="The data bucket; default $DATA_BUCKET")
+@option("-p", "--project", "projects", multiple=True, required=True, help="A project whose VMs' egress to read (repeatable)")
+@option("-r", "--root", default=None, help="The egress store's root (default `gs://$DATA_BUCKET/egress`)")
+@option("-s", "--skip-written", is_flag=True, help="Leave a day already written")
+@argument("days", nargs=-1, required=True)
+def egress_hosts_cmd(data_bucket: str | None, projects: tuple[str, ...], root: str | None, skip_written: bool, days: tuple[str, ...]) -> None:
+    """Each of DAYS' (YYYY-MM-DD) egress to external addresses per instance, hour and remote country, from Monitoring's
+    `vm_flow` in each `-p` project, every instance named from its `uptime` series, into `<root>/hosts/<day>.parquet`.
+    A day that ended less than `egress.LAG` ago isn't read (`incomplete`); a read still short after retries exits 1.
+    One JSON line per day (`status`: written | exists | incomplete)."""
+    import datetime as dt
+
+    from .egress import hosts_day
+
+    root = _egress_root(root, data_bucket, "hosts")
+    for d in days:
+        print(json.dumps(hosts_day(root, dt.date.fromisoformat(d), projects, skip_written=skip_written)), flush=True)
+
+
+@egress.command("attribute")
+@option("-d", "--data-bucket", envvar="DATA_BUCKET", default=None, help="The data bucket; default $DATA_BUCKET")
+@option("-j", "--jobs", "jobs_root", default=None, help="The job tables' root (`access jobs`; default `gs://$DATA_BUCKET/access/jobs`)")
+@option("-r", "--root", default=None, help="The egress store's root (default `gs://$DATA_BUCKET/egress`)")
+@option("-s", "--skip-unchanged", is_flag=True, help="Leave a day already attributed from the same inputs")
+@argument("days", nargs=-1, required=True)
+def egress_attribute_cmd(data_bucket: str | None, jobs_root: str | None, root: str | None, skip_unchanged: bool, days: tuple[str, ...]) -> None:
+    """Attribute each of DAYS' (YYYY-MM-DD) hosts (`egress hosts`) to the jobs on them: host → that hour's workers →
+    their tasks, split by samples (the job tables, `access jobs`), into `<root>/attributed/<day>.parquet`, bytes
+    conserved. A day without job tables yet is written `no-roster`, and redone (`-s`) once they land. One JSON line
+    per day (`status`: written | unchanged | no-hosts, and each `via`'s share of the bytes)."""
+    import datetime as dt
+
+    from .egress import attribute_day
+
+    root = _egress_root(root, data_bucket, "attribute")
+    jobs_root = jobs_root or _egress_root(None, data_bucket, "attribute", "access/jobs")
+    for d in days:
+        print(json.dumps(attribute_day(root, jobs_root, dt.date.fromisoformat(d), skip_unchanged=skip_unchanged)), flush=True)
 
 
 @main.group()
@@ -3243,11 +3298,21 @@ def job_submit_reviewed(
     submit: bool,
     source: str,
 ) -> None:
-    """Explicit XML dispatch; callers must stop any overlapping old executor."""
+    """Explicit XML dispatch; callers must stop any overlapping old executor. Nothing waits on the job: it publishes its
+    end to the events topic its template's job did (the site's sweep jobs name `BATCH_EVENTS_TOPIC`), labelled `events:
+    alert`. Its env is the template's, so a template naming `SITE_REFRESH` (the site's sweep jobs, beside that topic)
+    has its end read through that route (`batch_events.site_refresh`: the run reflected, its result posted to the plan's
+    thread); one without, `batch_events.catch_all` alerts on its failure. A template naming no topic submits with a note
+    (`batch.unalerted`)."""
+    from .append_runner import ALERT
     from .batch import submit_job
+    from .interval_append import with_events
     from .sweep_job import reviewed_job_spec
 
-    spec = reviewed_job_spec(json.loads(template.read_text()), source, plan, out, image, workers, max_rate, for_real, buckets, after_run, bucket_workers=bucket_workers, exclude_runs=exclude_runs, pacing=pacing, min_soft_delete_days=min_soft_delete_days)
+    described = json.loads(template.read_text())
+    spec = reviewed_job_spec(described, source, plan, out, image, workers, max_rate, for_real, buckets, after_run, bucket_workers=bucket_workers, exclude_runs=exclude_runs, pacing=pacing, min_soft_delete_days=min_soft_delete_days)
+    if topic := next((n.get("pubsubTopic") for n in described.get("notifications") or [] if n.get("pubsubTopic")), None):
+        spec = with_events(spec, topic, ALERT, None)
     if not re.fullmatch(r"gcs-sweep-(real|dry)-\d{8}-\d{6}z", name):
         raise UsageError("job name must use the site's gcs-sweep-(real|dry)-YYYYMMDD-HHMMSSz format")
     expected = f"gs://{spec['taskGroups'][0]['taskSpec']['environment']['variables']['DATA_BUCKET']}/sweep/runs/{name}"

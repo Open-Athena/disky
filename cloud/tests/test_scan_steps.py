@@ -827,6 +827,7 @@ def test_soft_steps_classification():
         "quota-check": "side checks",
         "access-requesters": "side",
         "access-jobs": "side converges",
+        "egress": "side converges",
         "vm-pack": "side converges",
         "run-cost": "side",
     }
@@ -2085,6 +2086,29 @@ def test_access_jobs_submits_the_deployments_image_for_the_days_before_the_scan(
     assert none.sh_impl.calls == []
 
 
+def test_egress_reads_and_attributes_the_days_before_the_scan(tmp_path, env):
+    """`egress` (listed in `steps`): `dt-cloud egress hosts -s` from each of `projects`, then `egress attribute -s`
+    against the job tables `access-jobs` writes, both under the data store, for the `days` (default 2) UTC days before
+    the scan's; a profile naming no project is refused; REPROC: nothing run."""
+    c = ctx(tmp_path, env, steps=["egress"], options={**NL_OPTS, "egress": {"projects": ["p1", "p2"]}})
+    S.egress(c, None)
+    assert c.sh_impl.calls == [
+        "dt-cloud egress hosts -s -r <tmp>/data/egress -p p1 -p p2 2026-10-14 2026-10-15",
+        "dt-cloud egress attribute -s -r <tmp>/data/egress -j <tmp>/data/access/jobs 2026-10-14 2026-10-15",
+    ]
+    c = ctx(tmp_path, env, steps=["egress"], options={**NL_OPTS, "egress": {"projects": ["p1"], "days": 1}})
+    S.egress(c, None)
+    assert c.sh_impl.calls == [
+        "dt-cloud egress hosts -s -r <tmp>/data/egress -p p1 2026-10-15",
+        "dt-cloud egress attribute -s -r <tmp>/data/egress -j <tmp>/data/access/jobs 2026-10-15",
+    ]
+    bare = ctx(tmp_path, env, options=NL_OPTS).profile  # not enabling it: a profile that does is refused at parse
+    assert S.STEPS["egress"].requires(bare) == [f"store {bare.store}: egress: options.egress.projects names no project to read"]
+    none = ctx(tmp_path, {**env, "REPROC": "1"}, steps=["egress"], options={**NL_OPTS, "egress": {"projects": ["p1"]}})
+    S.egress(none, None)
+    assert none.sh_impl.calls == []
+
+
 def test_soft_delete_failure_fails_its_phase_not_the_run(tmp_path, env):
     c = ctx(tmp_path, env, steps=["soft-delete"], sources=["gs://g1"], runner=Runner(tmp_path, fail=("dt-cloud soft-delete -b",)))
     c.run = Ends()
@@ -2321,7 +2345,7 @@ def test_vm_pack_batch_profile_check():
         return str(e.value)
     assert [problems(b) for b in ({"machin": "x"}, {"spot": "no", "ssd_gb": True, "env": {"A": 1}}, ["x"])] == [
         "profile: options.vm-pack.batch.machin: unknown key (known: image, service_account, region, project, machine, spot, "
-        "ssd_gb, memory_mib, env, secrets, cross_region)",
+        "ssd_gb, memory_mib, env, secrets, cross_region, events_topic)",
         "profile:\n  options.vm-pack.batch.spot: true or false\n  options.vm-pack.batch.ssd_gb: an integer\n"
         "  options.vm-pack.batch.env: a mapping of strings",
         "profile: options.vm-pack.batch: a mapping",
