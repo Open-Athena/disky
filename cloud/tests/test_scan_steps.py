@@ -824,8 +824,10 @@ def test_soft_steps_classification():
         "cf-usage": "side converges",
         "gcp-cost": "side",
         "soft-delete": "side",
+        "quota-check": "side checks",
         "access-requesters": "side",
         "access-jobs": "side converges",
+        "egress": "side converges",
         "vm-pack": "side converges",
         "run-cost": "side",
     }
@@ -982,6 +984,87 @@ def test_interval_store_not_next_is_passed_over(tmp_path, env, monkeypatch):
     S.interval_store(c, None)
     assert phases == [("begin", "interval-store"), ("end", "interval-store", 3, {
         "warn": True, "msg": "the scan reads per-scan: the store's append passed it over", "note": PASSED_OVER, "timed_out": None, "terminated": None})]
+
+
+def _compact_job_ctx(tmp_path, env, monkeypatch, run_grouped):
+    """The one-machine append (`interval-store add`) with `compact_job`, over an R2 store whose generation is `g`."""
+    from dt_cloud import scan_runs
+
+    monkeypatch.setattr(scan_runs, "run_grouped", run_grouped)
+    c = gcs_ctx(tmp_path, env, monkeypatch, **{"interval-store": {"store": "r2://x", "timeout": "150m",
+                                                                  "compact_job": {"profile": "/app/job/interval-compact.json"}}})
+    c.sh_impl = Runner(tmp_path, stdout={"dt-cloud interval-store current": "g\n"})
+    c.env["JOB_IMAGE"] = "img@sha256:abc"
+    phases = []
+    c.run.begin = lambda name: phases.append(("begin", name))
+    c.run.end = lambda name, rc=0, **kw: phases.append(("end", name, rc, kw))
+    return c, phases
+
+
+def test_interval_store_hands_a_due_compaction_to_a_job(tmp_path, env, monkeypatch):
+    """`compact_job`: the append is `add -J` with the job's profile, this task's image over the profile's; when `add`
+    submitted the generation's compaction (`$DT_COMPACT_OUT`), the phase's note names the job, whose run and outcome are
+    its own (`/scans`, `batch-events`), and the step is done without waiting on it."""
+    from dt_cloud import scan_runs
+
+    doc = {"job": "iv-compact-fix-g-2026-10-16t1200-m001", "region": "us-east1", "gen": "g", "manifest": "manifests/2026-10-16T1200.m001.json",
+           "why": "level 5: two runs at level 4 (deltas/a, deltas/b)", "submitted": True}
+    ran = []
+
+    def run_grouped(cmd, timeout, grace, **kw):
+        ran.append((cmd, timeout, kw["env"]["INTERVAL_STORE_IMAGE"]))
+        Path(kw["env"]["DT_COMPACT_OUT"]).write_text(json.dumps(doc) + "\n")
+        return scan_runs.Ran(0, False, None)
+
+    c, phases = _compact_job_ctx(tmp_path, env, monkeypatch, run_grouped)
+    S.interval_store(c, None)
+    assert ran == [(["dt-cloud", "interval-store", "add", "-L", "listing/{id}/index/{gen}/path-index.parquet", "-s", "r2://x", "-o", "r2://x",
+                     "-w", str(c.work / "interval-store"), "-p", "32", "-J", "/app/job/interval-compact.json"], 9000.0, "img@sha256:abc")]
+    assert phases == [("begin", "interval-store"), ("end", "interval-store", 0, {
+        "warn": True, "msg": "the scan reads per-scan until a later run appends it", "timed_out": None, "terminated": None,
+        "note": "compaction g → c001 submitted: job iv-compact-fix-g-2026-10-16t1200-m001 in us-east1 (level 5: two runs at level 4 "
+                "(deltas/a, deltas/b)); its run and outcome are its own"})]
+
+
+def test_interval_store_compaction_job_not_submitted_is_a_warning(tmp_path, env, monkeypatch):
+    """Exit 7 from `add -J`: the scan is appended and published, but its compaction's job couldn't be submitted. The
+    phase is done (no `publish_on_failure` copy, no failed scan), with a note and a warning naming the error."""
+    from dt_cloud import scan_runs
+
+    doc = {"job": "iv-compact-fix-g-2026-10-16t1200-m001", "region": "us-east1", "gen": "g", "manifest": "manifests/2026-10-16T1200.m001.json",
+           "why": "level 5: two runs at level 4 (deltas/a, deltas/b)", "submitted": False, "error": "SubmitFailed: 503 past 300 s"}
+
+    def not_submitted(cmd, timeout, grace, **kw):
+        Path(kw["env"]["DT_COMPACT_OUT"]).write_text(json.dumps(doc) + "\n")
+        return scan_runs.Ran(7, False, None)
+
+    c, phases = _compact_job_ctx(tmp_path, env, monkeypatch, not_submitted)
+    alerts = []
+    c.run.alert = lambda level, message, links=(): alerts.append((level, message))
+    S.interval_store(c, None)
+    note = ("compaction g → c001 due, job iv-compact-fix-g-2026-10-16t1200-m001 not submitted (SubmitFailed: 503 past 300 s); the scan is "
+            "appended, the next due append submits it")
+    assert (phases, alerts, c.sh_impl.calls) == ([("begin", "interval-store"), ("end", "interval-store", 0, {"note": note})],
+                                                 [("warn", f"interval store: {note}")], ["dt-cloud interval-store current -o r2://x"])
+
+
+def test_interval_store_compaction_job_defers_the_append(tmp_path, env, monkeypatch):
+    """Exit 6 from `add -J`: a live compaction job holds the generation (its holder in `$DT_BUSY_OUT`), nothing was
+    appended. Deferred, not failed: the next run's append catches the scan up on the successor."""
+    from dt_cloud import scan_runs
+
+    rec = {"lease": "compaction", "holder": "iv-compact-fix-g-x", "since": "2026-12-03T20:31:06+00:00", "gen": "g", "to": "g.c001",
+           "region": "us-east1", "project": "p"}
+
+    def compacting(cmd, timeout, grace, **kw):
+        Path(kw["env"]["DT_BUSY_OUT"]).write_text(json.dumps(rec) + "\n")
+        return scan_runs.Ran(6, False, None)
+
+    c, phases = _compact_job_ctx(tmp_path, env, monkeypatch, compacting)
+    S.interval_store(c, None)
+    assert phases == [("begin", "interval-store"), ("end", "interval-store", 0, {
+        "note": "deferred: generation g is being compacted by iv-compact-fix-g-x (since 2026-12-03T20:31:06+00:00); the next run's append, "
+                "after it publishes, catches this scan up"})]
 
 
 @pytest.mark.parametrize(("rc", "opts", "published"), [
@@ -2003,6 +2086,29 @@ def test_access_jobs_submits_the_deployments_image_for_the_days_before_the_scan(
     assert none.sh_impl.calls == []
 
 
+def test_egress_reads_and_attributes_the_days_before_the_scan(tmp_path, env):
+    """`egress` (listed in `steps`): `dt-cloud egress hosts -s` from each of `projects`, then `egress attribute -s`
+    against the job tables `access-jobs` writes, both under the data store, for the `days` (default 2) UTC days before
+    the scan's; a profile naming no project is refused; REPROC: nothing run."""
+    c = ctx(tmp_path, env, steps=["egress"], options={**NL_OPTS, "egress": {"projects": ["p1", "p2"]}})
+    S.egress(c, None)
+    assert c.sh_impl.calls == [
+        "dt-cloud egress hosts -s -r <tmp>/data/egress -p p1 -p p2 2026-10-14 2026-10-15",
+        "dt-cloud egress attribute -s -r <tmp>/data/egress -j <tmp>/data/access/jobs 2026-10-14 2026-10-15",
+    ]
+    c = ctx(tmp_path, env, steps=["egress"], options={**NL_OPTS, "egress": {"projects": ["p1"], "days": 1}})
+    S.egress(c, None)
+    assert c.sh_impl.calls == [
+        "dt-cloud egress hosts -s -r <tmp>/data/egress -p p1 2026-10-15",
+        "dt-cloud egress attribute -s -r <tmp>/data/egress -j <tmp>/data/access/jobs 2026-10-15",
+    ]
+    bare = ctx(tmp_path, env, options=NL_OPTS).profile  # not enabling it: a profile that does is refused at parse
+    assert S.STEPS["egress"].requires(bare) == [f"store {bare.store}: egress: options.egress.projects names no project to read"]
+    none = ctx(tmp_path, {**env, "REPROC": "1"}, steps=["egress"], options={**NL_OPTS, "egress": {"projects": ["p1"]}})
+    S.egress(none, None)
+    assert none.sh_impl.calls == []
+
+
 def test_soft_delete_failure_fails_its_phase_not_the_run(tmp_path, env):
     c = ctx(tmp_path, env, steps=["soft-delete"], sources=["gs://g1"], runner=Runner(tmp_path, fail=("dt-cloud soft-delete -b",)))
     c.run = Ends()
@@ -2239,7 +2345,7 @@ def test_vm_pack_batch_profile_check():
         return str(e.value)
     assert [problems(b) for b in ({"machin": "x"}, {"spot": "no", "ssd_gb": True, "env": {"A": 1}}, ["x"])] == [
         "profile: options.vm-pack.batch.machin: unknown key (known: image, service_account, region, project, machine, spot, "
-        "ssd_gb, memory_mib, env, secrets, cross_region)",
+        "ssd_gb, memory_mib, env, secrets, cross_region, events_topic)",
         "profile:\n  options.vm-pack.batch.spot: true or false\n  options.vm-pack.batch.ssd_gb: an integer\n"
         "  options.vm-pack.batch.env: a mapping of strings",
         "profile: options.vm-pack.batch: a mapping",

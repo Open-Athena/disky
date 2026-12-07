@@ -243,6 +243,19 @@ def check_job_id(job_id: str) -> str:
     return job_id
 
 
+def stable_job_id(raw: str) -> str:
+    """`raw` (e.g. `<component>-<deployment>-<gen>-<manifest>`) as a Batch id: lowercased, each run of other characters a
+    `-`; past 63 characters cut, with 8 hex of the whole of `raw`'s sha256, so two long ids still differ. One id per
+    thing a job makes: a resubmit (a resumed run, a retried step) meets the job already there (409, `exists_ok`)."""
+    import hashlib
+
+    raw = raw.lower()
+    jid = re.sub(r"-+", "-", re.sub(r"[^a-z0-9-]", "-", raw)).strip("-")
+    if len(jid) > 63:
+        jid = f"{jid[:54].rstrip('-')}-{hashlib.sha256(raw.encode()).hexdigest()[:8]}"
+    return check_job_id(jid)
+
+
 def job_id_at(template: str, when: datetime) -> str:
     """`template` as a `strftime` format over `when` in UTC, checked (`check_job_id`): e.g. `scan-%Y%m%d` names one job
     per UTC day, so every attempt to submit that day's job, a retry's or a repeated trigger's, names the same one."""
@@ -270,8 +283,31 @@ def check_local_ssd(spec: Mapping, what: str = "Batch job") -> None:
             raise ValueError(f"{what}: {why}")
 
 
+#: A scan head's `component`: its end reaches `batch-events serve` as a scan's (`batch_events.scan_ended`: its run
+#: reconciled, its thread converged), so its Batch notification alone is how it alerts (`unalerted`).
+SCAN_COMPONENT = "scan"
+
+
+def unalerted(spec: Mapping) -> str | None:
+    """What keeps a job's failure from alerting anyone when nothing waits on its end, else None. Alerting takes both:
+    - a `notifications` entry publishing its `JOB_STATE_CHANGED` to a Pub/Sub topic (`pubsubTopic`): the deployment's
+      events topic, pushed to `dt-cloud batch-events serve` (infra `BatchEvents`), and
+    - an `events` label (`append_runner.EVENTS_LABEL`) of `alert` or `catch-up`, on whose failure `batch_events`
+      alerts (a compaction's own words, else its catch-all, `batch_events.catch_all`).
+    A scan head (component `scan`) needs only the first: `batch_events.scan_ended` records its end."""
+    from .append_runner import ALERT, CATCH_UP, EVENTS_LABEL
+
+    labels = spec.get("labels") or {}
+    missing = []
+    if not any(n.get("pubsubTopic") and (n.get("message") or {}).get("type") == "JOB_STATE_CHANGED" for n in spec.get("notifications") or []):
+        missing.append("Batch notifications (JOB_STATE_CHANGED to the events topic)")
+    if labels.get("component") != SCAN_COMPONENT and labels.get(EVENTS_LABEL) not in (ALERT, CATCH_UP):
+        missing.append(f"an `{EVENTS_LABEL}` label (`{ALERT}` or `{CATCH_UP}`)")
+    return " and ".join(missing) or None
+
+
 def submit_job(spec: dict, job_id: str | None = None, region: str | None = None, project: str | None = None, *,
-               buckets: Sequence[str] = (), cross_region: bool | None = None, exists_ok: bool = False,
+               waited: bool, buckets: Sequence[str] = (), cross_region: bool | None = None, exists_ok: bool = False,
                retry_for: float = 0, sleep: Callable[[float], None] = time.sleep,
                clock: Callable[[], float] = time.monotonic) -> str:
     """POST a Batch job (in `region`, default `$BATCH_REGION`; in `project`, default `gcp_project()`); returns its short
@@ -281,6 +317,10 @@ def submit_job(spec: dict, job_id: str | None = None, region: str | None = None,
     here, before the POST: a spec missing a required cost label on the job or its allocation policy
     (`cost_labels.check_spec`), local SSD its machine can't take (`check_local_ssd`), and a job outside the region of the buckets it mounts or `buckets` names (`check_region`;
     its notes go to stderr) unless `cross_region` (default `$BATCH_CROSS_REGION`) says so.
+
+    `waited`, which every caller states: whether the caller (or the person running it) waits on the job's end, and so
+    fails or alerts itself when the job does. A job nothing waits on (detached) alerts only through its own Batch events
+    (`unalerted`); one that can't is noted on stderr (cw's search coordinator failed seven times unseen, 2026-12-05).
 
     `exists_ok`: a job already named `job_id` (409) counts as submitted, and its name is returned. `retry_for` (seconds;
     needs a `job_id` and `exists_ok`): a 429 or 5xx (`RETRY_STATUS`) or a connection failure is tried again, after
@@ -293,6 +333,8 @@ def submit_job(spec: dict, job_id: str | None = None, region: str | None = None,
         raise ValueError(f"{what}: a retried submit needs a job id and exists_ok: without them, a retry after a lost answer starts a second job")
     check_spec(spec, what)
     check_local_ssd(spec, what)
+    if not waited and unalerted(spec):
+        print(f"note: {what}: detached and alerts no one on failure (pass waited / carry notifications + events)", file=sys.stderr)
     region = batch_region(region)
     if cross_region is None:
         cross_region = env(CROSS_REGION_ENV) == "1"

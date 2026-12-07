@@ -1405,6 +1405,7 @@ def batch_group() -> None:
 @option("-p", "--project", help="GCP project (default: `$GCP_PROJECT` / ADC's)")
 @option("-r", "--retry-for", type=float, default=0, help="Retry a 429, a 5xx or a connection failure with exponential backoff for up to this many seconds, then exit 1 (needs -e)")
 @option("-t", "--time-id", is_flag=True, help="JOB_ID is a strftime template over the current UTC time (e.g. `scan-%Y%m%d`: one job per UTC day)")
+@option("-w", "--waited", is_flag=True, help="The caller (or the person running it) waits on the job's end and reports its failure; without it the job is detached, and must alert through its own Batch events (notifications + an `events` label)")
 @option("-X", "--cross-region", is_flag=True, help="Submit a job that runs outside the region of a bucket it mounts or names (`-b`); also `$BATCH_CROSS_REGION=1`")
 @argument("job_id")
 @argument("spec_file", type=File("r"))
@@ -1416,6 +1417,7 @@ def batch_submit(
     project: str | None,
     retry_for: float,
     time_id: bool,
+    waited: bool,
     cross_region: bool,
     job_id: str,
     spec_file,
@@ -1429,6 +1431,11 @@ def batch_submit(
     the location of a bucket it mounts (gcsfuse volumes) or names (`-b`) is refused (`batch.check_region`: its reads and
     writes there are billed as inter-region transfer) unless `-X`; a bucket whose location can't be read is noted on
     stderr and not checked.
+
+    A job is detached unless `-w` says the caller, or the person running it, waits on its end: a detached job's failure
+    reaches someone only through its own Batch events (`batch.unalerted`: `notifications` publishing `JOB_STATE_CHANGED`
+    to the deployment's events topic, and an `events: alert` label; a scan head, component `scan`, needs only the
+    notifications), and one without them is noted on stderr.
 
     An idempotent submit (a scheduled one): `-t` names the job for its period (`batch.job_id_at`), `-e` counts that job
     already existing as done, and `-r` retries transient failures, which the id makes safe: a retry after an answer lost
@@ -1447,7 +1454,7 @@ def batch_submit(
             raise UsageError(str(e)) from e
     spec = label_batch_spec(json.load(spec_file), component)
     try:
-        print(submit_job(spec, job_id, batch_region(region, "pass -L/--region"), project, buckets=buckets,
+        print(submit_job(spec, job_id, batch_region(region, "pass -L/--region"), project, waited=waited, buckets=buckets,
                          cross_region=cross_region or None, exists_ok=exists_ok, retry_for=retry_for))
     except SubmitFailed as e:
         print(e, file=sys.stderr)
@@ -2991,11 +2998,13 @@ def access_attribute_cmd(data_bucket: str | None, root: str | None, skip_unchang
 @option("-r", "--root", default=None, help="Output root (default `gs://$DATA_BUCKET/access/jobs`): `<root>/<day>/{workers,tasks}.parquet`")
 @option("-s", "--secret", "secret_items", multiple=True, help="VAR=SECRET (a Secret Manager secret in the project) into the job (repeatable)")
 @option("-S", "--no-spot", is_flag=True, help="A standard VM, not spot")
+@option("-t", "--events-topic", help="The deployment's Batch events topic (projects/<p>/topics/<t>): the job publishes its end there, labelled `events: alert`, so its failure alerts")
 @option("-X", "--cross-region", is_flag=True, help="Allow the root's bucket outside the job's region")
 @argument("days", nargs=-1, required=True)
 def access_jobs_cmd(service_account: str | None, data_bucket: str | None, env_items: tuple[str, ...], image: str,
                     region: str | None, machine: str | None, dry_run: bool, project: str | None, root: str | None,
-                    secret_items: tuple[str, ...], no_spot: bool, cross_region: bool, days: tuple[str, ...]) -> None:
+                    secret_items: tuple[str, ...], no_spot: bool, events_topic: str | None, cross_region: bool,
+                    days: tuple[str, ...]) -> None:
     """Submit the deployment's job-table image (`access_jobs.py`) as its own Batch job for those of DAYS (YYYY-MM-DD)
     not yet written: each day's hourly workers (internal address) and tasks, the VM → job leg of attributing requests
     (`specs/access-job-attribution.md`). Not waited on; none missing, no job. Exit 3 when a day other than the newest is
@@ -3016,7 +3025,7 @@ def access_jobs_cmd(service_account: str | None, data_bucket: str | None, env_it
         raise SystemExit(f"access jobs: need {', '.join(missing)}")
     out = submit(root, days, image=image, service_account=service_account or "", region=region or "", project=project or "",
                  machine=machine or MACHINE, spot=not no_spot, env=pairs(env_items, "-e"), secrets=pairs(secret_items, "-s"),
-                 cross_region=cross_region, dry_run=dry_run)
+                 cross_region=cross_region, events_topic=events_topic, dry_run=dry_run)
     print(json.dumps(out, indent=2 if dry_run else None))
     if out["overdue"]:
         err(f"access jobs: {', '.join(out['overdue'])} still missing (an earlier job failed or left them uncovered)")
@@ -3066,6 +3075,59 @@ def access_readers(by: str, data_bucket: str | None, from_: str | None, as_json:
     for r in [*out["rows"], {**{c: "" for c in cols[1:]}, cols[0]: "total", **out["total"]}]:
         print("  ".join(f"{str(r[c])[:60]:{n}}" for c, n in zip(cols, w)) + f"  {r['a_per_day'] / 1e6:8.2f}  {r['b_per_day'] / 1e6:8.1f}  {r['usd_per_day']:7.0f}")
 
+
+@main.group()
+def egress() -> None:
+    """The bytes VMs send out of the cloud, per host and hour, and the jobs that sent them (`egress.py`, specs/vm-egress.md)."""
+
+
+def _egress_root(root: str | None, data_bucket: str | None, cmd: str, sub: str = "egress") -> str:
+    if root:
+        return root
+    if not data_bucket:
+        raise SystemExit(f"egress {cmd}: -r or -d/$DATA_BUCKET")
+    return f"gs://{data_bucket}/{sub}"
+
+
+@egress.command("hosts")
+@option("-d", "--data-bucket", envvar="DATA_BUCKET", default=None, help="The data bucket; default $DATA_BUCKET")
+@option("-p", "--project", "projects", multiple=True, required=True, help="A project whose VMs' egress to read (repeatable)")
+@option("-r", "--root", default=None, help="The egress store's root (default `gs://$DATA_BUCKET/egress`)")
+@option("-s", "--skip-written", is_flag=True, help="Leave a day already written")
+@argument("days", nargs=-1, required=True)
+def egress_hosts_cmd(data_bucket: str | None, projects: tuple[str, ...], root: str | None, skip_written: bool, days: tuple[str, ...]) -> None:
+    """Each of DAYS' (YYYY-MM-DD) egress to external addresses per instance, hour and remote country, from Monitoring's
+    `vm_flow` in each `-p` project, every instance named from its `uptime` series, into `<root>/hosts/<day>.parquet`.
+    A day that ended less than `egress.LAG` ago isn't read (`incomplete`); a read still short after retries exits 1.
+    One JSON line per day (`status`: written | exists | incomplete)."""
+    import datetime as dt
+
+    from .egress import hosts_day
+
+    root = _egress_root(root, data_bucket, "hosts")
+    for d in days:
+        print(json.dumps(hosts_day(root, dt.date.fromisoformat(d), projects, skip_written=skip_written)), flush=True)
+
+
+@egress.command("attribute")
+@option("-d", "--data-bucket", envvar="DATA_BUCKET", default=None, help="The data bucket; default $DATA_BUCKET")
+@option("-j", "--jobs", "jobs_root", default=None, help="The job tables' root (`access jobs`; default `gs://$DATA_BUCKET/access/jobs`)")
+@option("-r", "--root", default=None, help="The egress store's root (default `gs://$DATA_BUCKET/egress`)")
+@option("-s", "--skip-unchanged", is_flag=True, help="Leave a day already attributed from the same inputs")
+@argument("days", nargs=-1, required=True)
+def egress_attribute_cmd(data_bucket: str | None, jobs_root: str | None, root: str | None, skip_unchanged: bool, days: tuple[str, ...]) -> None:
+    """Attribute each of DAYS' (YYYY-MM-DD) hosts (`egress hosts`) to the jobs on them: host → that hour's workers →
+    their tasks, split by samples (the job tables, `access jobs`), into `<root>/attributed/<day>.parquet`, bytes
+    conserved. A day without job tables yet is written `no-roster`, and redone (`-s`) once they land. One JSON line
+    per day (`status`: written | unchanged | no-hosts, and each `via`'s share of the bytes)."""
+    import datetime as dt
+
+    from .egress import attribute_day
+
+    root = _egress_root(root, data_bucket, "attribute")
+    jobs_root = jobs_root or _egress_root(None, data_bucket, "attribute", "access/jobs")
+    for d in days:
+        print(json.dumps(attribute_day(root, jobs_root, dt.date.fromisoformat(d), skip_unchanged=skip_unchanged)), flush=True)
 
 
 @main.group()
@@ -3191,7 +3253,7 @@ def job_submit_listing(
     jobs = []
     for region, rb in by_region.items():
         spec = listing_job_spec(date, rb, machine=machine, procs=procs, threads=threads, region=region, legacy=old)
-        name = submit_job(spec, region=region, cross_region=cross_region or None)
+        name = submit_job(spec, region=region, waited=wait, cross_region=cross_region or None)
         err(f"submitted {name} [{region}]: {len(rb)} bucket task(s) on {machine}")
         print(name)
         jobs.append((name, region))
@@ -3236,11 +3298,21 @@ def job_submit_reviewed(
     submit: bool,
     source: str,
 ) -> None:
-    """Explicit XML dispatch; callers must stop any overlapping old executor."""
+    """Explicit XML dispatch; callers must stop any overlapping old executor. Nothing waits on the job: it publishes its
+    end to the events topic its template's job did (the site's sweep jobs name `BATCH_EVENTS_TOPIC`), labelled `events:
+    alert`. Its env is the template's, so a template naming `SITE_REFRESH` (the site's sweep jobs, beside that topic)
+    has its end read through that route (`batch_events.site_refresh`: the run reflected, its result posted to the plan's
+    thread); one without, `batch_events.catch_all` alerts on its failure. A template naming no topic submits with a note
+    (`batch.unalerted`)."""
+    from .append_runner import ALERT
     from .batch import submit_job
+    from .interval_append import with_events
     from .sweep_job import reviewed_job_spec
 
-    spec = reviewed_job_spec(json.loads(template.read_text()), source, plan, out, image, workers, max_rate, for_real, buckets, after_run, bucket_workers=bucket_workers, exclude_runs=exclude_runs, pacing=pacing, min_soft_delete_days=min_soft_delete_days)
+    described = json.loads(template.read_text())
+    spec = reviewed_job_spec(described, source, plan, out, image, workers, max_rate, for_real, buckets, after_run, bucket_workers=bucket_workers, exclude_runs=exclude_runs, pacing=pacing, min_soft_delete_days=min_soft_delete_days)
+    if topic := next((n.get("pubsubTopic") for n in described.get("notifications") or [] if n.get("pubsubTopic")), None):
+        spec = with_events(spec, topic, ALERT, None)
     if not re.fullmatch(r"gcs-sweep-(real|dry)-\d{8}-\d{6}z", name):
         raise UsageError("job name must use the site's gcs-sweep-(real|dry)-YYYYMMDD-HHMMSSz format")
     expected = f"gs://{spec['taskGroups'][0]['taskSpec']['environment']['variables']['DATA_BUCKET']}/sweep/runs/{name}"
@@ -3250,7 +3322,7 @@ def job_submit_reviewed(
         raise UsageError("job name mode must match --for-real")
     if submit:
         region = spec["allocationPolicy"]["location"]["allowedLocations"][0].removeprefix("regions/")
-        print(submit_job(spec, name, region))
+        print(submit_job(spec, name, region, waited=False))
     else:
         print(json.dumps(spec, indent=2))
 
@@ -3941,6 +4013,34 @@ def digest_relink(
 
 
 
+@main.group("quota")
+def _quota() -> None:
+    """A digest config's quotas against where their providers state them (`quota_check`)."""
+
+
+@_quota.command("check")
+@option("-a", "--at", "at", help="Check the quotas in force at this ISO 8601 time (default now)")
+@option("-C", "--config", "config_path", type=Path, required=True, help="The deployment's digest config (`job/digest.yml`)")
+@option("-j", "--json", "as_json", is_flag=True, help="JSON rows, not the table")
+def _quota_check(at: str | None, config_path: Path, as_json: bool) -> None:
+    """Each quota in the config against its live source (`live: <source>:<key>`; `coreweave` reads
+    `$COREWEAVE_API_TOKEN`): its value in force now (`changes`), the source's, `ok` / `drift` / `missing` /
+    `unreadable` / `no source` (a quota naming none: Hugging Face serves no quota API), and its next scheduled
+    change. Read-only. Exit 1 on a drift or a quota the source no longer states, 3 when a source couldn't be read
+    (and nothing drifted), else 0."""
+    from . import digest as dg
+    from .quota_check import check, exit_code, rows_json, table
+
+    cfg = dg.load_config("quota", config_path)
+    now = dg.utc_at("--at", at) if at else dt.datetime.now(dt.timezone.utc)
+    rows = check(cfg, now)
+    sys.stdout.write(rows_json(rows) if as_json else table(rows, cfg))
+    for r in rows:
+        if r.status in ("drift", "missing", "unreadable"):
+            err(f"quota check: {r.pool} {r.quota}: {r.status}{f' ({r.detail})' if r.detail else ''}")
+    sys.exit(exit_code(rows))
+
+
 @main.group("emoji")
 def _emoji() -> None:
     """disky's emoji vocabulary (`emoji_vocab`, specs/emoji-vocabulary.md): its TS table, the `disky` pack's images,
@@ -4210,7 +4310,7 @@ from .vm_pack import cli as _vm_pack  # noqa: E402
 main.add_command(_vm_pack)
 from .interval_store import cli as _interval_store  # noqa: E402
 from .interval_append import append_cmd as _interval_append, cli as _interval_runs, deferral_cmd as _interval_deferral, merge_cmd as _interval_merge  # noqa: E402
-from .interval_local import add_cmd as _interval_local_add, build_cmd as _interval_local_build, current_cmd as _interval_local_current  # noqa: E402
+from .interval_local import add_cmd as _interval_local_add, build_cmd as _interval_local_build, compact_cmd as _interval_local_compact, current_cmd as _interval_local_current, mirror_cmd as _interval_local_mirror  # noqa: E402
 from .interval_export import export_cmd as _interval_export  # noqa: E402
 from .interval_backfill import backfill_cmd as _interval_backfill  # noqa: E402
 from .interval_churn import backfill_cmd as _interval_backfill_churn  # noqa: E402
@@ -4223,7 +4323,9 @@ from .level_sim import level_sim_cmd as _interval_level_sim  # noqa: E402
 
 _interval_store.add_command(_interval_local_build)
 _interval_store.add_command(_interval_local_add)
+_interval_store.add_command(_interval_local_compact)
 _interval_store.add_command(_interval_local_current)
+_interval_store.add_command(_interval_local_mirror)
 _interval_store.add_command(_interval_export)
 _interval_store.add_command(_interval_backfill)
 _interval_store.add_command(_interval_backfill_churn)

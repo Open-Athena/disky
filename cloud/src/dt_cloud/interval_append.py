@@ -1049,6 +1049,9 @@ class Runner(ar.Runner):
         return self.job("merge", scan, 1, "interval_append", ["carry", "-L", level_arg(self.p.policy.carry_level), *self.read_args(), *duckdb_args(self.p.machine)],
                         r2=self.merge_r2(), long=long)
 
+    def alerting(self, spec: dict) -> dict:
+        return with_events(spec, self.p.events_topic, ar.ALERT, None) if self.p.events_topic else spec
+
     def compact_jobs(self, scan: str) -> list[tuple[str, dict]]:
         r2 = self.merge_r2()
         out = [self.job("compact", scan, 1, "interval_append", ["compact", "-C", str(self.p.policy), *(["-K"] if self.compact_now else []), *self.read_args(),
@@ -1057,9 +1060,10 @@ class Runner(ar.Runner):
                                                               *duckdb_args(self.p.machine_for("compact"))], r2=r2)]
         if not r2:
             out.append(self.job("compact-r2", scan, 1, "interval_append", ["compact-r2", *(["-N"] if self.candidate else [])], r2=True, mount=False))
-        if self.p.events_topic and not self.candidate:
-            # the last job publishes the new generation's pointer: its success is the catch-up's cue
-            out = [(n, with_events(s, self.p.events_topic, ar.CATCH_UP if i == len(out) - 1 else ar.ALERT, self.profile_ref))
+        if self.p.events_topic:
+            # the last job publishes the new generation's pointer: its success is the catch-up's cue. A candidate's publishes
+            # no pointer (its promote, by hand, does): each of its jobs only alerts on a failure
+            out = [(n, with_events(s, self.p.events_topic, ar.CATCH_UP if i == len(out) - 1 and not self.candidate else ar.ALERT, self.profile_ref))
                    for i, (n, s) in enumerate(out)]
         return out
 

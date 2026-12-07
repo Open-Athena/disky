@@ -24,7 +24,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import re
 import shlex
 import shutil
 import subprocess
@@ -257,21 +256,17 @@ COMPONENT = "vm-pack"
 #: What the step's `options.vm-pack.batch` may name, and each one's type (`submit_args` turns it into `submit`'s flags).
 BATCH_KEYS: dict[str, type] = {"image": str, "service_account": str, "region": str, "project": str, "machine": str,
                                "spot": bool, "ssd_gb": int, "memory_mib": int, "env": dict, "secrets": dict,
-                               "cross_region": bool}
+                               "cross_region": bool, "events_topic": str}
 
 
 def job_id(deployment: str, gen: str, manifest: str | None) -> str:
     """`vm-pack-<deployment>-<gen>-<manifest stem>` under Batch's id rule: one job per pack, so a resubmit (a resumed
     run, a retried step) meets the job already there (409: counted as submitted). Past 63 characters it is cut, with 8
-    hex of the whole id's sha256, so two long ids still differ."""
-    from .batch import check_job_id
+    hex of the whole id's sha256, so two long ids still differ (`batch.stable_job_id`)."""
+    from .batch import stable_job_id
 
     stem = manifest.removesuffix(".json") if manifest else "base"
-    raw = f"{COMPONENT}-{deployment}-{gen}-{stem}".lower()
-    jid = re.sub(r"-+", "-", re.sub(r"[^a-z0-9-]", "-", raw)).strip("-")
-    if len(jid) > 63:
-        jid = f"{jid[:54].rstrip('-')}-{hashlib.sha256(raw.encode()).hexdigest()[:8]}"
-    return check_job_id(jid)
+    return stable_job_id(f"{COMPONENT}-{deployment}-{gen}-{stem}")
 
 
 def gcs_bucket(root: str) -> str | None:
@@ -338,12 +333,12 @@ def job_spec(root: str, *, gen: str, image: str, service_account: str, region: s
 def submit(root: str, *, image: str, service_account: str, region: str, project: str, keep: int = 2,
            machine: str = MACHINE, spot: bool = True, ssd_gb: int = SSD_GB, memory_mib: int | None = None,
            env: Mapping[str, str] | None = None, secrets: Mapping[str, str] | None = None, cross_region: bool = False,
-           dry_run: bool = False, environ: Mapping[str, str] | None = None) -> dict:
+           events_topic: str | None = None, dry_run: bool = False, environ: Mapping[str, str] | None = None) -> dict:
     """Submit the job writing `root`'s pack (`job_spec`), unless `vm-pack/CURRENT.json` already names the store's
     current generation and newest manifest (`{…pointer, "skipped": true}`, no job). Through the deployment's job
     backend (`job_backend.resolve`; on Batch, `batch.submit_job`): the cost labels and, for a `gs://` store, its
     bucket's region checked against the job's (unless `cross_region`); a job of that id already there counts as
-    submitted. Not waited on. `dry_run`: the id and spec, nothing submitted."""
+    submitted. Not waited on. `dry_run`: the id and spec, nothing submitted. `events_topic`: the deployment's Batch events topic (`projects/<p>/topics/<t>`), which the job publishes its end to labelled `events: alert` (`interval_append.with_events`; `batch_events.catch_all` alerts on its failure): nothing waits on it, so without one its failure reaches no one (`batch.unalerted`)."""
     store = Store(store_url(root))
     gen, manifest = newest(store)
     if cur := published(store, gen, manifest):
@@ -356,13 +351,18 @@ def submit(root: str, *, image: str, service_account: str, region: str, project:
     spec = job_spec(root, gen=gen, image=image, service_account=service_account, region=region, project=project,
                     keep=keep, machine=machine, spot=spot, ssd_gb=ssd_gb, memory_mib=memory_mib, env=env,
                     secrets=secrets, environ=environ)
+    if events_topic:
+        from .append_runner import ALERT
+        from .interval_append import with_events
+
+        spec = with_events(spec, events_topic, ALERT, None)
     out = {"job": jid, "region": region, "gen": gen, "manifest": manifest or ""}
     if dry_run:
         return {**out, "spec": spec}
     from .job_backend import resolve
 
     bucket = gcs_bucket(root)
-    resolve(region, project).submit(spec, jid, buckets=[bucket] if bucket else [], cross_region=cross_region, exists_ok=True,
+    resolve(region, project).submit(spec, jid, waited=False, buckets=[bucket] if bucket else [], cross_region=cross_region, exists_ok=True,
                                     retry_for=SUBMIT_RETRY_S)
     err(f"vm-pack: job {jid} [{region}] submitted for {gen} / {manifest}")
     return {**out, "submitted": True}
@@ -373,7 +373,7 @@ def submit_args(batch: Mapping[str, object]) -> list[str]:
     if bad := sorted(set(batch) - set(BATCH_KEYS)):
         raise ValueError(f"options.vm-pack.batch: unknown {', '.join(bad)} (known: {', '.join(BATCH_KEYS)})")
     flags = {"image": "-i", "service_account": "-a", "region": "-L", "project": "-P", "machine": "-m", "ssd_gb": "-d",
-             "memory_mib": "-M"}
+             "memory_mib": "-M", "events_topic": "-t"}
     args: list[str] = []
     for k, f in flags.items():
         if batch.get(k) is not None:
@@ -451,10 +451,11 @@ def build_cmd(classes: str | None, fsb: str | None, force: bool, keep: int, root
 @option("-P", "--project", help="The job's GCP project (default `$GCP_PROJECT`, else the credentials')")
 @option("-s", "--secret", "secret_items", multiple=True, help="VAR=SECRET: a Secret Manager secret (a name in the project, or a projects/… path) as VAR in the task's env")
 @option("-S", "--no-spot", is_flag=True, help="A standard VM, not spot")
+@option("-t", "--events-topic", help="The deployment's Batch events topic (projects/<p>/topics/<t>): the job publishes its end there, labelled `events: alert`, so its failure alerts")
 @option("-X", "--cross-region", is_flag=True, help="Submit even when the job's region isn't the store bucket's (pays for the transfer)")
 def submit_cmd(service_account: str | None, ssd_gb: int, env_items: tuple[str, ...], image: str | None, keep: int,
                region: str | None, machine: str, memory_mib: int | None, dry_run: bool, root: str, project: str | None,
-               secret_items: tuple[str, ...], no_spot: bool, cross_region: bool) -> None:
+               secret_items: tuple[str, ...], no_spot: bool, events_topic: str | None, cross_region: bool) -> None:
     """Submit `vm-pack build -o STORE` as a Batch job of its own (specs/vm-mode.md §6.3): a spot n2-highmem-16 by
     default, cost-labelled `component=vm-pack`, one job per generation and manifest (a resubmit meets it: no second
     job). Nothing when `vm-pack/CURRENT.json` already names them. Not waited on. Prints `{job, region, gen, manifest,
@@ -469,7 +470,7 @@ def submit_cmd(service_account: str | None, ssd_gb: int, env_items: tuple[str, .
     doc = submit(root, image=image, service_account=service_account, region=batch_region(region, "pass -L/--region"),
                  project=project or gcp_project(), keep=keep, machine=machine, spot=not no_spot, ssd_gb=ssd_gb,
                  memory_mib=memory_mib, env=pairs(env_items, "-e"), secrets=pairs(secret_items, "-s"),
-                 cross_region=cross_region, dry_run=dry_run)
+                 cross_region=cross_region, events_topic=events_topic, dry_run=dry_run)
     print(json.dumps(doc))
 
 
