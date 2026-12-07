@@ -288,7 +288,9 @@ def test_gcp_stack(monkeypatch: pytest.MonkeyPatch):
         }
         assert (task["computeResource"], task["maxRunDuration"]) == ({"cpuMilli": 2000, "memoryMib": 7000}, "21600s")
         assert task["environment"]["variables"] == {
-            "DISKY_LABELS": "app=disky,deployment=hf", "HF_URI": "hf://open-athena", "R2_BUCKET": "oa-hf-usage-index",
+            "DISKY_LABELS": "app=disky,deployment=hf",
+            "DT_TASK_LOG_VIEW": "projects/oa-internal-450019/locations/global/buckets/hf-task-logs/views/hf",
+            "HF_URI": "hf://open-athena", "R2_BUCKET": "oa-hf-usage-index",
             "WORK_DIR": "/work", "SLACK_CHANNEL": "C0C9G547AP7", "SLACK_ALERT_CHANNEL": "C0C9J9VDPV5",
             "DT_TRIGGER": "schedule",  # the cron's scans are the digest's reply scans
         }
@@ -310,9 +312,9 @@ def test_gcp_stack(monkeypatch: pytest.MonkeyPatch):
         meta_spec = json.loads(base64.b64decode(meta["httpTarget"]["body"]))
         assert meta_spec["taskGroups"][0]["taskSpec"]["runnables"][0]["container"]["commands"] == ["scan", "head", "/app/job/profiles/hf-meta.yml"]
         meta_spec["taskGroups"][0]["taskSpec"]["runnables"][0]["container"]["commands"][2] = "/app/job/profiles/hf.yml"
-        # the scan head's state changes go to the Batch-events topic; the meta head's don't (its runs aren't the thread's)
-        assert spec.pop("notifications") == [{"message": {"type": "JOB_STATE_CHANGED"}, "pubsubTopic": f"projects/{project}/topics/hf-scan-events"}]
+        # both heads' state changes go to the Batch-events topic (`batch-events serve` records a head lost or cancelled)
         assert meta_spec == spec
+        assert spec["notifications"] == [{"message": {"type": "JOB_STATE_CHANGED"}, "pubsubTopic": f"projects/{project}/topics/hf-scan-events"}]
 
     return pulumi.Output.all(g["scan"].job.id, g["scan"].cron.id, g["meta"].job.id, g["images_reader"].id, g["data_admin"].id,
                              g["events"].subscription.id).apply(check)

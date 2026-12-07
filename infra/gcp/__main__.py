@@ -255,6 +255,7 @@ meta = BatchCron(
     submitter=job_dir / "hf-meta-submit.sh",
     sa_email=scheduler.email,
     description="Daily scan of hf.oa.dev's own data + index buckets (job/hf-meta-submit.sh PIN=1 DRY=1 body) -> hf.oa.dev/meta",
+    notify=[events.topic_path],  # a head lost or cancelled is recorded as it happens (`batch-events serve`), as the scan's
     adopt=adopt,
     depends_on=[job, secrets, images_reader, submit_grant, data_admin],
 )
