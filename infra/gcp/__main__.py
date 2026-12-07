@@ -288,6 +288,9 @@ access_ingest = BatchCron(
     schedule="20 * * * *",
     submitter=job_dir / "access-submit.sh",
     sa_email=job.email,
+    # its end to the scan events (the body's `events: alert` label): `batch-events serve` alerts in #gcs-admin on a
+    # failure, beside `scan-run supervise`'s own post (which can't report a VM that died or an image that won't start)
+    notify=[events.topic_path] if events else [],
     adopt=adopt,
     depends_on=[secrets],
 )
@@ -301,6 +304,7 @@ meta = BatchCron(
     schedule="0 12 * * *",
     submitter=job_dir / "meta-submit.sh",
     sa_email=job.email,
+    notify=[events.topic_path] if events else [],  # a scan head: `batch-events serve` records one that ended unrecorded
     adopt=adopt,
     depends_on=[secrets, static_secrets],
 )

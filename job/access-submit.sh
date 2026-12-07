@@ -60,7 +60,11 @@ spec = {
         "location": {"allowedLocations": ["regions/$REGION"]},
         "labels": json.loads('''$(labels)'''),
     },
-    "labels": json.loads('''$(labels)'''),
+    # events=alert (the job's label, not its VMs'): the hourly cron's body publishes its end to the scan events (infra
+    # BatchCron's notify), whose batch-events service alerts on a failure or cancel (catch_all): a VM that dies or an
+    # image that won't start, which scan-run supervise can't report, alerts instead of recurring silently each hour.
+    # (No backticks here: this heredoc is unquoted, so the shell would run them.)
+    "labels": {**json.loads('''$(labels)'''), "events": "alert"},
     "logsPolicy": {"destination": "CLOUD_LOGGING"},
 }
 json.dump(spec, open(sys.argv[1], "w"), indent=2)
