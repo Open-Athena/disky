@@ -112,6 +112,17 @@ cat > "$spec" <<EOF
 EOF
 
 if [ -n "${DRY:-}" ]; then cat "$spec"; rm -f "$spec"; exit 0; fi
+# A hand-submitted head publishes its Batch state changes to the scan events, as the cron's does (infra
+# `BatchSubmitCron(notify=…)` adds them to the cron body, so the DRY spec above stays without them): nothing waits on
+# it, and `batch-events serve` records one that ended without recording it (cancelled, lost). The topic is infra's
+# `BatchEvents("hf-scan-events")`.
+python3 - "$spec" "projects/$PROJECT/topics/hf-scan-events" <<'PY'
+import json, sys
+path, topic = sys.argv[1:]
+j = json.load(open(path))
+j["notifications"] = [{"pubsubTopic": topic, "message": {"type": "JOB_STATE_CHANGED"}}]
+json.dump(j, open(path, "w"), indent=2)
+PY
 # Through dt-cloud, never gcloud's own submit: a spec missing a required cost label is refused (specs/done/cost-labels-required.md).
 dt-cloud batch submit -c scan -p "$PROJECT" -L "$REGION" "$JOB_ID" "$spec" >&2
 rm -f "$spec"
