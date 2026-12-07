@@ -9,6 +9,7 @@ from gcp_jobs import Adopt, DeploymentImages
 def prepare_isolation(
     project: str,
     member: pulumi.Input[str],
+    builder: pulumi.Input[str],
 ) -> list[pulumi.CustomResource]:
     labels = {"app": "disky", "deployment": "cw"}
     buckets = []
@@ -55,6 +56,14 @@ def prepare_isolation(
         )
         buckets.append(bucket)
         resources.extend([bucket, grant, viewer])
+        # The image build's sources (`job/build.json` `cloudbuild.staging_dir`, `builds/source/`): the builder reads them
+        if component == "scratch":
+            resources.append(gcp.storage.BucketIAMMember(
+                "cw-isolation-scratch-builder",
+                bucket=bucket.name,
+                role="roles/storage.objectViewer",
+                member=builder,
+            ))
     # `DeploymentImages`: `:latest` and the newest 10 builds kept, the rest deleted after 14 days. The repo keeps its
     # resource name (moved under the component by alias); the job's read grant stays this stack's own resource.
     images = DeploymentImages(
@@ -64,6 +73,7 @@ def prepare_isolation(
         repository_id="cw-s3-usage",
         logical="cw-isolation-images",
         description="cw deployment images (`scan`; `:latest` is the deployment's)",
+        writers=[builder],
         adopt=Adopt(False),
         aliases=[pulumi.Alias(parent=pulumi.ROOT_STACK_RESOURCE)],
     )

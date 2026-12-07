@@ -71,6 +71,19 @@ job = JobAccount(
     ],
     adopt=adopt,
 )
+# cw's image builds (`job/build.json` `cloudbuild.service_account`): Cloud Build runs as this account, not the project's
+# default compute account. It writes logs; `prepare_isolation` lets it push to the `cw-s3-usage` repository and read
+# the build sources staged under the scratch bucket's `builds/source/`. Nothing else: no data, no secrets, no Batch.
+builder = JobAccount(
+    "cw-s3-builder",
+    project=project,
+    account_id="cw-s3-builder",
+    display_name="cw image builder",
+    description="Builds only cw's scan images from sources staged in its scratch bucket",
+    roles=["roles/logging.logWriter"],
+    acts_as_self=False,
+    adopt=Adopt(False),
+)
 # The billing export's rows (`billing_export`, the billing account's Cloud Billing export): read-only on that one dataset.
 # It holds every project's lines on the billing account; the job's queries select `labels.deployment = cw`.
 gcp.bigquery.DatasetIamMember(
@@ -156,7 +169,7 @@ if retain_shared_access:
 # Additive isolation resources precede a later, explicitly reviewed cron cutover.
 isolation_ready = []
 if cfg.get_bool("prepareIsolation"):
-    isolation_ready.extend(prepare_isolation(project, job.member))
+    isolation_ready.extend(prepare_isolation(project, job.member, builder.member))
     isolation_ready.extend(prepare_credentials(project, job.member))
 
 ready = [job, site_dispatch, secrets, *shared_ready, *isolation_ready]
