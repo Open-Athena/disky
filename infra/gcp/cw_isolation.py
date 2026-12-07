@@ -56,13 +56,19 @@ def prepare_isolation(
         )
         buckets.append(bucket)
         resources.extend([bucket, grant, viewer])
-        # The image build's sources (`job/build.json` `cloudbuild.staging_dir`, `builds/source/`): the builder reads them
+        # The image build's sources (`job/build.json` `cloudbuild.staging_dir`, `builds/source/`): the builder reads them,
+        # and nothing else in the bucket (the scans' intermediates beside them)
         if component == "scratch":
             resources.append(gcp.storage.BucketIAMMember(
                 "cw-isolation-scratch-builder",
                 bucket=bucket.name,
                 role="roles/storage.objectViewer",
                 member=builder,
+                condition={
+                    "title": "build-contexts",
+                    "description": "Only the build contexts under builds/",
+                    "expression": f'resource.name.startsWith("projects/_/buckets/{name}/objects/builds/")',
+                },
             ))
     # `DeploymentImages`: `:latest` and the newest 10 builds kept, the rest deleted after 14 days. The repo keeps its
     # resource name (moved under the component by alias); the job's read grant stays this stack's own resource.
