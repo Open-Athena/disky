@@ -1435,7 +1435,7 @@ def batch_submit(
     A job is detached unless `-w` says the caller, or the person running it, waits on its end: a detached job's failure
     reaches someone only through its own Batch events (`batch.unalerted`: `notifications` publishing `JOB_STATE_CHANGED`
     to the deployment's events topic, and an `events: alert` label; a scan head, component `scan`, needs only the
-    notifications), and one without them is noted on stderr.
+    notifications), and one without them is refused (`batch.Unalerted`).
 
     An idempotent submit (a scheduled one): `-t` names the job for its period (`batch.job_id_at`), `-e` counts that job
     already existing as done, and `-r` retries transient failures, which the id makes safe: a retry after an answer lost
@@ -4312,7 +4312,7 @@ from .hf_sweep_cli import cli as _hf_sweep  # noqa: E402
 main.add_command(_hf_sweep)
 from .interval_store import cli as _interval_store  # noqa: E402
 from .interval_append import append_cmd as _interval_append, cli as _interval_runs, deferral_cmd as _interval_deferral, merge_cmd as _interval_merge  # noqa: E402
-from .interval_local import add_cmd as _interval_local_add, build_cmd as _interval_local_build, compact_cmd as _interval_local_compact, current_cmd as _interval_local_current, mirror_cmd as _interval_local_mirror  # noqa: E402
+from .interval_local import add_cmd as _interval_local_add, build_cmd as _interval_local_build, compact_cmd as _interval_local_compact, current_cmd as _interval_local_current, mirror_cmd as _interval_local_mirror, prune_cmd as _interval_local_prune  # noqa: E402
 from .interval_export import export_cmd as _interval_export  # noqa: E402
 from .interval_backfill import backfill_cmd as _interval_backfill  # noqa: E402
 from .interval_churn import backfill_cmd as _interval_backfill_churn  # noqa: E402
@@ -4328,6 +4328,7 @@ _interval_store.add_command(_interval_local_add)
 _interval_store.add_command(_interval_local_compact)
 _interval_store.add_command(_interval_local_current)
 _interval_store.add_command(_interval_local_mirror)
+_interval_store.add_command(_interval_local_prune)
 _interval_store.add_command(_interval_export)
 _interval_store.add_command(_interval_backfill)
 _interval_store.add_command(_interval_backfill_churn)
