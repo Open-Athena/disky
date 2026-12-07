@@ -235,6 +235,37 @@ def test_cron_spec_survives_the_submitters_labelling():
     assert label_batch_spec(spec, "scan", {"DISKY_LABELS": env["DISKY_LABELS"]}) == spec
 
 
+def test_a_hand_submitted_head_publishes_to_the_scan_events(tmp_path: Path) -> None:
+    """Nothing waits on a head submitted by hand: its spec carries the scan events' notifications (the cron's get them
+    from infra), so `dt-cloud batch submit` takes it as a scan head that alerts (`batch.unalerted`), detached (no `-w`)."""
+    from dt_cloud.batch import unalerted
+
+    stub = tmp_path / "bin" / "dt-cloud"
+    stub.parent.mkdir()
+    stub.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$@" > "$OUT/args"\nfor a; do last=$a; done\ncp "$last" "$OUT/spec.json"\n')
+    stub.chmod(0o755)
+    out = run(["bash", "job/batch-submit.sh"], cwd=ROOT_DIR, check=True, capture_output=True, text=True, env={
+        "PATH": f"{stub.parent}:{environ['PATH']}", "OUT": str(tmp_path), "JOB_ID": "gcs-scan-hand", "TMPDIR": str(tmp_path),
+        "DISKY_LABELS": "app=disky,deployment=gcs",
+    })
+    args = (tmp_path / "args").read_text().splitlines()
+    spec = loads((tmp_path / "spec.json").read_text())
+    assert (out.stdout, args[:-1], Path(args[-1]).parent, spec["notifications"], unalerted(spec)) == (
+        "gcs-scan-hand\n",
+        ["batch", "submit", "-c", "scan", "-p", "oa-internal-450019", "-L", "us-central1", "gcs-scan-hand"],
+        tmp_path,
+        [{"pubsubTopic": "projects/oa-internal-450019/topics/gcs-scan-events", "message": {"type": "JOB_STATE_CHANGED"}}],
+        None,
+    )
+
+
+def test_a_cron_head_leaves_notifications_to_infra() -> None:
+    """The PIN DRY spec (the cron's body) has no notifications of its own: infra's `BatchSubmitCron(notify=…)` adds them."""
+    env = {"PATH": environ["PATH"], "DRY": "1", "PIN": "1", "DISKY_LABELS": "app=disky,deployment=gcs"}
+    spec = loads(run(["bash", "job/batch-submit.sh"], cwd=ROOT_DIR, env=env, check=True, capture_output=True, text=True).stdout)
+    assert spec.get("notifications") is None
+
+
 def scan_submit(tmp_path: Path, dt_rc: int, dt_err: str, spec: str = '{"labels": {"component": "scan"}}', **env_extra: str) -> tuple:
     """Run `job/scan-submit.sh` as its Cloud Run job does (`bash -c` its text) against fake `dt-cloud` (`dt_err` on
     stderr, exit `dt_rc`), `disk-tree` and `date` (2026-11-08 15:30:00 UTC), with `$BATCH_SPEC` = `spec` and `env_extra`

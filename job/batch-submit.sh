@@ -224,6 +224,17 @@ fi
 
 # DRY=1: print the job spec (e.g. for the Cloud Scheduler daily body) instead of submitting
 if [ -n "${DRY:-}" ]; then cat "$spec"; rm -f "$spec"; exit 0; fi
+# A head submitted by hand publishes its Batch state changes to the scan events, as the cron's does (infra
+# `BatchSubmitCron(notify=…)` adds them to the cron body, so the DRY spec above stays without them): nothing waits on
+# it, and `batch-events serve` records one that ended without recording it (cancelled, lost). The topic is the one
+# gcs's compaction and coordinator jobs publish to (`job/static-names.json`'s `events_topic`).
+python3 - "$spec" "$(cd "$(dirname "$0")" && pwd)/static-names.json" <<'PY'
+import json, sys
+path, profile = sys.argv[1:]
+j = json.load(open(path))
+j["notifications"] = [{"pubsubTopic": json.load(open(profile))["events_topic"], "message": {"type": "JOB_STATE_CHANGED"}}]
+json.dump(j, open(path, "w"), indent=2)
+PY
 dt-cloud batch submit -c scan -p "$PROJECT" -L "$REGION" "$JOB_ID" "$spec" >&2  # refuses a spec without the cost labels
 rm -f "$spec"
 echo "$JOB_ID"

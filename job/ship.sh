@@ -62,7 +62,7 @@ img=$(grep "^$SMOKE_REGION-" "$logs/candidate.out"); dig=${img##*@}
 # 3. Smoke: the image's contents and its stamp, on Batch
 smoke=image-smoke-$S12-$(date -u +%H%M)
 "$here/job/smoke-spec.py" "$img" "$S" > "$logs/smoke-spec.json" \
-  && DISKY_LABELS=app=disky,deployment=gcs dt-cloud batch submit -c smoke -L $SMOKE_REGION -p $PROJECT "$smoke" "$logs/smoke-spec.json" > /dev/null \
+  && DISKY_LABELS=app=disky,deployment=gcs dt-cloud batch submit -c smoke -L $SMOKE_REGION -p $PROJECT -w "$smoke" "$logs/smoke-spec.json" > /dev/null \
   || { say SMOKE-SUBMIT-FAIL; exit 1; }
 BATCH_REGION=$SMOKE_REGION GCP_PROJECT=$PROJECT dt-cloud job watch -L -i 20 "$smoke" > "$logs/smoke-watch.log" 2>&1
 st=$(gcloud batch jobs describe "$smoke" --location $SMOKE_REGION --project $PROJECT --format='value(status.state)')

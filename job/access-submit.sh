@@ -68,6 +68,8 @@ PY
 
 # DRY=1: print the job spec (the hourly cron's body) instead of submitting
 if [ -n "${DRY:-}" ]; then cat "$spec"; rm -f "$spec"; exit 0; fi
-dt-cloud batch submit -c access-ingest -p "$PROJECT" -L "$REGION" "$JOB_ID" "$spec" >&2  # refuses a spec without the cost labels
+# `-w`: a submit from here is a run by hand (a backlog catch-up, `PARALLEL`), watched by whoever runs it; the hourly
+# cron posts the DRY spec through `BatchCron`, not this submit. Either way `scan-run supervise` posts a failed ingest.
+dt-cloud batch submit -c access-ingest -p "$PROJECT" -L "$REGION" -w "$JOB_ID" "$spec" >&2  # refuses a spec without the cost labels
 rm -f "$spec"
 echo "$JOB_ID"
