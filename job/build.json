@@ -22,6 +22,11 @@
   "bench/full-scan/Cargo.lock",
   "bench/full-scan/src"
  ],
+ "cloudbuild": {
+  "service_account": "hf-usage-builder@oa-internal-450019.iam.gserviceaccount.com",
+  "staging_dir": "gs://oa-hf-usage-builds/source",
+  "logging": "CLOUD_LOGGING_ONLY"
+ },
  "repoint": {
   "region": "us-central1",
   "jobs": [

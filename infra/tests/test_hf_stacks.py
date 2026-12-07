@@ -156,6 +156,12 @@ def test_gcp_stack(monkeypatch: pytest.MonkeyPatch):
             ("gcp:projects/iAMMember:IAMMember", "hf-usage-scheduler-submit"),
             ("gcp:artifactregistry/repository:Repository", "hf-usage-images"),
             ("gcp:artifactregistry/repositoryIamMember:RepositoryIamMember", "hf-usage-images-job"),
+            ("disky:gcp:JobAccount", "hf-usage-builder"),
+            ("gcp:serviceaccount/account:Account", "hf-usage-builder"),
+            ("gcp:projects/iAMMember:IAMMember", "hf-usage-builder-logging.logWriter"),
+            ("gcp:storage/bucket:Bucket", "hf-usage-builds"),
+            ("gcp:storage/bucketIAMMember:BucketIAMMember", "hf-usage-builds-builder"),
+            ("gcp:artifactregistry/repositoryIamMember:RepositoryIamMember", "hf-usage-images-builder"),
             ("disky:gcp:Secrets", "hf-secrets"),
             *[("gcp:secretmanager/secret:Secret", s) for s in secrets],
             *[("gcp:secretmanager/secretIamMember:SecretIamMember", f"{s}-accessor") for s in secrets],
@@ -228,6 +234,23 @@ def test_gcp_stack(monkeypatch: pytest.MonkeyPatch):
             "role": "roles/iam.serviceAccountUser", "member": f"serviceAccount:{submitter}",
         }
         assert m.inputs("hf-usage-images-job")["member"] == f"serviceAccount:{sa}"
+        # the image's builder (job/build.json `cloudbuild`): logs, the repository's writer, its staging bucket's reader; no
+        # other grant, and no one acts as it but the project's owners
+        builder = f"hf-usage-builder@{project}.iam.gserviceaccount.com"
+        build_cfg = json.loads((REPO / "job" / "build.json").read_text())["cloudbuild"]
+        assert build_cfg == {"service_account": builder, "staging_dir": "gs://oa-hf-usage-builds/source", "logging": "CLOUD_LOGGING_ONLY"}
+        assert sorted((t, v.get("role"), v.get("bucket", v.get("repository"))) for (t, _), v in m.resources.items()
+                      if v.get("member") == f"serviceAccount:{builder}") == [
+            ("gcp:artifactregistry/repositoryIamMember:RepositoryIamMember", "roles/artifactregistry.writer", "hf-usage"),
+            ("gcp:projects/iAMMember:IAMMember", "roles/logging.logWriter", None),
+            ("gcp:storage/bucketIAMMember:BucketIAMMember", "roles/storage.objectViewer", "oa-hf-usage-builds"),
+        ]
+        builds = m.inputs("hf-usage-builds")
+        assert {k: builds[k] for k in ("name", "location", "uniformBucketLevelAccess", "publicAccessPrevention", "softDeletePolicy")} == {
+            "name": "oa-hf-usage-builds", "location": "US-CENTRAL1", "uniformBucketLevelAccess": True, "publicAccessPrevention": "enforced",
+            "softDeletePolicy": {"retentionDurationSeconds": 0},
+        }
+        assert [(r["condition"], r["action"]) for r in builds["lifecycleRules"]] == [({"age": 7}, {"type": "Delete"})]
         assert {k: m.inputs("hf-usage-job-actor-hf-usage-job")[k] for k in ("role", "member")} == {
             "role": "roles/iam.serviceAccountUser", "member": f"serviceAccount:{sa}",
         }

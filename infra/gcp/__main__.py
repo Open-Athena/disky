@@ -169,6 +169,50 @@ images_reader = gcp.artifactregistry.RepositoryIamMember(
     role="roles/artifactregistry.reader",
     member=job.member,
 )
+# The image's builder (job/build.json `cloudbuild.service_account`): Cloud Build runs `job/build.sh`'s builds as it, not
+# as the project's default compute account. It writes this repository, reads the source `gcloud builds submit` stages in
+# its own bucket (expired after a week), and writes the build's logs; nothing else of hf's. As r2's builder.
+builder = JobAccount(
+    "hf-usage-builder",
+    project=project,
+    account_id="hf-usage-builder",
+    display_name="hf image builder",
+    description="Builds only hf.oa.dev's scan image (job/build.sh) into hf-usage, from its own staging bucket",
+    roles=["roles/logging.logWriter"],
+    acts_as_self=False,
+    adopt=adopt,
+)
+builds = gcp.storage.Bucket(
+    "hf-usage-builds",
+    project=project,
+    name="oa-hf-usage-builds",
+    location=region.upper(),
+    uniform_bucket_level_access=True,
+    public_access_prevention="enforced",
+    soft_delete_policy=gcp.storage.BucketSoftDeletePolicyArgs(retention_duration_seconds=0),
+    lifecycle_rules=[
+        gcp.storage.BucketLifecycleRuleArgs(
+            action=gcp.storage.BucketLifecycleRuleActionArgs(type="Delete"),
+            condition=gcp.storage.BucketLifecycleRuleConditionArgs(age=7),
+        ),
+    ],
+    labels={"component": "builds"},
+    opts=pulumi.ResourceOptions(protect=True),
+)
+builds_reader = gcp.storage.BucketIAMMember(
+    "hf-usage-builds-builder",
+    bucket=builds.name,
+    role="roles/storage.objectViewer",
+    member=builder.member,
+)
+images_writer = gcp.artifactregistry.RepositoryIamMember(
+    "hf-usage-images-builder",
+    project=project,
+    location=images.location,
+    repository=images.repository_id,
+    role="roles/artifactregistry.writer",
+    member=builder.member,
+)
 
 # The job's secrets (job/hf-batch-submit.sh `secretVariables`). The CF account id and the R2 endpoint (which holds
 # it) are secrets so that no account id is in git.
@@ -303,6 +347,8 @@ pulumi.export("scheduler_account", scheduler.email)
 pulumi.export("dispatch_account", dispatch.email)
 pulumi.export("scan_submit_job", scan.job.id)
 pulumi.export("image_repository", images.repository_id)
+pulumi.export("builder_account", builder.email)
+pulumi.export("builds_bucket", builds.name)
 pulumi.export("data_bucket", data.name)
 pulumi.export("secrets", HF_SECRETS)
 pulumi.export("cron", scan.cron.name)
