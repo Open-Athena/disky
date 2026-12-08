@@ -85,7 +85,7 @@ def test_empty_container_delivery_and_readback(project: str) -> None:
 
 
 @pytest.mark.parametrize("responses, message", [
-    ([(200, payload(b"different"))], "Existing cw-s3-cf-pages-token value differs; refusing to replace it"),
+    ([(200, payload(b"different"))], "Existing cw-s3-cf-pages-token value differs; refusing to replace it (`-r` rotates)"),
     ([(403, {})], "Secret access failed: HTTP 403"),
     ([(404, {}), (200, {"versions": [{"state": "DISABLED"}]})], "cw-s3-cf-pages-token is not an empty readable container"),
     ([(404, {}), (404, {})], "cw-s3-cf-pages-token is not an empty readable container"),
@@ -96,6 +96,62 @@ def test_delivery_fails_closed(responses: list, message: str) -> None:
         credentials.install_secret(http, "cw-s3-cf-pages-token", b"fixture-secret")
     assert str(raised.value) == message
     assert [method for method, _, _ in http.calls] == ["GET"] * len(responses)
+
+
+def test_rotation_adds_a_version_over_a_differing_value() -> None:
+    sid = "cw-s3-cf-pages-token"
+    data = b"fixture-rolled"
+    base = f"https://secretmanager.googleapis.com/v1/projects/{credentials.PROJECT}/secrets/{sid}"
+    http = Http([(200, payload(b"fixture-old")), (200, {"name": f"projects/{credentials.PROJECT}/secrets/{sid}/versions/2"}), (200, payload(data))])
+    assert credentials.install_secret(http, sid, data, rotate=True) == {"secret": sid, "action": "created-and-verified", "version": "2"}
+    assert http.calls == [
+        ("GET", base + "/versions/latest:access", {"timeout": 60}),
+        ("POST", base + ":addVersion", {"json": payload(data), "timeout": 60}),
+        ("GET", base + "/versions/2:access", {"timeout": 60}),
+    ]
+
+
+def test_rotation_leaves_an_equal_value_alone() -> None:
+    http = Http([(200, payload(b"fixture-secret"))])
+    sid = "cw-s3-cf-pages-token"
+    assert credentials.install_secret(http, sid, b"fixture-secret", rotate=True) == {"secret": sid, "action": "verified-existing"}
+    assert [method for method, _, _ in http.calls] == ["GET"]
+
+
+def test_rolled_outputs_by_token_name(tmp_path: Path) -> None:
+    from hashlib import sha256
+    import json
+
+    source = tmp_path / "rolled.json"
+    source.write_text(json.dumps({"account": {
+        "id-pages": {"name": "cw-s3 isolation pages-token", "value": "fixture-pages"},
+        "id-reader": {"name": "cw-s3 isolation reader", "value": "fixture-reader"},
+        "id-publisher": {"name": "cw-s3 isolation publisher", "value": "fixture-publisher"},
+        "id-other": {"name": "some other token", "value": "fixture-other"},
+    }, "user": {}}))
+    assert credentials.load_outputs(source) == {
+        "isolation_pages_token": "fixture-pages",
+        "isolation_pages_token_id": "id-pages",
+        "isolation_r2_reader_key_id": "id-reader",
+        "isolation_r2_reader_secret": sha256(b"fixture-reader").hexdigest(),
+        "isolation_r2_publisher_key_id": "id-publisher",
+        "isolation_r2_publisher_secret": sha256(b"fixture-publisher").hexdigest(),
+    }
+
+
+@pytest.mark.parametrize("names, message", [
+    (["cw-s3 isolation pages-token", "cw-s3 isolation reader"], "rolled.json: 0 tokens named 'cw-s3 isolation publisher'; need exactly 1"),
+    (["cw-s3 isolation pages-token", "cw-s3 isolation reader", "cw-s3 isolation reader", "cw-s3 isolation publisher"],
+     "rolled.json: 2 tokens named 'cw-s3 isolation reader'; need exactly 1"),
+])
+def test_rolled_outputs_need_each_token_once(tmp_path: Path, names: list[str], message: str) -> None:
+    import json
+
+    source = tmp_path / "rolled.json"
+    source.write_text(json.dumps({"account": {f"id-{i}": {"name": name, "value": f"fixture-{i}"} for i, name in enumerate(names)}}))
+    with pytest.raises(ClickException) as raised:
+        credentials.rolled_outputs(source)
+    assert str(raised.value) == message
 
 
 def test_old_shared_secret_is_never_a_delivery_target() -> None:
