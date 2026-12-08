@@ -34,12 +34,37 @@ PERMISSIONS = {
 }
 
 
-def load_outputs() -> dict:
-    result = run(
-        [str(ROOT / "infra/cf/run"), "stack", "output", "--stack", "cw-s3", "--json", "--show-secrets"],
-        capture_output=True, check=True, text=True, cwd=ROOT,
-    )
-    outputs = json.loads(result.stdout)
+def rolled_outputs(source: Path) -> dict:
+    """The stack's outputs, from a token roll's record instead (`{"account": {<id>: {"name", "value"}}}`): a roll keeps
+    each token's id, so an R2 key id is unchanged and its secret is the new value's sha256. For delivering a roll while
+    the stack's state still holds the values from before it. Each token is found by its name (`cw-s3 isolation
+    <purpose>`), exactly once."""
+    tokens = json.loads(source.read_text())["account"]
+    outputs = {}
+    for purpose in PERMISSIONS:
+        ids = [id for id, token in tokens.items() if token.get("name") == f"cw-s3 isolation {purpose}"]
+        if len(ids) != 1:
+            raise ClickException(f"{source.name}: {len(ids)} tokens named 'cw-s3 isolation {purpose}'; need exactly 1")
+        value = tokens[ids[0]]["value"]
+        if purpose == "pages-token":
+            outputs |= {"isolation_pages_token": value, "isolation_pages_token_id": ids[0]}
+        else:
+            outputs |= {
+                f"isolation_r2_{purpose}_key_id": ids[0],
+                f"isolation_r2_{purpose}_secret": sha256(value.encode()).hexdigest(),
+            }
+    return outputs
+
+
+def load_outputs(source: Path | None = None) -> dict:
+    if source is None:
+        result = run(
+            [str(ROOT / "infra/cf/run"), "stack", "output", "--stack", "cw", "--json", "--show-secrets"],
+            capture_output=True, check=True, text=True, cwd=ROOT,
+        )
+        outputs = json.loads(result.stdout)
+    else:
+        outputs = rolled_outputs(source)
     required = [*SECRETS.values(), "isolation_r2_reader_key_id", "isolation_r2_reader_secret", "isolation_pages_token_id"]
     if any(not isinstance(outputs.get(key), str) or not outputs[key].strip() for key in required):
         raise ClickException("Missing isolation outputs; apply the additive CF phase first")
@@ -189,21 +214,25 @@ def install_secret(
     client: object,
     secret_id: str,
     data: bytes,
+    rotate: bool = False,
 ) -> dict:
     if secret_id not in SECRETS:
         raise ClickException("Secret is outside the isolation delivery allowlist")
     base = f"https://secretmanager.googleapis.com/v1/projects/{PROJECT}/secrets/{secret_id}"
     latest = client.get(base + "/versions/latest:access", timeout=60)
     if latest.status_code == 200:
-        if access_payload(latest.json()) != data:
-            raise ClickException(f"Existing {secret_id} value differs; refusing to replace it")
-        return {"secret": secret_id, "action": "verified-existing"}
-    if latest.status_code != 404:
+        if access_payload(latest.json()) == data:
+            return {"secret": secret_id, "action": "verified-existing"}
+        # A rotation: the verified new value becomes the latest version, which every consumer reads
+        if not rotate:
+            raise ClickException(f"Existing {secret_id} value differs; refusing to replace it (`-r` rotates)")
+    elif latest.status_code != 404:
         raise ClickException(f"Secret access failed: HTTP {latest.status_code}")
-    # A 404 must mean an empty, existing container, not a disabled/deleted version.
-    versions = client.get(base + "/versions", params={"pageSize": 1}, timeout=60)
-    if versions.status_code != 200 or versions.json().get("versions") or versions.json().get("nextPageToken"):
-        raise ClickException(f"{secret_id} is not an empty readable container")
+    else:
+        # A 404 must mean an empty, existing container, not a disabled/deleted version.
+        versions = client.get(base + "/versions", params={"pageSize": 1}, timeout=60)
+        if versions.status_code != 200 or versions.json().get("versions") or versions.json().get("nextPageToken"):
+            raise ClickException(f"{secret_id} is not an empty readable container")
     added = client.post(base + ":addVersion", json={"payload": {
         "data": b64encode(data).decode(), "dataCrc32c": str(crc32c(data)),
     }}, timeout=60)
@@ -225,28 +254,54 @@ def cli() -> None:
     """Only new CW isolation credentials are accepted; no live bindings are switched."""
 
 
+SOURCE = option("-s", "--source", type=ClickPath(exists=True, dir_okay=False, path_type=Path),
+                help="A token roll's record (`{account: {<id>: {name, value}}}`) instead of the Pulumi stack's outputs")
+
+
 @cli.command()
 @option("-a", "--apply", is_flag=True, help="Write and retain one tiny R2 canary in the CW bucket.")
-def verify(apply: bool) -> None:
-    outputs = load_outputs()
+@SOURCE
+def verify(
+    apply: bool,
+    source: Path | None,
+) -> None:
+    outputs = load_outputs(source)
     report = verify_credentials(outputs)
     if apply:
         report["canary"] = canary(outputs)
     print(json.dumps(report, indent=2))
 
 
+def gcp_credentials() -> object:
+    """Application-default credentials, else the gcloud CLI's own account (a short-lived access token, this run only)."""
+    import google.auth
+    from google.auth.exceptions import DefaultCredentialsError
+    from google.oauth2.credentials import Credentials
+
+    try:
+        credentials, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"], quota_project_id=PROJECT)
+        return credentials
+    except DefaultCredentialsError:
+        token = run(["gcloud", "auth", "print-access-token"], capture_output=True, check=True, text=True).stdout.strip()
+        return Credentials(token, quota_project_id=PROJECT)
+
+
 @cli.command("install-job")
 @option("-a", "--apply", is_flag=True, help="Install new secret versions after live credential verification.")
-def install_job(apply: bool) -> None:
-    import google.auth
+@option("-r", "--rotate", is_flag=True, help="Add a version over a differing existing value (a rotation), not only into an empty secret")
+@SOURCE
+def install_job(
+    apply: bool,
+    rotate: bool,
+    source: Path | None,
+) -> None:
     from google.auth.transport.requests import AuthorizedSession
 
-    outputs = load_outputs()
+    outputs = load_outputs(source)
     report = {"verification": verify_credentials(outputs), "delivery": []}
     if apply:
-        credentials, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"], quota_project_id=PROJECT)
-        with AuthorizedSession(credentials) as http:
-            report["delivery"] = [install_secret(http, name, outputs[key].encode()) for name, key in SECRETS.items()]
+        with AuthorizedSession(gcp_credentials()) as http:
+            report["delivery"] = [install_secret(http, name, outputs[key].encode(), rotate) for name, key in SECRETS.items()]
     else:
         report["delivery"] = [{"secret": name, "action": "planned"} for name in SECRETS]
     print(json.dumps(report, indent=2))
@@ -274,10 +329,15 @@ def wrangler(
 
 @cli.command("install-site")
 @option("-a", "--apply", is_flag=True, help="Install the CW-bucket read-only pair in the selected Pages environment")
+@SOURCE
 @argument("environment", type=Choice(["preview", "production"]))
-def install_site(apply: bool, environment: str) -> None:
+def install_site(
+    apply: bool,
+    source: Path | None,
+    environment: str,
+) -> None:
     """Send secrets through stdin in memory, never through arguments or files."""
-    outputs = load_outputs()
+    outputs = load_outputs(source)
     report = {"verification": verify_credentials(outputs), "environment": environment, "action": "planned"}
     if apply:
         values = {"STORE_ACCESS_KEY_ID": outputs["isolation_r2_reader_key_id"],
