@@ -282,7 +282,7 @@ jobs:
       - name: Sync dt-cloud
         run: uv sync --frozen --all-packages --all-extras --all-groups --python 3.12
       - name: Run job tests
-        run: uv run --no-sync pytest job/tests -v --durations=10
+        run: uv run --no-sync pytest job/tests infra/tests/test_r2_secrets.py -v --durations=10
 
   site:
     if: github.event_name != 'workflow_dispatch'
