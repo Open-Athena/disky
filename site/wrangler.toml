@@ -1,0 +1,5 @@
+# cw2's Pages project (specs/cw2.md §2.3): not created yet; its serving shape is open (§4 item 3). The scan image copies
+# this file (`job/Dockerfile`), so it names the project and nothing else: no D1, R2 or KV binding until there is one.
+name = "disky-cw2"
+pages_build_output_dir = "dist"
+compatibility_date = "2026-06-01"

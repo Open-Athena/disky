@@ -1,0 +1,21 @@
+{
+ "builder": "docker",
+ "repository": "ghcr.io/open-athena/disky-scan",
+ "platform": "linux/amd64",
+ "mode": "candidate",
+ "allow_dirty": false,
+ "build_args": {
+  "APT_PACKAGES": "time git",
+  "UV_SYNC_ARGS": "--extra overtime"
+ },
+ "context": [
+  "pyproject.toml",
+  "README.md",
+  "uv.lock",
+  "src",
+  "cloud/pyproject.toml",
+  "cloud/src",
+  "job",
+  "site/wrangler.toml"
+ ]
+}

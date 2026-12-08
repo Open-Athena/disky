@@ -1,0 +1,58 @@
+# cw2's Test 1 (specs/cw2.md §3.1): the scan head on Iris (`cw-us-east-02a`), one small source, nothing published. Its
+# tasks list and index into the `disky-cw2` CAIOS bucket (US-EAST-02A, beside the cluster); no R2, D1 or Slack.
+#
+#   iris --cluster=marin job run --target-cluster cw-us-east-02a --priority batch --no-sync \
+#     --task-image <digest> --cpu 1 --memory 2GB --disk 5GB --secret-behavior isolate \
+#     --secret CW_KEY_ID env:CW_KEY_ID --secret CW_KEY_SECRET env:CW_KEY_SECRET \
+#     --secret cw2-s3-key-id env:CW2_KEY_ID --secret cw2-s3-secret env:CW2_KEY_SECRET \
+#     -e DT_SCAN_IMAGE <digest> -e DT_RECORD off -e DT_TRIGGER manual \
+#     --job-name disky-cw2-smoke-1 --no-wait -- dt-cloud scan head /app/job/profiles/cw2-smoke.yml
+deployment: cw2
+executor:
+  kind: iris
+  cluster: cw-us-east-02a
+  # every task's image is the head's own `$DT_SCAN_IMAGE` (the digest it was submitted with), which beats this: the
+  # profile is baked into the image, so it can't name its own digest
+  image: ghcr.io/open-athena/disky-scan
+work: s3://disky-cw2/work
+data: s3://disky-cw2/data
+layout:
+  layer2: cw2-l2/{scan}/
+  snapshots: cw2
+# cw's smallest (3,287 objects, 2026-12-08)
+sources:
+  - {uri: s3://marin-us-west-04a, endpoint: https://cwobject.com}
+machines:
+  small: {cpus: 1, memory: 4 GB}
+  post: {cpus: 1, memory: 4 GB}
+  list: {cpus: 4, memory: 16 GB, disk: 50}
+  big: {cpus: 4, memory: 16 GB, disk: 50}
+# names in the head's Iris secret bundle. `cw-us-east-02a` refuses a job without its submitter's own CAIOS key
+# (`CW_KEY_ID`, `CW_KEY_SECRET`), and each task is a job of its own carrying only the names its calls bind, so every call
+# binds them; the scan itself reads and writes with cw2's key
+secrets:
+  AWS_ACCESS_KEY_ID: cw2-s3-key-id
+  AWS_SECRET_ACCESS_KEY: cw2-s3-secret
+  CW_KEY_ID: CW_KEY_ID
+  CW_KEY_SECRET: CW_KEY_SECRET
+env:
+  AWS_CONFIG_FILE: /app/job/cw2-aws.config
+  AWS_DEFAULT_REGION: us-east-1
+  AWS_EC2_METADATA_DISABLED: "true"
+  DT_S3_ADDRESSING_STYLE: virtual
+  DISKY_LABELS: app=disky,deployment=cw2
+  INDEX_VARIANTS: path
+pass: [DT_RECORD, DT_ALERTS]
+# Test 1 publishes nothing: no R2, D1 or Slack credentials. `index-rows` and `index-sync` can't be skipped; without
+# Cloudflare credentials they warn and write nothing
+skip: [bucket-check, static-names, publish-r2, interval-store, over-time, index-gc, warm-cache, probe, digest]
+labels: {deployment: cw2}
+queue_size: 2
+options:
+  list:
+    import: true
+    bulk_args: [-a]
+    threads: 8
+    import_args: [-e, stream, -j, "{nproc}", -M, "{mem}", -m, -p, storage_class_id]
+  index:
+    mem: 12GB

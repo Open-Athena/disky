@@ -1,0 +1,36 @@
+name: cw2 image
+
+# cw2's scan image (specs/cw2.md §2.1). CoreWeave pods pull `ghcr.io` images directly but can't reach a private Artifact
+# Registry repository, so each push to `cw2` builds its image here: `dt-cloud image build` with `job/build.json`'s
+# `"builder": "docker"`, pushed to the public GHCR package with this job's own token, no GCP credentials involved. The
+# job summary names the digest a run pins (`DT_SCAN_IMAGE`). A commit already pushed (its first 12 hex chars are the
+# tag) isn't rebuilt.
+on:
+  push:
+    branches: [cw2]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: cw2-image-${{ github.sha }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v4
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push
+        run: |
+          set -o pipefail
+          uv run --frozen --no-dev --package dt-cloud dt-cloud image build -c job/build.json | tee image.txt
+          { echo '### Image'; echo; sed 's/^/    /' image.txt; } >> "$GITHUB_STEP_SUMMARY"
