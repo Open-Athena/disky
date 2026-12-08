@@ -13,6 +13,7 @@ import pytest
 
 from click.testing import CliRunner
 
+from conftest import tree_mem
 from dt_cloud import append_runner as ar
 from dt_cloud import interval_compact as ic
 from dt_cloud import interval_store as ist
@@ -89,6 +90,37 @@ def test_carries_and_folds_are_labelled_upkeep():
     assert seen == [("compact", "fold", "fold"), ("merge", "carry", "carry"), ("r2", None, None)]
 
 
+def test_a_carry_nothing_waits_on_alerts_through_the_profiles_topic():
+    """A carry submitted with a finite `merge_wait` runs on unwatched past it (`StillRunning`), so with the profile's
+    `events_topic` it publishes its end labelled `events: alert` (`batch_events.catch_all`); one waited on to its end
+    (`merge_wait` None) reports its own failure, and a topicless profile's publishes nothing. Both stores' runners."""
+    topic = "projects/p/topics/d-scan-events"
+    notes = [{"pubsubTopic": topic, "message": {"type": "JOB_STATE_CHANGED"}}]
+    seen: list[tuple] = []
+
+    def run(f: IvFake, wait: float | None) -> None:
+        job = f.run_job
+
+        def spy(name: str, spec: dict, wait: float | None = None) -> None:
+            if spec["labels"]["stage"] == "merge":
+                seen.append((wait, spec["labels"].get("events"), spec.get("notifications")))
+            job(name, spec, wait)
+        f.run_job = spy
+        _two_l0(f)
+        f.runner(merge_wait=wait).carries()
+
+    run(IvFake(["2026-08-03"], compact_level=None, events_topic=topic), 0)
+    run(IvFake(["2026-08-03"], compact_level=None, events_topic=topic), None)
+    run(IvFake(["2026-08-03"], compact_level=None), 0)
+    assert seen == [(0, "alert", notes), (None, None, None), (0, None, None)]
+    sr = _static_runner(None)
+    _, spec = sr.merge_job("2026-10-10")
+    plain = sr.alerting(spec)
+    sr.cfg = replace(sr.cfg, events_topic=topic)
+    published = sr.alerting(spec)
+    assert (plain, published["labels"], published["notifications"]) == (spec, {**spec["labels"], "events": "alert"}, notes)
+
+
 def test_compact_jobs_run_long_on_standard_vms():
     """Both stores' `compact` job: STANDARD even on a spot profile (a reclaimed fold restarts from zero), no retries, and
     `LONG_RUN_S` rather than `MAX_RUN_S`; the interval store's folds `compact_jobs` sorts at a time (`-j`); `compact-r2` and
@@ -110,7 +142,8 @@ def test_compact_jobs_run_long_on_standard_vms():
 
 def test_compact_jobs_publish_their_ends_when_the_profile_names_a_topic():
     """#82 (2): with `events_topic`, the compaction's jobs name it in `notifications`, the last (the pointer's) labelled
-    `events: catch-up`, and carry the run's profile for the catch-up; a candidate's (`-N`) and a topicless profile's don't."""
+    `events: catch-up`, and carry the run's profile for the catch-up; a candidate's (`-N`) only alerts (it publishes no
+    pointer, so nothing to catch up); a topicless profile's publish nothing."""
     topic = "projects/p/topics/d-scan-events"
 
     def ends(r):
@@ -121,7 +154,7 @@ def test_compact_jobs_publish_their_ends_when_the_profile_names_a_topic():
     r.profile_ref = "/app/job/interval-store.json"
     assert ends(r) == [("compact", "catch-up", [{"pubsubTopic": topic, "message": {"type": "JOB_STATE_CHANGED"}}], "/app/job/interval-store.json")]
     r.candidate = True
-    assert ends(r) == [("compact", None, None, None)]
+    assert ends(r) == [("compact", "alert", [{"pubsubTopic": topic, "message": {"type": "JOB_STATE_CHANGED"}}], "/app/job/interval-store.json")]
     assert ends(IvFake(["2026-08-03"], compact_level=1).runner(merge_wait=None)) == [("compact", None, None, None)]
 
 
@@ -158,7 +191,8 @@ def test_static_compact_jobs_split_by_account():
 
 def test_static_compact_jobs_publish_their_ends_when_the_profile_names_a_topic():
     """With `events_topic`, every static-names compaction job names it in `notifications`, labelled `events: alert` (a
-    failure alerts; nothing follows a success); a candidate's and a topicless profile's don't."""
+    failure alerts; nothing follows a success), a candidate's too (cw's 12-04 candidate fold failed its R2 copy unseen);
+    a topicless profile's don't."""
     topic = "projects/p/topics/d-scan-events"
 
     def ends(r):
@@ -170,7 +204,7 @@ def test_static_compact_jobs_publish_their_ends_when_the_profile_names_a_topic()
     note = [{"pubsubTopic": topic, "message": {"type": "JOB_STATE_CHANGED"}}]
     assert ends(r) == [("compact", "alert", note), ("compact-r2", "alert", note)]
     r.candidate = True
-    assert ends(r) == [("compact", None, None), ("compact-r2", None, None)]
+    assert ends(r) == [("compact", "alert", note), ("compact-r2", "alert", note)]
 
 
 def test_a_candidate_runners_compact_jobs_pass_n():
@@ -239,7 +273,7 @@ def test_run_compaction_interval(tmp_path):
         add(world, store_dir, tmp_path / "wa", "-t", d, "-C", "none")
     store = Store(str(store_dir))
     c = ic.compactor(RG)
-    kw = dict(threads=2, mem="1GB", log=lambda m: None, now=0.0)
+    kw = dict(threads=2, mem=tree_mem(), log=lambda m: None, now=0.0)
     assert ar.run_compaction(store, c, "g", store_dir, tmp_path / "w1", policy=ar.parse_policy("x", "every:3s"), **kw) == {
         "gen": "g", "why": None, "compact": None, "predecessors": []}
     doc = ar.run_compaction(store, c, "g", store_dir, tmp_path / "w2", policy=ar.parse_policy("x", "every:2s"), **kw)
@@ -282,10 +316,10 @@ def test_run_compaction_static(fixture, tmp_path):  # noqa: F811
     with _small_groups():
         _build(root, scans, store_dir, tmp_path / "wb", through=ids[2])
         res = CliRunner().invoke(sl.add_cmd, ["-g", "g", "-L", _layout(scans), "-s", str(root), "-o", str(store_dir), "-w", str(tmp_path / "wa"),
-                                              "-p", "2", "-M", "1GB", "-t", ids[3]], catch_exceptions=False)
+                                              "-p", "2", "-M", tree_mem(), "-t", ids[3]], catch_exceptions=False)
         assert res.exit_code == 0, res.output
         doc = ar.run_compaction(Store(str(store_dir)), sk.compactor(), "g", store_dir, tmp_path / "w1", policy=ar.NEVER, force=True, threads=2,
-                                mem="1GB", log=lambda m: None)
+                                mem=tree_mem(), log=lambda m: None)
     assert (doc["why"], doc["compact"]["gen"], doc["compact"]["current"], doc["predecessors"]) == ("forced (-K)", "g.c001", True, [])
     assert json.loads((store_dir / sn.PREFIX / "CURRENT.json").read_text()) == {"gen": "g.c001"}
     assert sorted(p.name for p in (store_dir / sn.PREFIX).iterdir()) == ["CURRENT.json", "g", "g.c001"]
@@ -319,7 +353,7 @@ def test_compaction_superseded_by_an_append_during_the_fold(tmp_path):
     store = Store(str(store_dir))
     ar.set_current(store, ist.PREFIX, "g")
     logs: list[str] = []
-    kw = dict(threads=2, mem="1GB", log=logs.append, now=0.0, force=True, policy=ar.NEVER)
+    kw = dict(threads=2, mem=tree_mem(), log=logs.append, now=0.0, force=True, policy=ar.NEVER)
     race = _racing(ic.compactor(RG), lambda: add(world, store_dir, tmp_path / "wr", "-t", DATES[4], "-C", "none"))
     doc = ar.run_compaction(store, race, "g", store_dir, tmp_path / "w1", **kw)
     newest, runs = ar.store_newest_runs(store, f"{ist.PREFIX}/g")
@@ -346,7 +380,7 @@ def test_compaction_rolls_back_when_an_append_lands_with_its_successor(tmp_path)
             super().write_text(key, text)
 
     doc = ar.run_compaction(Racing(str(store_dir)), ic.compactor(RG), "g", store_dir, tmp_path / "w1",
-                            threads=2, mem="1GB", log=lambda m: None, now=0.0, force=True, policy=ar.NEVER)
+                            threads=2, mem=tree_mem(), log=lambda m: None, now=0.0, force=True, policy=ar.NEVER)
     newest, runs = ar.store_newest_runs(Store(str(store_dir)), f"{ist.PREFIX}/g")
     assert (doc["compact"]["superseded"], ar.run_scans(runs)[-1]) == (newest, DATES[3])
     assert (_gens(store_dir), (store_dir / ist.PREFIX / "g" / ar.SUCCESSOR).exists(), ar.current(Store(str(store_dir)), ist.PREFIX)) == (["g"], False, "g")
@@ -364,7 +398,7 @@ def _candidate(tmp_path):
         add(world, store_dir, tmp_path / "wa", "-t", d, "-C", "none")
     store = Store(str(store_dir))
     ar.set_current(store, ist.PREFIX, "g")
-    doc = ar.run_compaction(store, ic.compactor(RG), "g", store_dir, tmp_path / "w1", threads=2, mem="1GB", log=lambda m: None, now=0.0, force=True,
+    doc = ar.run_compaction(store, ic.compactor(RG), "g", store_dir, tmp_path / "w1", threads=2, mem=tree_mem(), log=lambda m: None, now=0.0, force=True,
                             policy=ar.NEVER, promote=False)
     return world, store_dir, store, doc
 
@@ -423,11 +457,23 @@ def test_promote_checks_r2_for_what_the_appends_copied(tmp_path, monkeypatch):
         [*base, f"{gp}/{newest}", *(k for k in keys if k.startswith(f"{run}served/"))])
 
 
+def test_the_static_promote_checks_r2_for_its_runs_served_files_only(monkeypatch):
+    """`static_merge promote -r` asks R2 for each run's `R2_SERVED` files, what `r2_publish` copies: a run merged into a
+    candidate while it caught up keeps its census and drill state on GCS alone (cw's c005, 12-06: 5 such files refused
+    the promote, `static-names/<gen>/deltas/<run>/anchors/census-end.parquet` first)."""
+    from dt_cloud import static_merge as sm
+
+    got: dict[str, object] = {}
+    monkeypatch.setattr(ar, "promote_gen", lambda store, prefix, gen, **kw: (got.update(gen=gen, **kw), {"gen": gen})[1])
+    res = CliRunner().invoke(sm.cli, ["promote", "-r", "-b", "data", "g.c001"], catch_exceptions=False)
+    assert (res.exit_code, got) == (0, {"gen": "g.c001", "r2_bucket": "data", "served": sn.R2_SERVED})
+
+
 def test_a_promoting_compaction_refuses_a_candidate(tmp_path):
     """The scheduled (promoting) compaction of `g` won't replace a waiting candidate `g.c001`."""
     _, store_dir, store, _ = _candidate(tmp_path)
     with pytest.raises(SystemExit) as e:
-        ar.run_compaction(store, ic.compactor(RG), "g", store_dir, tmp_path / "w2", threads=2, mem="1GB", log=lambda m: None, now=0.0, force=True,
+        ar.run_compaction(store, ic.compactor(RG), "g", store_dir, tmp_path / "w2", threads=2, mem=tree_mem(), log=lambda m: None, now=0.0, force=True,
                           policy=ar.NEVER)
     assert str(e.value) == f"{store.root}/{ist.PREFIX}/g.c001: a candidate generation (`compact -N`): promote it or delete it before compacting g again"
     assert ((store_dir / ist.PREFIX / "g" / ar.SUCCESSOR).exists(), ar.current(store, ist.PREFIX)) == (False, "g")

@@ -122,15 +122,26 @@ BRIEF_MARKS = ("circles", "runway", "runway-hue", "arrow-chip")
 RUNWAY_MARKS = ("runway", "runway-hue", "arrow-chip")
 
 
+def _notice(q: Quota) -> str:
+    """A resolved quota's next change (`DigestConfig.quotas_at` keeps those due within ``quota_notice_days``), as a
+    clause names it: `0.1T private from 2/10`; `''` when none is due."""
+    if not q.changes:
+        return ""
+    c = q.changes[0]
+    return f"{c.short or _qlabel(c.bytes)} from {c.at.month}/{c.at.day}"
+
+
 def _quota_clause(tb: float, q: Quota, u: Units = UNITS["TiB"], brief: bool = False) -> str:
     """`NN.N% of <quota> (<n> Ti free)` (`over` past the quota); ``brief`` (`quota_marks: circles`): under
-    `QUIET_PCT`, just `NN% of <quota>`."""
+    `QUIET_PCT`, just `NN% of <quota>`. A change due soon (`_notice`) closes the parenthesis: `(<n> Ti free; 0.1T
+    private from 2/10)`, or opens one after a brief share."""
     qt = q.bytes / u.bytes
     pct = tb / qt * 100
+    n = _notice(q)
     if brief and pct < QUIET_PCT:
-        return f"{pct:.0f}% of {q.short or _qlabel(q.bytes)}"
+        return f"{pct:.0f}% of {q.short or _qlabel(q.bytes)}" + (f" ({n})" if n else "")
     room = f"{qt - tb:,.1f} {u.short} free" if tb <= qt else f"{tb - qt:,.1f} {u.short} over"
-    return f"{pct:.1f}% of {q.short or _qlabel(q.bytes)} ({room})"
+    return f"{pct:.1f}% of {q.short or _qlabel(q.bytes)} ({room}{f'; {n}' if n else ''})"
 
 
 def _bucket_clause(bucket: str, tb: float, scan: str, since: dt.datetime | None, cfg: DigestConfig, slug: str | None = None,
@@ -194,7 +205,9 @@ def _tail(day: DayRow, cfg: DigestConfig) -> str:
     ``zone`` collapse into one clause at the first one's position. A store of
     one configured bucket (hf: the whole org) drops the label, which would only
     repeat the store: its clause, then a trailing `[↗︎]` over-time link (`LINK_ARROW`). Under `RUNWAY_MARKS` each of
-    its quotas is a pool of its own (hf: public, private): its mark, brief clause and runway, joined by `_tail_sep`."""
+    its quotas is a pool of its own (hf: public, private): its mark, brief clause and runway, joined by `_tail_sep`.
+    Each quota is the one in force at the day's scan (`DigestConfig.quotas_at`)."""
+    cfg = cfg.quotas_at(scan_ts(day.scan))
     if len(cfg.buckets) <= 1 and not day.extra:
         b = cfg.buckets.get(cfg.primary)
         qs = b.quotas if b else ()
@@ -231,7 +244,8 @@ def _tail(day: DayRow, cfg: DigestConfig) -> str:
 
 
 
-#: Marks a quota clause at or over `alert_pct` (the daily replies' tail and the alert reply).
+#: Marks a quota clause at or over `alert_pct` (`quota_marks: warning`). The alert reply's body has no leading one: its
+#: sender icon is already `digest.ALERT_ICON`.
 ALERT_MARK = ":warning:"
 #: `quota_marks: circles`, every pool one: red at or over `mark_pct`, orange within `ORANGE_PTS` below it, yellow
 #: within `YELLOW_PTS`, green under that (the site's `digest/pools.ts` `mark`).
@@ -253,8 +267,12 @@ def _mark(fill: float | None, over: bool, cfg: DigestConfig) -> str | None:
 
 
 #: `quota_marks: runway` (specs/digest-runway-marks.md §2; the site's `digest/pools.ts` mirrors these names and rules):
-#: growth is the fastest net fill over these look-backs (days), each from the latest scan at or before it.
-RUNWAY_WINDOWS_D = (1, 3, 7)
+#: growth is the fastest net fill since any earlier scan back to the latest one at or before this many days ago.
+RUNWAY_REACH_D = 7
+#: A look-back under a day counts only once the pool has grown by this share of what is free since it: one
+#: checkpoint's write over 6 hours isn't a trend, a quarter of the headroom is. Such a look-back never shows a runway
+#: past 4 days (a quarter of the headroom in under a day), so it only speaks when time is short.
+RUNWAY_SHORT_SHARE = 0.25
 #: 🔴 under `RUNWAY_RED_D` days to full (or over quota), 🟠 under `RUNWAY_ORANGE_D` (or at least `RUNWAY_FULL_PCT` full),
 #: 🟡 under `RUNWAY_YELLOW_D`, 🟢 otherwise; a clause under `DigestConfig.runway_text_days` (default 60) also shows its
 #: rate and runway.
@@ -266,35 +284,40 @@ RUNWAY_FULL_PCT = 95
 class Runway:
     """A quota group's runway at a scan: ``days`` to full at ``growth`` (its unit per day; None: no earlier scan in
     reach), ``math.inf`` when not growing, 0 when at or over quota. ``used``: what its quota counts now, set by a
-    group's reading (`_group_runway`). ``window_d``: the look-back (`RUNWAY_WINDOWS_D`, days) ``growth`` came from,
-    ``since`` the scan it was measured from (the `over Nd` link's start)."""
+    group's reading (`_group_runway`). ``span``: the look-back ``growth`` was measured over (`_span`: `12h`, `3d`,
+    `1d6h`), ``since`` the scan it was measured from (the `over …` link's start)."""
     days: float
     growth: float | None
     used: float = 0.0
-    window_d: int | None = None
+    span: str | None = None
     since: dt.datetime | None = None
 
 
-def _growth(hist: list[tuple[dt.datetime, float]], t: dt.datetime, v: float) -> tuple[float, int, dt.datetime] | None:
-    """The fastest net fill per day reaching ``v`` at ``t`` over `RUNWAY_WINDOWS_D`, the window (days) it came from,
-    and the point it was measured from: each window from the latest ``hist`` point at or before ``t`` minus it; None
-    when no window has one. A tie
-    names the longest window: a shorter one whose look-back found no scan of its own falls back to the same older
-    point, so the longer names the span the rate was measured over."""
-    rates = []
-    for w in RUNWAY_WINDOWS_D:
-        then = [(ts, x) for ts, x in hist if ts <= t - dt.timedelta(days=w)]
-        if then:
-            ts0, v0 = then[-1]
-            rates.append(((v - v0) / ((t - ts0).total_seconds() / 86400), w, ts0))
-    return max(rates) if rates else None
+def _growth(hist: list[tuple[dt.datetime, float]], t: dt.datetime, v: float, free: float) -> tuple[float, str, dt.datetime] | None:
+    """The fastest net fill per day reaching ``v`` at ``t`` from an earlier ``hist`` point (in order), the look-back it
+    spans (`_span`) and the point: every point from the latest at or before `RUNWAY_REACH_D` days back on (all of
+    ``hist`` when none is that old), except that one under a day back (`_span`'s whole hours) counts only when the
+    fill since it is at least `RUNWAY_SHORT_SHARE` of ``free`` (what the quota has left at ``t``). None when no point
+    counts. A tie names the longest look-back."""
+    old = [ts for ts, _ in hist if ts <= t - dt.timedelta(days=RUNWAY_REACH_D)]
+    best = None
+    for ts0, v0 in hist:
+        if (old and ts0 < old[-1]) or ts0 >= t:
+            continue
+        span = _span(ts0, t)
+        if "d" not in span and v - v0 < RUNWAY_SHORT_SHARE * free:
+            continue
+        rate = (v - v0) / ((t - ts0).total_seconds() / 86400)
+        if best is None or rate > best[0]:
+            best = (rate, span, ts0)
+    return best
 
 
-def _runway(free: float, growth: tuple[float, int, dt.datetime] | None) -> Runway:
-    rate, w, since = growth if growth is not None else (None, None, None)
+def _runway(free: float, growth: tuple[float, str, dt.datetime] | None) -> Runway:
+    rate, span, since = growth if growth is not None else (None, None, None)
     if free <= 0:
-        return Runway(0.0, rate, window_d=w, since=since)
-    return Runway(free / rate if rate is not None and rate > 0 else math.inf, rate, window_d=w, since=since)
+        return Runway(0.0, rate, span=span, since=since)
+    return Runway(free / rate if rate is not None and rate > 0 else math.inf, rate, span=span, since=since)
 
 
 def _runway_mark(r: Runway, fill: float) -> str:
@@ -343,13 +366,13 @@ def _pool_mark(r: Runway, fill: float, shape: str, cfg: DigestConfig) -> str:
 
 def _runway_text(r: Runway, cfg: DigestConfig, url: str | None = None) -> str:
     """`, +4.1 Ti/d over 3d, ≈8d to full` for a pool filling within ``cfg.runway_text_days`` days: its rate, the look-back
-    window that rate came from (`Runway.window_d`; `[over 3d](url)` with the pool's ``url`` over that look-back), and
+    that rate was measured over (`Runway.span`; `[over 3d](url)` with the pool's ``url`` over that look-back), and
     its runway (commas: ` · ` separates the pools); `''` otherwise (flat, shrinking, far off, or already over: its
     clause says so)."""
     if not 0 < r.days < cfg.runway_text_days or r.growth is None:
         return ""
     days = "<1d" if r.days < 1 else f"{shown_days(r.days)}d"
-    over = "" if r.window_d is None else f" [over {r.window_d}d]({url})" if url else f" over {r.window_d}d"
+    over = "" if r.span is None else f" [over {r.span}]({url})" if url else f" over {r.span}"
     return f", +{r.growth:.1f} {cfg.unit.short}/d{over}, ≈{days} to full"
 
 
@@ -376,7 +399,8 @@ def _quota_runway(g: list[str], day: DayRow, q: Quota, cfg: DigestConfig) -> Run
     """Group ``g``'s runway against one quota ``q``, from ``day.hist``."""
     v = _group_used(g, day, q, cfg)
     hist = [(scan_ts(x.scan), _group_used(g, x, q, cfg)) for x in day.hist if x.scan < day.scan]
-    return replace(_runway(q.bytes / cfg.unit.bytes - v, _growth(hist, scan_ts(day.scan), v)), used=v)
+    free = q.bytes / cfg.unit.bytes - v
+    return replace(_runway(free, _growth(hist, scan_ts(day.scan), v, free)), used=v)
 
 
 def _groups(day: DayRow, cfg: DigestConfig) -> list[list[tuple[str, float]]]:
@@ -401,6 +425,19 @@ def _fill(g: list[tuple[str, float]], day: DayRow, cfg: DigestConfig) -> float |
     return max((_scoped(tb, classes, q) / (q.bytes / cfg.unit.bytes) * 100 for q in b.quotas), default=None) if b else None
 
 
+def _fill_after(g: list[tuple[str, float]], day: DayRow, cfg: DigestConfig) -> float | None:
+    """A group's fullest share under its quotas' next changes (a resolved config's, `DigestConfig.quotas_at`: those due
+    within ``quota_notice_days``); None when none is due."""
+    if len(g) > 1:
+        q = cfg.buckets[g[0][0]].quota
+        return sum(tb for _, tb in g) / (q.changes[0].bytes / cfg.unit.bytes) * 100 if q and q.changes else None
+    name, tb = g[0]
+    b = cfg.buckets.get(name)
+    classes = day.classes if name == cfg.primary else None
+    return max((_scoped(tb, classes, q) / (q.changes[0].bytes / cfg.unit.bytes) * 100 for q in (b.quotas if b else ()) if q.changes),
+               default=None)
+
+
 def _clauses(day: DayRow, cfg: DigestConfig, runway: bool = False) -> list[tuple[str, float | None, bool, Runway | None, str]]:
     """Each group's clause (`_bucket_clause` / `_zone_clause`), its fill (`_fill`), whether that is at or over
     ``cfg.alert_pct``, its runway (`quota_marks: runway`, or ``runway``: the alert's, under any marks; else None), and its shape (`Bucket.shape`: a zone's members
@@ -422,31 +459,35 @@ def shown_days(days: float) -> float:
     return days if not math.isfinite(days) else 0 if days < 1 else round(days)
 
 
-def _alerting(fill: float | None, r: Runway | None, cfg: DigestConfig) -> bool:
+def _alerting(fill: float | None, r: Runway | None, cfg: DigestConfig, after: float | None = None) -> bool:
     """Whether a quota group raises the quota alert: at or over ``cfg.alert_pct``, or within ``cfg.alert_days`` of full
     as the replies show its runway (`shown_days`: `≈3d` alerts at 3, so anything under 3.5 days; `_group_runway`: over
-    quota is 0 days, not filling never)."""
+    quota is 0 days, not filling never), or ``after`` (`_fill_after`: its share under a quota change due within
+    ``quota_notice_days``) at or over ``cfg.alert_pct`` (unset: 100)."""
     return ((cfg.alert_pct is not None and fill is not None and fill >= cfg.alert_pct)
-            or (cfg.alert_days is not None and r is not None and shown_days(r.days) <= cfg.alert_days))
+            or (cfg.alert_days is not None and r is not None and shown_days(r.days) <= cfg.alert_days)
+            or (after is not None and after >= (100 if cfg.alert_pct is None else cfg.alert_pct)))
 
 
 def alert_body(month: Month, cfg: DigestConfig) -> str | None:
-    """The quota alert reply's body: every group at or over ``cfg.alert_pct`` or within ``cfg.alert_days`` of full
-    (`_alerting`) as of the month's latest scan, once each, with its runway as the replies show it (`_runway_text`: rate,
+    """The quota alert reply's body: every group at or over ``cfg.alert_pct``, within ``cfg.alert_days`` of full, or
+    facing a quota change it would be over (`_alerting`) as of the month's latest scan (its quotas as then in force), once each, with its runway as the replies show it (`_runway_text`: rate,
     look-back window, days to full; none when flat, far off or already over, which its clause says), else None (no
     threshold, none raising it, or a closed month: the next month's thread carries it)."""
     if (cfg.alert_pct is None and cfg.alert_days is None) or month.closed:
         return None
     last = month.rows[-1]
     day = _row(last.date, last, None, seen=month.pre + month.lead + month.rows)
+    cfg = cfg.quotas_at(scan_ts(day.scan))
     over = [(c + (_runway_text(r, cfg, _pool_url([b for b, _ in g], day.scan, r.since, cfg, day.slug) if r.since else None) if r else ""), f)
-            for (c, f, _, r, _), g in zip(_clauses(day, cfg, runway=True), _groups(day, cfg)) if _alerting(f, r, cfg)]
+            for (c, f, _, r, _), g in zip(_clauses(day, cfg, runway=True), _groups(day, cfg))
+            if _alerting(f, r, cfg, _fill_after(g, day, cfg))]
     if cfg.quota_marks == "circles":
         over.sort(key=lambda c: -c[1])
     over = [c for c, _ in over]
     if not over:
         return None
-    return f"{ALERT_MARK} **Quota alert**: {' · '.join(over)} · _as of {_md(last.date)} {scan_ts(last.scan):%H:%M}Z_"
+    return f"**Quota alert**: {' · '.join(over)} · _as of {_md(last.date)} {scan_ts(last.scan):%H:%M}Z_"
 
 
 def _days(n: float) -> str:
@@ -599,7 +640,7 @@ class DayRow:
     provisional: bool = False  # `sender`: the day's latest scan before its reply scan has landed
     slug: str | None = field(default=None, compare=False)  # `scan`'s canonical `?d=` slug; None: its minute
     classes: dict[int, float] | None = field(default=None, compare=False)  # `scan`'s primary per class (`Scan.classes`)
-    # the scans up to and including `scan` within the runway look-back (`RUNWAY_WINDOWS_D`; `quota_marks: runway`)
+    # the scans up to and including `scan` within the runway look-back (`RUNWAY_REACH_D`; `quota_marks: runway`)
     hist: tuple[Scan, ...] = field(default=(), compare=False)
 
 
@@ -642,7 +683,7 @@ def day_rows(month: Month, variant: str, reply_hour: int, provisional: bool = Fa
 def _row(date: str, s: Scan, prev: Scan | None, provisional: bool = False, seen: list[Scan] | tuple[Scan, ...] = ()) -> DayRow:
     """``date``'s reply over scan ``s``, Δ vs ``prev`` (the prior day's reply scan); ``seen`` (chronological) gives
     its runway history."""
-    reach = scan_ts(s.scan) - dt.timedelta(days=max(RUNWAY_WINDOWS_D) + 1)
+    reach = scan_ts(s.scan) - dt.timedelta(days=RUNWAY_REACH_D + 1)
     return DayRow(
         hist=tuple(x for x in seen if x.scan <= s.scan and scan_ts(x.scan) >= reach),
         date=date,

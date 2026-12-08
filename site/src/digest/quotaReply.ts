@@ -3,9 +3,9 @@ import { compactQuietLines } from './compact'
  * `./replyParity.test.ts`), so `/admin/slack` can show a candidate's replies. The job still renders what it posts in
  * Python. `ArrowMark`s exist only here: a preview of marks with no emoji uploaded. Pure; DOM-free. */
 import { scanTime } from '../scanSlug'
-import { type DigestCfg, deg, diffUrl, pct, tb as signed, type Quota, weekOf } from './common'
+import { cfgAt, type DigestCfg, deg, diffUrl, pct, qlabel, quotaNotice, tb as signed, type Quota, weekOf } from './common'
 import { bucketLink, type QuotaRows, type QuotaScan, dextra, dlink, scoped } from './quota'
-import { growth, hueStep, mark, poolMark, type PoolMark, poolUrl, QUIET_PCT, runway, type Runway, RUNWAY_WINDOWS_D, runwayText, shownDays, shownMembers, weeklyDeg } from './pools'
+import { growth, hueStep, mark, poolMark, type PoolMark, poolUrl, QUIET_PCT, runway, type Runway, RUNWAY_REACH_D, runwayText, shownDays, shownMembers, weeklyDeg } from './pools'
 import { dayOf, fixed, grouped, hhmm, iso, md, pyRound } from './pyfmt'
 import { code } from '@disk-tree/pages-kit/emoji'
 
@@ -70,7 +70,7 @@ const dateOf = (r: QuotaScan): string => r.scan.slice(0, 10)
 
 function row(date: string, s: QuotaScan, prev: QuotaScan | null, seen: QuotaScan[], provisional = false): DayRow {
   const t = scanTime(s.scan)
-  const reach = t - (Math.max(...RUNWAY_WINDOWS_D) + 1) * DAY_MS
+  const reach = t - (RUNWAY_REACH_D + 1) * DAY_MS
   return {
     date, s, provisional,
     dtb: prev ? pyRound(s.tb - prev.tb, 1) : null,
@@ -107,15 +107,16 @@ function dayRows(m: QuotaRows, variant: string, rc: ReplyCfg, provisional = fals
   return out
 }
 
-const qlabel = (b: number): string => (b >= 10 ** 15 ? `${b / 10 ** 15}P` : `${b / 10 ** 12}T`)
-
+/** `NN.N% of <quota> (<n> Ti free)` (`_quota_clause`); a change due soon (`quotaNotice`) closes the parenthesis, or
+ *  opens one after a brief share. */
 function quotaClause(v: number, q: Quota, cfg: DigestCfg, brief = false): string {
   const u = cfg.unit
   const qt = q.bytes / u.bytes
   const share = (v / qt) * 100
-  if (brief && share < QUIET_PCT) return `${fixed(share, 0)}% of ${q.short || qlabel(q.bytes)}`
+  const n = quotaNotice(q)
+  if (brief && share < QUIET_PCT) return `${fixed(share, 0)}% of ${q.short || qlabel(q.bytes)}${n ? ` (${n})` : ''}`
   const room = v <= qt ? `${grouped(qt - v, 1)} ${u.short} free` : `${grouped(v - qt, 1)} ${u.short} over`
-  return `${fixed(share, 1)}% of ${q.short || qlabel(q.bytes)} (${room})`
+  return `${fixed(share, 1)}% of ${q.short || qlabel(q.bytes)} (${room}${n ? `; ${n}` : ''})`
 }
 
 type Member = [string, number]
@@ -144,6 +145,20 @@ function fill(g: Member[], day: DayRow, cfg: DigestCfg): number | null {
   return Math.max(...b.quotas.map(q => (scoped(v, classes, q) / (q.bytes / u)) * 100))
 }
 
+/** A group's fullest share under its quotas' next changes (`_fill_after`: a resolved config's, due within
+ *  `quota_notice_days`); null when none is due. */
+function fillAfter(g: Member[], day: DayRow, cfg: DigestCfg): number | null {
+  const u = cfg.unit.bytes
+  if (g.length > 1) {
+    const q = cfg.buckets[g[0][0]].quotas[0]
+    return q?.changes?.length ? (g.reduce((a, [, v]) => a + v, 0) / (q.changes[0].bytes / u)) * 100 : null
+  }
+  const [name, v] = g[0]
+  const classes = name === cfg.primary ? day.s.classes : null
+  const fs = (cfg.buckets[name]?.quotas ?? []).flatMap(q => (q.changes?.length ? [(scoped(v, classes, q) / (q.changes[0].bytes / u)) * 100] : []))
+  return fs.length ? Math.max(...fs) : null
+}
+
 function groupUsed(g: string[], s: QuotaScan, q: Quota, cfg: DigestCfg): number {
   const size = (b: string) => (b === cfg.primary ? s.tb : s.extra[b] ?? 0)
   if (g.length > 1) return g.reduce((a, b) => a + size(b), 0)
@@ -154,7 +169,8 @@ function groupUsed(g: string[], s: QuotaScan, q: Quota, cfg: DigestCfg): number 
 function quotaRunway(g: string[], day: DayRow, q: Quota, cfg: DigestCfg): { r: Runway; v: number } {
   const v = groupUsed(g, day.s, q, cfg)
   const hist = day.hist.filter(x => x.scan < day.s.scan).map(x => [scanTime(x.scan), groupUsed(g, x, q, cfg)] as [number, number])
-  return { r: runway(q.bytes / cfg.unit.bytes - v, growth(hist, scanTime(day.s.scan), v)), v }
+  const free = q.bytes / cfg.unit.bytes - v
+  return { r: runway(free, growth(hist, scanTime(day.s.scan), v, free)), v }
 }
 
 /** The group's shortest runway over its quotas (`_group_runway`), with what that quota counts at the day's scan. */
@@ -191,8 +207,9 @@ function clause(g: Member[], day: DayRow, cfg: DigestCfg, marks: ReplyMarks): st
   return `${parts} ${u.short}` + (q ? `: ${quotaClause(total, q, cfg, brief)}` : '')
 }
 
-/** The reply's per-bucket tail (`_tail`). */
-function tail(day: DayRow, cfg: DigestCfg, rc: ReplyCfg, marks: ReplyMarks, sep: string): string {
+/** The reply's per-bucket tail (`_tail`), against each quota as in force at the day's scan (`cfgAt`). */
+function tail(day: DayRow, cfg0: DigestCfg, rc: ReplyCfg, marks: ReplyMarks, sep: string): string {
+  const cfg = cfgAt(cfg0, scanTime(day.s.scan))
   if (Object.keys(cfg.buckets).length <= 1 && !Object.keys(day.s.extra).length) {
     const b = cfg.buckets[cfg.primary!]
     const qs = b?.quotas ?? []
@@ -231,7 +248,8 @@ function tail(day: DayRow, cfg: DigestCfg, rc: ReplyCfg, marks: ReplyMarks, sep:
 }
 
 /** The day's tile per pool that has a quota, in the reply's order. */
-function cells(day: DayRow, cfg: DigestCfg): ReplyCell[] {
+function cells(day: DayRow, cfg0: DigestCfg): ReplyCell[] {
+  const cfg = cfgAt(cfg0, scanTime(day.s.scan))
   return groups(day, cfg).flatMap(g => {
     const [f, rw] = [fill(g, day, cfg), groupRunway(g.map(([b]) => b), day, cfg)]
     return f === null || !rw ? [] : [{ n: hueStep(rw.r, f), deg: weeklyDeg(rw.r, rw.v) }]
@@ -305,30 +323,32 @@ function weekly(rows: QuotaRows, cfg: DigestCfg, rc: ReplyCfg, marks: ReplyMarks
 
 /** Whether a pool raises the quota alert (`digest_quota._alerting`): at or over ``rc.alert_pct``, or within
  *  ``rc.alert_days`` of full as the replies show its runway (`shownDays`: `≈3d` alerts at 3; over quota is 0 days, not
- *  filling never). */
-function alerting(f: number | null, r: Runway | undefined, rc: ReplyCfg): boolean {
-  return (rc.alert_pct !== null && f !== null && f >= rc.alert_pct) || (rc.alert_days != null && r !== undefined && shownDays(r.days) <= rc.alert_days)
+ *  filling never), or `after` (`fillAfter`: its share under a quota change due soon) at or over ``rc.alert_pct`` (unset: 100). */
+function alerting(f: number | null, r: Runway | undefined, rc: ReplyCfg, after: number | null = null): boolean {
+  return (rc.alert_pct !== null && f !== null && f >= rc.alert_pct) || (rc.alert_days != null && r !== undefined && shownDays(r.days) <= rc.alert_days) ||
+    (after !== null && after >= (rc.alert_pct ?? 100))
 }
 
 /** The quota alert reply's body (`digest_quota.alert_body`): every pool at or over ``rc.alert_pct`` or within
  *  ``rc.alert_days`` of full (`alerting`) as of the month's latest scan, once each, with its runway as the replies show
  *  it (`runwayText`: rate, look-back window, days to full; none when flat, far off or already over, which its clause
  *  says), else null (no threshold, none raising it, or a closed month: the next month's thread carries it). */
-export function alertBody(rows: QuotaRows, cfg: DigestCfg, rc: ReplyCfg): string | null {
+export function alertBody(rows: QuotaRows, cfg0: DigestCfg, rc: ReplyCfg): string | null {
   if ((rc.alert_pct === null && rc.alert_days == null) || rows.closed || !rows.rows.length) return null
   const last = rows.rows[rows.rows.length - 1]
   const day = row(dateOf(last), last, null, [...rows.pre, ...rows.lead, ...rows.rows])
+  const cfg = cfgAt(cfg0, scanTime(last.scan))
   const over = groups(day, cfg).flatMap(g => {
     const f = fill(g, day, cfg)
     const bs = g.map(([b]) => b)
     const rw = groupRunway(bs, day, cfg)
-    if (!alerting(f, rw?.r, rc)) return []
+    if (!alerting(f, rw?.r, rc, fillAfter(g, day, cfg))) return []
     const t = rw ? runwayText(rw.r, cfg, rw.r.since != null ? poolUrl(bs, day.s, rw.r.since, cfg) : undefined) : ''
     return [{ c: clause(g, day, cfg, rc.quota_marks) + t, f: f ?? 0 }]
   })
   if (rc.quota_marks === 'circles') over.sort((a, b) => b.f - a.f)
   if (!over.length) return null
-  return `${ALERT_MARK} **Quota alert**: ${over.map(o => o.c).join(' · ')} · _as of ${md(dayOf(dateOf(last)))} ${hhmm(scanTime(last.scan))}Z_`
+  return `**Quota alert**: ${over.map(o => o.c).join(' · ')} · _as of ${md(dayOf(dateOf(last)))} ${hhmm(scanTime(last.scan))}Z_`
 }
 
 const daysText = (n: number): string => `${n} day${n === 1 ? '' : 's'}`

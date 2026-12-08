@@ -20,6 +20,9 @@
   --dt-treemap-container-bg: var(--panel);
   --dt-treemap-edge: var(--line);
   --dt-treemap-spotlight-ring: var(--ink);
+  // The canvas renderer's hover rings, as the DOM cells' `:hover` outlines below
+  --dt-treemap-hover-ring: var(--ink);
+  --dt-treemap-hover-trail: color-mix(in oklab, var(--ink) 45%, transparent);
   // The stacking scale: every z-index on the page is one of these, so a layer's
   // place is a decision made once, here — not a number picked to beat whatever
   // collided last. Bottom to top:
@@ -2996,8 +2999,9 @@ kbd { font: inherit; font-size: 11px; padding: 0 4px; border: 1px solid var(--li
   .batch-permalink { color: var(--ink-3); font-size: 12px; }
   .batch-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 13px; color: var(--ink-2); .memo { color: var(--ink); } }
   .staged-empty { color: var(--ink-3); margin: 18px 0; }
-  // A wide table scrolls inside its own box; the page never scrolls sideways.
-  .runs-wrap { overflow-x: auto; max-width: 100%; }
+  // A wide table scrolls inside its own box; the page never scrolls sideways. A size container (`cqi`), so an expanded
+  // run's panel stays the width of the box while the table scrolls under it
+  .runs-wrap { overflow-x: auto; max-width: 100%; container-type: inline-size; }
   table.runs {
     width: 100%; border-collapse: collapse; font-size: 13.5px; margin-top: 10px;
     th { text-align: left; color: var(--ink-3); font-weight: 600; padding: 4px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; }
@@ -3076,6 +3080,8 @@ kbd { font: inherit; font-size: 11px; padding: 0 4px; border: 1px solid var(--li
     button[aria-disabled="true"] { opacity: 0.45; cursor: help; &:hover { border-color: var(--line); } }
     tr.live td.rid { font-weight: 600; }
     tr.run-detail-row > td { background: var(--panel); padding: 8px 12px 12px; }
+    // the panel spans what's visible, not the table: on a phone the table scrolls sideways and the panel stays in view
+    tr.run-detail-row > td > .run-detail { position: sticky; left: 12px; width: calc(100cqi - 24px); }
     tr.run.linked > td { background: color-mix(in srgb, var(--accent, #4a9eff) 14%, transparent); }
   }
   .run-detail {

@@ -43,6 +43,7 @@ from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any, Protocol
 
+from . import digest_backlinks as bl
 from . import emoji_vocab
 from .scan_id import META_PATH, min_slug, scan_slug, scan_time, start_key, times_needed
 
@@ -78,17 +79,56 @@ UNITS = {"TiB": Units("TiB", TIB, "Ti"), "TB": Units("TB", 10**12, "T")}
 
 
 @dataclass(frozen=True)
+class QuotaChange:
+    """A quota's value from ``at`` (UTC) on: ``bytes``, ``name`` and ``short`` as `Quota`'s. ``why``: what changed it
+    (a grant, a contract's end), named beside the plot's line at ``at``. ``known``: when it became known (a grant's
+    date), before which no reply names it in advance (a re-rendered reply never announces what nobody knew yet); None:
+    always known."""
+
+    at: dt.datetime
+    bytes: int
+    name: str
+    short: str | None = None
+    why: str | None = None
+    known: dt.datetime | None = None
+
+
+@dataclass(frozen=True)
 class Quota:
     """A bucket's quota: ``bytes``, its long ``name`` (the OP + plot: `1 PB`)
     and an optional ``short`` label (the reply tail: `1P`; None → SI from
     ``bytes``, see `digest_quota._qlabel`). ``classes``: the storage-class ids it
     counts (`meta.json` `class_bytes`; Hugging Face's public allowance counts
-    class 1, its private one class 5); empty: every byte."""
+    class 1, its private one class 5); empty: every byte. ``changes``: its
+    schedule, in time order: from each change's ``at`` on, the quota is that
+    change's value (``bytes``/``name``/``short`` here: the value before the first);
+    a change still to come is a known end (a grant's) or a raise. `at` resolves
+    the value a scan is measured against. ``live``: where the provider states
+    the quota now, `<source>:<key>` (`QUOTA_SOURCES`; `coreweave:US-EAST-02A`), which
+    `dt-cloud quota check` compares with the value in force; None: no source.
+    ``icon``: a Slack emoji the OP sets before the pool's bucket name (hf: `:earth_americas:` public, `:lock:`
+    private), where a bucket's quotas are pools of their own."""
 
     bytes: int
     name: str
     short: str | None = None
     classes: tuple[int, ...] = ()
+    changes: tuple[QuotaChange, ...] = ()
+    live: str | None = None
+    icon: str | None = None
+
+    def at(self, t: dt.datetime, notice: dt.timedelta | None = None) -> Quota:
+        """The quota in force at ``t`` (the last change at or before it, else the first value), its ``changes`` the
+        ones still to come within ``notice`` of ``t`` (None: every one) and already ``known`` at ``t``. Resolve from
+        the configured quota, never from a resolved one: the earlier values are gone."""
+        if not self.changes:
+            return self
+        cur = next((c for c in reversed(self.changes) if c.at <= t), None)
+        later = tuple(c for c in self.changes
+                      if c.at > t and (c.known is None or c.known <= t) and (notice is None or c.at - t <= notice))
+        if cur is None:
+            return replace(self, changes=later)
+        return Quota(cur.bytes, cur.name, cur.short, self.classes, later, self.live, self.icon)
 
 
 @dataclass(frozen=True)
@@ -117,6 +157,12 @@ class Bucket:
     def quotas(self) -> tuple[Quota, ...]:
         return (self.quota, *self.more) if self.quota else ()
 
+    def at(self, t: dt.datetime, notice: dt.timedelta | None = None) -> Bucket:
+        """This bucket with each quota as in force at ``t`` (`Quota.at`)."""
+        if not any(q.changes for q in self.quotas):
+            return self
+        return replace(self, quota=self.quota.at(t, notice) if self.quota else None, more=tuple(q.at(t, notice) for q in self.more))
+
 
 @dataclass(frozen=True)
 class DigestConfig:
@@ -143,8 +189,9 @@ class DigestConfig:
     month's thread one alert reply also sent to the channel (Slack
     `reply_broadcast`), edited as its numbers move and struck through once every
     quota is back under (`resolved_alert`: it stays, so a quote or forward of it still opens); None: neither.
-    ``alert_days`` (quota): a quota within this many days of full as its `≈Nd to full` reads (its runway, the fastest
-    net fill over the last 1, 3 and 7 days, rounded: `≈3d` alerts at 3, so under 3.5 days; over quota is 0) also
+    ``alert_days`` (quota): a quota within this many days of full as its `≈Nd to full` reads (its runway: the fastest
+    net fill since any scan of the last 7 days, one under a day back only once it added a quarter of what's free,
+    `digest_quota._growth`; rounded: `≈3d` alerts at 3, so under 3.5 days; over quota is 0) also
     raises that alert; with ``alert_pct`` set too, either does, and each pool appears once, with its fill and runway.
     None: no time-to-full trigger.
     ``quota_marks`` (quota replies): `warning` (the default) keeps the
@@ -190,6 +237,9 @@ class DigestConfig:
     alert_days: float | None = None
     # quota: a pool filling within this many days gets its rate and `≈Nd to full` in the replies and the alert
     runway_text_days: float = 60
+    # quota: a scheduled quota change (`Quota.changes`) this many days out or nearer is named in the replies and the
+    # OP (`0.1T private from 2/10`), and raises the alert when the pool would be at or over `alert_pct` (else full) under it
+    quota_notice_days: float = 30
     quota_marks: str = "warning"
     params: str = ""
     preview: str | None = None
@@ -197,6 +247,9 @@ class DigestConfig:
     # one reply under the OP carrying its plot split in two image blocks, the chart then the diff map
     # (`/api/digest-image` ``part``), to compare with the OP's single image (`_plot_parts`); off deletes a posted one
     split_reply: bool = False
+    # a line under the quota alert and each daily reply per public message elsewhere linking to or forwarding it
+    # (`digest_backlinks`); searched with a user token, `$SLACK_SEARCH_TOKEN` (`search:read`)
+    backlinks: bool = False
 
     @property
     def unit(self) -> Units:
@@ -222,6 +275,14 @@ class DigestConfig:
         if not self.op_icon:
             return {"icon_emoji": ":calendar:"}
         return {"icon_url": self.op_icon if "://" in self.op_icon else f"{self.need('icons_base')}/{self.op_icon}"}
+
+    def quotas_at(self, t: dt.datetime) -> DigestConfig:
+        """This config with every quota as in force at ``t`` (`Quota.at`), each one's ``changes`` those due within
+        ``quota_notice_days``: what a reply or the alert at a scan at ``t`` measures against."""
+        if not any(q.changes for b in self.buckets.values() for q in b.quotas):
+            return self
+        notice = dt.timedelta(days=self.quota_notice_days)
+        return replace(self, buckets={n: b.at(t, notice) for n, b in self.buckets.items()})
 
     @property
     def primary_quota(self) -> Quota | None:
@@ -308,8 +369,8 @@ _SCALAR_TYPES: dict[str, tuple[type, ...]] = {
     "discord_state": (str,), "discord_webhook_env": (str, type(None)), "icons_base": (str,),
     "icons_dir": (str,), "op_icon": (str,), "plot_project": (str,), "plot_branch": (str,), "plot_base": (str,),
     "variant": (str,), "reply_hour": (int,), "provisional": (bool,), "primary": (str, type(None)),
-    "units": (str,), "alert_pct": (int, float, type(None)), "alert_days": (int, float, type(None)), "runway_text_days": (int, float), "quota_marks": (str,), "params": (str,),
-    "preview": (str, type(None)), "pin": (bool,), "split_reply": (bool,),
+    "units": (str,), "alert_pct": (int, float, type(None)), "alert_days": (int, float, type(None)), "runway_text_days": (int, float), "quota_notice_days": (int, float), "quota_marks": (str,), "params": (str,),
+    "preview": (str, type(None)), "pin": (bool,), "split_reply": (bool,), "backlinks": (bool,),
 }
 
 
@@ -347,12 +408,61 @@ def _bucket(name: str, b: dict | None) -> Bucket:
     return Bucket(b.get("label"), qs[0], b.get("zone"), b.get("path"), tuple(qs[1:]), shape)
 
 
+#: The live quota sources a quota's ``live`` may name (`quota_check.SOURCES` reads them).
+QUOTA_SOURCES = ("coreweave",)
+
+
 def _quota(where: str, q: Any) -> Quota:
-    q = _keys(where, q, {"bytes", "name", "short", "classes"}, {"bytes", "name"})
+    q = _keys(where, q, {"bytes", "name", "short", "classes", "changes", "live", "icon"}, {"bytes", "name"})
+    if q.get("icon") is not None and not (isinstance(q["icon"], str) and re.fullmatch(r":[a-z0-9_+-]+:", q["icon"])):
+        raise ValueError(f"digest config {where}.icon: expected an emoji shortcode (`:lock:`), got {q['icon']!r}")
+    live = q.get("live")
+    if live is not None and not (isinstance(live, str) and live.partition(":")[0] in QUOTA_SOURCES and live.partition(":")[2]):
+        raise ValueError(f"digest config {where}.live: expected `<source>:<key>`, a source one of {QUOTA_SOURCES}; got {live!r}")
     cs = q.get("classes", [])
     if not isinstance(cs, list) or not all(isinstance(c, int) and not isinstance(c, bool) for c in cs):
         raise ValueError(f"digest config {where}.classes: expected a list of storage-class ids, got {cs!r}")
-    return Quota(parse_bytes(q["bytes"]), str(q["name"]), None if q.get("short") is None else str(q["short"]), tuple(cs))
+    ch = q.get("changes", [])
+    if not isinstance(ch, list):
+        raise ValueError(f"digest config {where}.changes: expected a list, got {ch!r}")
+    changes = tuple(_change(f"{where}.changes[{i}]", c) for i, c in enumerate(ch))
+    if any(a.at >= b.at for a, b in zip(changes, changes[1:])):
+        raise ValueError(f"digest config {where}.changes: not in time order (each `at` after the one before)")
+    return Quota(parse_bytes(q["bytes"]), str(q["name"]), None if q.get("short") is None else str(q["short"]), tuple(cs), changes, live,
+                 q.get("icon"))
+
+
+def _change(where: str, c: Any) -> QuotaChange:
+    c = _keys(where, c, {"at", "bytes", "name", "short", "why", "known"}, {"at", "bytes", "name"})
+    for k in ("short", "why"):
+        if c.get(k) is not None and not isinstance(c[k], str):
+            raise ValueError(f"digest config {where}.{k}: expected a string, got {c[k]!r}")
+    if not (b := parse_bytes(c["bytes"])) > 0:
+        raise ValueError(f"digest config {where}.bytes: a quota is more than 0 bytes")
+    known = None if c.get("known") is None else utc_at(f"{where}.known", c["known"])
+    return QuotaChange(utc_at(where, c["at"]), b, str(c["name"]), c.get("short"), c.get("why"), known)
+
+
+def utc_at(where: str, v: Any) -> dt.datetime:
+    """A change's ``at`` (or ``known``) as a UTC instant: a date (its midnight), a datetime (naive: UTC), or an ISO
+    8601 string (`2026-12-04`, `2026-12-04T13:35Z`)."""
+    if isinstance(v, dt.datetime):
+        t = v
+    elif isinstance(v, dt.date):
+        t = dt.datetime(v.year, v.month, v.day)
+    elif isinstance(v, str):
+        try:
+            t = dt.datetime.fromisoformat(v)
+        except ValueError:
+            raise ValueError(f"digest config {where if where.endswith('.known') else f'{where}.at'}: not an ISO 8601 date or time: {v!r}") from None
+    else:
+        raise ValueError(f"digest config {where if where.endswith('.known') else f'{where}.at'}: expected a date or time, got {v!r}")
+    return t.replace(tzinfo=dt.timezone.utc) if t.tzinfo is None else t.astimezone(dt.timezone.utc)
+
+
+def iso_at(t: dt.datetime) -> str:
+    """A change's ``at`` as `cfg_json` writes it (the site's `Date.parse` reads it): `2026-12-04T13:35:00Z`."""
+    return f"{t.astimezone(dt.timezone.utc):%Y-%m-%dT%H:%M:%S}Z"
 
 
 def _check_zones(buckets: dict[str, Bucket]) -> None:
@@ -371,7 +481,7 @@ def _check_zones(buckets: dict[str, Bucket]) -> None:
 def config_from_dict(d: dict, base: DigestConfig | None = None) -> DigestConfig:
     """A config from a parsed YAML/JSON mapping, overlaid on ``base`` (default:
     the preset its ``template`` names). ``buckets`` map names to ``{label,
-    quota: {bytes, name, short, classes}, zone, path, shape}`` (``quota`` may be a list) (``bytes`` may be `910 TiB`), ``prices``
+    quota: {bytes, name, short, classes, changes: [{at, bytes, name, short, why, known}], live, icon}, zone, path, shape}`` (``quota`` may be a list) (``bytes`` may be `910 TiB`), ``prices``
     storage-class ids to $/GiB-month. Validated: unknown keys (at any level),
     a wrong-typed value, an unknown template or ``units``, or an out-of-range
     ``reply_hour`` raise ``ValueError``."""
@@ -393,6 +503,8 @@ def config_from_dict(d: dict, base: DigestConfig | None = None) -> DigestConfig:
         raise ValueError(f"digest config alert_pct: {d['alert_pct']} is not a percent (0–100]")
     if d.get("alert_days") is not None and not d["alert_days"] > 0:
         raise ValueError(f"digest config alert_days: {d['alert_days']} is not a positive number of days")
+    if "quota_notice_days" in d and not d["quota_notice_days"] > 0:
+        raise ValueError(f"digest config quota_notice_days: {d['quota_notice_days']} is not a positive number of days")
     if "runway_text_days" in d and not d["runway_text_days"] > 0:
         raise ValueError(f"digest config runway_text_days: {d['runway_text_days']} is not a positive number of days")
     if "quota_marks" in d and d["quota_marks"] not in QUOTA_MARKS:
@@ -753,19 +865,25 @@ PREVIEW_VERSION = 1
 
 def cfg_json(cfg: DigestConfig) -> dict:
     """The config fields the OP renders from (the site's `DigestCfg`): title, site, units, the primary and each
-    bucket's label, path, quotas and shape (absent: a circle), prices, and ``runway_text_days`` (absent: the default)."""
+    bucket's label, path, quotas (each one's ``changes`` when it has any) and shape (absent: a circle), prices, and
+    ``runway_text_days`` / ``quota_notice_days`` (absent: the default)."""
     u = cfg.unit
     return {
         "template": cfg.template, "title": cfg.title, "site_url": cfg.site_url, "host": cfg.host,
         "unit": {"name": u.name, "bytes": u.bytes, "short": u.short}, "primary": cfg.primary,
         "buckets": {
             name: {"label": b.label, "path": b.path, "zone": b.zone,
-                   "quotas": [{"bytes": q.bytes, "name": q.name, "short": q.short, "classes": list(q.classes)} for q in b.quotas],
+                   "quotas": [{"bytes": q.bytes, "name": q.name, "short": q.short, "classes": list(q.classes),
+                               **({"changes": [{"at": iso_at(c.at), "bytes": c.bytes, "name": c.name, "short": c.short, "why": c.why,
+                                                "known": None if c.known is None else iso_at(c.known)}
+                                               for c in q.changes]} if q.changes else {}),
+                               **({"icon": q.icon} if q.icon else {})} for q in b.quotas],
                    **({} if b.shape == "circle" else {"shape": b.shape})}
             for name, b in cfg.buckets.items()
         },
         "prices": dict(cfg.prices), "icons_base": cfg.icons_base,
         **({} if cfg.runway_text_days == DigestConfig.runway_text_days else {"runway_text_days": cfg.runway_text_days}),
+        **({} if cfg.quota_notice_days == DigestConfig.quota_notice_days else {"quota_notice_days": cfg.quota_notice_days}),
     }
 
 
@@ -792,6 +910,8 @@ def converge_config(tpl: Template, root: str) -> dict:
         "version": CONVERGE_CONFIG_VERSION, "template": cfg.template, "cfg": cfg_json(cfg), "params": cfg.params, "reply": reply,
         "root": root, "state": cfg.state, "preview": cfg.preview, "variant": cfg.variant, "variants": list(tpl.variants),
         "edited_variants": list(tpl.edited_variants), "track_scan": tpl.track_scan, "pin": cfg.pin, "split_reply": cfg.split_reply,
+        # the site's converge refuses a config it can't carry out (`unsupported`, `digestConverge.ts`) rather than drop it
+        "backlinks": cfg.backlinks,
         "discord": cfg.discord_webhook_env is not None, "title": cfg.title, "op_sender": cfg.op_sender(),
         # the Discord twin's state dir (`state_path`, keyed by the webhook's id), where there is one
         **({"discord_state": cfg.discord_state} if cfg.discord_webhook_env is not None else {}),
@@ -1363,7 +1483,8 @@ def resolved_alert(body: str, note: str) -> str:
     return f"{struck}\n{note}"
 
 
-def converge_slack(tpl: Template, root: str, month: dt.date, client, channel: str, variant: str | None = None, *, icons_dir=None, deploy_plot=None, reply_delay: float = 0.0, edit_replies: bool = False, current: bool = False) -> dict:
+def converge_slack(tpl: Template, root: str, month: dt.date, client, channel: str, variant: str | None = None, *, icons_dir=None, deploy_plot=None, reply_delay: float = 0.0, edit_replies: bool = False, current: bool = False,
+                   backlinks: bl.Finder | None = None) -> dict:
     """Converge the month's Slack thread: render+host the plot, post/edit the
     OP, then per reply unit post it if none exists — or, on an edited variant,
     edit it when a later scan has landed. Then the provisional reply
@@ -1384,7 +1505,9 @@ def converge_slack(tpl: Template, root: str, month: dt.date, client, channel: st
     the channel's pin from the previous month's (`pin_op`, unless ``cfg.pin``
     is off); the caller says so, so a backfill or a closing re-converge of an
     older month never moves the pin. ``client`` is a thrds ``SlackClient`` (or
-    a fake)."""
+    a fake). ``backlinks`` (`digest_backlinks.Finder`): the replies and the quota alert
+    that public messages elsewhere link to or forward gain a line per such
+    message (`_backlinks`), kept in ``state["backlinks"]``."""
     import time
 
     cfg = tpl.cfg
@@ -1426,6 +1549,14 @@ def converge_slack(tpl: Template, root: str, month: dt.date, client, channel: st
                                            next_url=state.get("next_url")))
 
     posted = state.setdefault("posted", {})
+    links, fresh = _backlinks(backlinks, state, channel, month)
+    done: set[str] = set()
+
+    def edit(ts: str, text: str) -> None:
+        # a reply's or the alert's edit, its backlinks under it
+        client.edit(ts, bl.decorate(text, links.get(ts)))
+        done.add(ts)
+
     new = 0
     units = tpl.units(data, variant)
     stamp = tpl.stamp_key(data, variant)
@@ -1444,7 +1575,7 @@ def converge_slack(tpl: Template, root: str, month: dt.date, client, channel: st
             save_state(path, state)   # persist after each → a spaced backfill is resumable
             _err(f"digest: reply {u.key} ({u.scan}) -> {rm.id}")
         elif edit_replies or (variant in tpl.edited_variants and (have.get("scan") if isinstance(have, dict) else None) != u.scan):
-            client.edit(_ts(have), r.body)
+            edit(_ts(have), r.body)
             if isinstance(have, dict):
                 have["scan"] = u.scan
             if u.key == stamp:
@@ -1457,7 +1588,7 @@ def converge_slack(tpl: Template, root: str, month: dt.date, client, channel: st
     if old is not None and old != stamp:
         u = next((u for u in units if u.key == old), None)
         if u is not None and old in posted and old not in edited:
-            client.edit(_ts(posted[old]), u.reply.body)
+            edit(_ts(posted[old]), u.reply.body)
             _err(f"digest: unstamped reply {old}")
         if state.get("stamped") == old:
             del state["stamped"]
@@ -1493,15 +1624,17 @@ def converge_slack(tpl: Template, root: str, month: dt.date, client, channel: st
     # The quota alert: one reply, also in the channel, while any quota is at or over `alert_pct` or within `alert_days`
     # of full. Slack can't take a reply back out of the channel, and a deleted one breaks every quote and forward of it
     # ("This link opens a message … that's been deleted"), so a resolved alert stays, struck through, with when it
-    # resolved (`resolved_alert`); a later alert is a new reply.
+    # resolved (`resolved_alert`; its ts kept in ``resolved_alerts``, for later backlinks); a later alert is a new reply.
     text, have = tpl.alert(data), state.get("alert")
     if text is None and have is not None:
+        resolved = resolved_alert(have["body"], tpl.alert_resolved(data))
         try:
-            client.edit(have["ts"], resolved_alert(have["body"], tpl.alert_resolved(data)))
+            edit(have["ts"], resolved)
         except Exception as e:  # noqa: BLE001 — the next run retries; a lingering alert names its scan
             _err(f"digest: WARN could not mark the quota alert resolved: {e}")
         else:
             del state["alert"]
+            state.setdefault("resolved_alerts", []).append(have["ts"])
             save_state(path, state)
             _err("digest: marked the quota alert resolved (every quota back under, or its month closed)")
     elif text is not None and have is None:
@@ -1510,13 +1643,99 @@ def converge_slack(tpl: Template, root: str, month: dt.date, client, channel: st
         save_state(path, state)
         _err(f"digest: posted the quota alert -> {rm.id}")
     elif text is not None and have["body"] != text:
-        client.edit(have["ts"], text)
+        edit(have["ts"], text)
         have["body"] = text
         save_state(path, state)
         _err("digest: edited the quota alert")
 
+    # the messages whose backlinks grew that no edit above carried them to, as Slack stores them; a backlink is kept once
+    # a message shows it
+    _keep_backlinks(state, links, (fresh & done) | _rewrite_backlinks(client, channel, {ts: links[ts] for ts in fresh - done}))
+
     save_state(path, state)
     return state
+
+
+def apply_backlinks(tpl: Template, root: str, month: dt.date, client, channel: str, variant: str, finder: bl.Finder) -> list[str]:
+    """The backlinks pass alone over ``month``'s thread (a closed one, which no converge revisits): each reply or quota
+    alert whose backlinks grew gets them, as Slack stores it (`_rewrite_backlinks`), nothing else touched. Returns the ts
+    edited."""
+    path = state_path(root, month, tpl.cfg.state.format(channel=channel, variant=variant))
+    state = load_state(path)
+    if not state.get("op_ts"):
+        return []
+    links, fresh = _backlinks(finder, state, channel, month)
+    shown = _rewrite_backlinks(client, channel, {ts: links[ts] for ts in fresh})
+    if shown:
+        _keep_backlinks(state, links, shown)
+        save_state(path, state)
+    return sorted(shown)
+
+
+def _rewrite_backlinks(client, channel: str, todo: dict[str, list[dict]]) -> set[str]:
+    """Each message of ``todo`` (ts → its backlinks) read from Slack and its backlink lines rewritten in the text Slack
+    stores (`digest_backlinks.desired`), never re-rendered: a thrds rewrite plan, applied. The ts that show them now
+    (written, or already showing them). A message gone, or a failed read or write, is a warning: backlinks are a
+    decoration, and the next run tries again."""
+    from thrds.rewrite import Kind, Status, apply, find_ids, plan
+
+    found = []
+    for ts in sorted(todo):
+        try:
+            found += find_ids(client, [ts], channel)
+        except Exception as e:  # noqa: BLE001 — that message's backlinks wait; the others go on
+            _err(f"digest: WARN backlinks: can't read {ts}: {type(e).__name__}: {e}")
+    if not found:
+        return set()
+    p = plan(found, lambda f: bl.desired(f, todo[f.ts]))
+    try:
+        report = apply(p, client, dry_run=False)
+    except Exception as e:  # noqa: BLE001 — the next run tries again
+        _err(f"digest: WARN backlinks not written: {type(e).__name__}: {e}")
+        return set()
+    shown = {a.ts for a in p.actions if a.kind is Kind.NOOP} | {o.ts for o in report.outcomes if o.status in (Status.DONE, Status.ALREADY)}
+    outcomes = {o.ts: o for o in report.outcomes}
+    for a in p.actions:
+        if a.ts not in shown:
+            o = outcomes.get(a.ts)
+            why = a.reason or (o and o.status.value + (f": {o.error}" if o.error else ""))
+            _err(f"digest: WARN backlinks not added under {a.ts}: {a.kind.value}" + (f" ({why})" if why else ""))
+    return shown
+
+
+def _keep_backlinks(state: dict, links: dict[str, list[dict]], shown: Iterable[str]) -> None:
+    """Record the backlinks the messages ``shown`` now carry."""
+    for ts in sorted(shown):
+        state.setdefault("backlinks", {})[ts] = links[ts]
+        _err(f"digest: backlinks on {ts}: {len(links[ts])}")
+
+
+def _backlinks(finder: bl.Finder | None, state: dict, channel: str, month: dt.date) -> tuple[dict[str, list[dict]], set[str]]:
+    """The thread's backlinks (``state["backlinks"]``) with what ``finder`` finds now for its posted replies and quota
+    alerts (live and resolved), and the ts whose lists grew. A failed search, or a channel given by name rather than
+    id, finds nothing: backlinks are a decoration, and the converge goes on."""
+    links = dict(state.get("backlinks") or {})
+    if finder is None:
+        return links, set()
+    if not re.fullmatch(r"[CG][A-Z0-9]{6,}", channel):
+        _err(f"digest: WARN backlinks need the channel's id, not {channel!r}: not searched")
+        return links, set()
+    targets = ({_ts(r) for r in (state.get("posted") or {}).values()} | set(state.get("resolved_alerts") or ())
+               | ({state["alert"]["ts"]} if state.get("alert") else set()))
+    if not targets:
+        return links, set()
+    try:
+        found = finder.find(channel, targets, month - dt.timedelta(days=1))
+    except Exception as e:  # noqa: BLE001 — the thread converges without new backlinks; the next run searches again
+        _err(f"digest: WARN backlink search failed: {type(e).__name__}: {e}")
+        return links, set()
+    fresh = set()
+    for ts, bs in found.items():
+        merged = bl.merge(links.get(ts, ()), bs)
+        if merged != links.get(ts):
+            links[ts] = merged
+            fresh.add(ts)
+    return links, fresh
 
 
 
@@ -1561,7 +1780,7 @@ def apply_slack(tpl: Template, root: str, month: dt.date, client, channel: str, 
         if u is None or have is None:
             _err(f"digest: {day}: no posted reply in {month:%Y-%m}'s thread; skipped")
             continue
-        out.append(Change(day, _ts(have), u.reply.body))
+        out.append(Change(day, _ts(have), bl.decorate(u.reply.body, state.get("backlinks", {}).get(_ts(have)))))
     if dry_run:
         return out
     for c in out:
@@ -1662,7 +1881,9 @@ def converge_slack_now(tpl: Template, root: str, month: dt.date, client, channel
 
 def close_previous(tpl: Template, root: str, month: dt.date, client, channel: str, variant: str | None = None, **kw) -> None:
     """Re-converge the month before ``month`` under its live variant (``variant`` or another of the template's: a
-    switched thread) when its state still holds a provisional reply or a quota alert (`converge_slack_now`)."""
+    switched thread) when its state still holds a provisional reply or a quota alert (`converge_slack_now`); else, with
+    ``kw``'s ``backlinks``, add the backlinks its messages gained since (`apply_backlinks`): links to a month's last
+    replies come after it closes."""
     prev = (month - dt.timedelta(days=1)).replace(day=1)
     live = live_state(tpl.cfg, root, prev, channel, [variant or tpl.variants[0], *tpl.variants])
     if live is None:
@@ -1671,6 +1892,8 @@ def close_previous(tpl: Template, root: str, month: dt.date, client, channel: st
     if prev_state.get("provisional") or prev_state.get("alert"):
         _err(f"digest: {prev:%Y-%m} still has a {'provisional reply' if prev_state.get('provisional') else 'quota alert'} — closing it first")
         converge_slack(tpl, root, prev, client, channel, prev_variant, **kw)
+    elif (finder := kw.get("backlinks")) is not None and (edited := apply_backlinks(tpl, root, prev, client, channel, prev_variant, finder)):
+        _err(f"digest: {prev:%Y-%m}: backlinks added under {len(edited)} message(s)")
 
 
 def redo_replies(tpl: Template, root: str, month: dt.date, client, channel: str, variant: str | None = None, *, since: dt.date | None = None, icons_dir=None, deploy_plot=None, reply_delay: float = 0.0, for_real: bool = False) -> dict:
@@ -1870,6 +2093,25 @@ def post_digest_discord(tpl: Template, root: str, month: dt.date, webhook: str, 
     if redo:
         return redo_discord(tpl, data, month, state, since=since, for_real=for_real, **clients)
     return converge_discord(tpl, data, month, state, edit_replies=edit_replies, **clients)
+
+
+def backlinks_preview(tpl: Template, root: str, month: dt.date, channel: str, variant: str, finder: bl.Finder | None) -> str:
+    """The month's thread's backlinks as a converge would leave them (`_backlinks` over its state), as text: each reply
+    or quota alert that has any, a line per backlink, `+` on those this run would add. Reads Slack's search; edits and
+    saves nothing."""
+    state = load_state(state_path(root, month, tpl.cfg.state.format(channel=channel, variant=variant)))
+    links, fresh = _backlinks(finder, state, channel, month)
+    what = {_ts(r): f"reply {k}" for k, r in (state.get("posted") or {}).items()}
+    what.update({ts: "resolved quota alert" for ts in state.get("resolved_alerts") or ()})
+    if state.get("alert"):
+        what[state["alert"]["ts"]] = "quota alert"
+    shown = state.get("backlinks") or {}
+    lines = [f"--- backlinks: {len(fresh)} message(s) gain lines ---"]
+    for ts in sorted(links):
+        have = {d["ts"] for d in shown.get(ts, ())}
+        lines.append(f"{what.get(ts, 'message')} {ts}")
+        lines += [f"  {' ' if d['ts'] in have else '+'} {bl.Backlink.from_json(d).line()}" for d in links[ts]]
+    return "\n".join(lines)
 
 
 def dry_run(tpl: Template, root: str, month: dt.date, variant: str | None = None, plot_dir=None) -> str:

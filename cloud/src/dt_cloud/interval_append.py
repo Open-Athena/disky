@@ -84,6 +84,7 @@ from .append_runner import (  # noqa: F401 — NOT_NEXT, StateIncomplete: as thi
 from .blobstore import Store, gs_bucket, run_store, serves, store_url
 from .image_sha import log_job_stamp
 from .maint_runs import NULL, from_env
+from .merge_stats import describe
 from .interval_churn import CHURN, CHURN_END, FIX, with_churn
 from .static_names import OPEN, U64, err, q, write_sorted
 from .interval_verify import marker_key
@@ -616,11 +617,13 @@ def cut_run(con, root: str, out: Path, *, rg_rows: int = ist.SERVED_RG, sliced: 
     return docs
 
 
-def merge_range(inputs: list[str], name: str, out: Path, sliced: bool = True, generation: ist.Identity = False, churn: bool = False) -> dict:
+def merge_range(inputs: list[str], name: str, out: Path, sliced: bool = True, generation: ist.Identity = False, churn: bool = False,
+                stats: dict[str, list] | None = None) -> dict:
     """One key range of runs (`inputs`: their roots, oldest first) merged per table (`tables(sliced)`, and the attribution
     table over the inputs holding it: none before the table opened, nor a run of uncovered scans): rows of one version
-    are one (`IDENT`), the smallest `vt` (a close record over the row it closes), `op` 1 if any input opened it."""
-    from pyrmts.runs import merge_parquets
+    are one (`IDENT`), the smallest `vt` (a close record over the row it closes), `op` 1 if any input opened it.
+    `stats`: each table's merge's `pyrmts.runs.MergeStats` appended under the table's name."""
+    from pyrmts.runs import MergeStats, merge_parquets
 
     doc = {}
     for t in tables(sliced, True):
@@ -630,9 +633,12 @@ def merge_range(inputs: list[str], name: str, out: Path, sliced: bool = True, ge
         schema = delta_schema(t, generation, churn and t == "pvl")
         # `churn_end`: only a close record has one (`max` skips NULLs), as `vt` takes the close record's.
         ends = {CHURN_END: "max"} if churn and t == "pvl" else {}
-        stream = merge_parquets(files, [*IDENT[t], "op"], identity=IDENT[t], reduce={"vt": "min", "op": "max", **ends})
+        st = MergeStats()
+        stream = merge_parquets(files, [*IDENT[t], "op"], identity=IDENT[t], reduce={"vt": "min", "op": "max", **ends}, stats=st)
         doc[t] = write_sorted(stream, out / t / f"{name}.parquet", schema, ist.RANGE_RG,
                               dictionary=[c for c in ("kind", "us", "usr", "user", "source") if c in schema.names])
+        if stats is not None:
+            stats.setdefault(t, []).append(st)
     return doc
 
 
@@ -832,9 +838,12 @@ def build_merged_run(dirs: list[Path], run: dict, outp: Path, *, gen: str, k: in
     limit planned under it. Returns `{rows, bytes, s}`."""
     shutil.rmtree(outp, ignore_errors=True)
     t0 = monotonic()
+    stats: dict[str, list] = {}
     for i in range(k):
-        merge_range([str(d) for d in dirs], f"r{i:04d}", outp, sliced, generation, churn)
+        merge_range([str(d) for d in dirs], f"r{i:04d}", outp, sliced, generation, churn, stats)
     merge_s = round(monotonic() - t0, 1)
+    for t, sts in stats.items():
+        log(f"merge {run['key']}: {t}: {describe(sts)}")
     t1 = monotonic()
     tree = tm.Budget.measure(sn.mem_bytes(mem))
     docs = cut_run(sn.connect(threads, tm.stage_mem(tree, f"merge {run['key']}"), tmp), str(outp), outp / "served", rg_rows=rg_rows, sliced=sliced,
@@ -1040,6 +1049,9 @@ class Runner(ar.Runner):
         return self.job("merge", scan, 1, "interval_append", ["carry", "-L", level_arg(self.p.policy.carry_level), *self.read_args(), *duckdb_args(self.p.machine)],
                         r2=self.merge_r2(), long=long)
 
+    def alerting(self, spec: dict) -> dict:
+        return with_events(spec, self.p.events_topic, ar.ALERT, None) if self.p.events_topic else spec
+
     def compact_jobs(self, scan: str) -> list[tuple[str, dict]]:
         r2 = self.merge_r2()
         out = [self.job("compact", scan, 1, "interval_append", ["compact", "-C", str(self.p.policy), *(["-K"] if self.compact_now else []), *self.read_args(),
@@ -1048,9 +1060,10 @@ class Runner(ar.Runner):
                                                               *duckdb_args(self.p.machine_for("compact"))], r2=r2)]
         if not r2:
             out.append(self.job("compact-r2", scan, 1, "interval_append", ["compact-r2", *(["-N"] if self.candidate else [])], r2=True, mount=False))
-        if self.p.events_topic and not self.candidate:
-            # the last job publishes the new generation's pointer: its success is the catch-up's cue
-            out = [(n, with_events(s, self.p.events_topic, ar.CATCH_UP if i == len(out) - 1 else ar.ALERT, self.profile_ref))
+        if self.p.events_topic:
+            # the last job publishes the new generation's pointer: its success is the catch-up's cue. A candidate's publishes
+            # no pointer (its promote, by hand, does): each of its jobs only alerts on a failure
+            out = [(n, with_events(s, self.p.events_topic, ar.CATCH_UP if i == len(out) - 1 and not self.candidate else ar.ALERT, self.profile_ref))
                    for i, (n, s) in enumerate(out)]
         return out
 
