@@ -89,6 +89,10 @@ export interface FleetDeployment {
   meta: FleetMeta | null
   /** The primary store's object count and bytes: the newest scan per UTC day over `HISTORY_DAYS`, oldest first. */
   objects: ObjPoint[] | null
+  /** When its cron started a scan (epoch s, newest first), no-op runs included: the starts of the last `HISTORY_DAYS`, and
+   *  at least the newest `RHYTHM + 1` (`freshness.ts`: its usual gap, and whether the cron has stopped). Absent when its
+   *  runs couldn't be read. */
+  scheduled?: number[]
   /** Each UTC day's summed cost of the scan runs that recorded one, oldest first, from the start of the previous UTC month
    *  (the month-over-month cost reply's data). From every run the deployment lists, so it reaches past `runs`'
    *  `HISTORY_DAYS`; absent when its runs couldn't be read. */
@@ -105,7 +109,9 @@ export interface FleetDoc {
   deployments: FleetDeployment[]
 }
 
-/** `/api/fleet`'s answer: the document, and the full card's signed URLs per theme (null with no `SESSION_SECRET`). */
+/** `/api/fleet`'s answer: the document, the full card's signed URLs per theme (null with no `SESSION_SECRET`), and each
+ *  hand starter's emoji in it (`trigger_emoji`, `:name:`) as its image's URL (`faces.ts`; one with no image is absent). */
 export interface FleetResponse extends FleetDoc {
   card: { dark: string; light: string } | null
+  faces: Record<string, string>
 }
