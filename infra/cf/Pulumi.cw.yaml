@@ -17,3 +17,5 @@ config:
     - {domain: dev.cw.oa.dev, branch: dev}
   gcs-usage-cf:kvName: oa-cw-s3-usage-cache
   gcs-usage-cf:r2Bucket: oa-cw-s3-usage-index
+  # no account-wide publish+read token: the job and the site hold the bucket-scoped isolation publisher and reader
+  gcs-usage-cf:r2Token: "false"
