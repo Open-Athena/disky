@@ -1,6 +1,6 @@
 #!/usr/bin/env -S uv run --script
 # /// script
-# dependencies = ["click", "boto3"]
+# dependencies = ["click", "boto3", "pyyaml"]
 # ///
 """Mint a CoreWeave AI Object Storage key through OpenBao and install it as cw's scan key, printing no value.
 
@@ -8,8 +8,9 @@ The incident of 2026-12-07 revoked every static CoreWeave key; OpenBao (openbao.
 are issued. `bao login -no-print -method=oidc role=human-s3` first (a browser sign-in as your @openathena.ai
 account; the CLI keeps its token). This then reads an OIDC token for `-r` (`cw-human`: one that
 names your OpenBao identity) with that login, exchanges it at CoreWeave
-(`POST /v1/cwobject/temporary-credentials/oidc`, at most 12 h), checks the key lists cw's buckets, and adds it as
-the next versions of Secret Manager `cw-s3-access-key-id` / `cw-s3-secret-access-key`, which the scans and sweeps
+(`POST /v1/cwobject/temporary-credentials/oidc`, at most 12 h), checks the key lists every bucket the scan profile
+(`-s`) names (what each `list <bucket>` step needs; `ListBuckets` is reported, not required: the scan's
+`bucket-check` is a soft side step, and OpenBao's policy may not grant it), and only then adds it as the next versions of Secret Manager `cw-s3-access-key-id` / `cw-s3-secret-access-key`, which the scans and sweeps
 read. A stopgap: the key acts as you (so do the scans and any /staged sweep while it lives) and expires within
 12 h; cw's own per-run mint replaces it. Mint right before submitting a scan: recent scans took 2.5–4.1 h end to end,
 and their last CoreWeave read (`soft-delete`) comes at the end.
@@ -28,7 +29,7 @@ CW_API = "https://api.coreweave.com/v1/cwobject/temporary-credentials/oidc"
 CW_ORG = "208261"
 CW_ENDPOINT = "https://cwobject.com"
 SECRETS = ("cw-s3-access-key-id", "cw-s3-secret-access-key")
-CHECK_BUCKET = "marin-us-east-02a"
+SCAN_PROFILE = Path(__file__).resolve().parent / "profiles" / "cw.yml"
 USER_AGENT = "disky-cw-key/1.0"  # Cloudflare in front of api.coreweave.com refuses urllib's default (error 1010)
 GCLOUD_PYTHON = Path("/opt/homebrew/opt/python@3.12/bin/python3.12")
 
@@ -76,14 +77,31 @@ def exchange(token: str, duration: int, org: str) -> tuple[str, str, str]:
     return key_id, secret, expiry
 
 
-def check(key_id: str, secret: str) -> int:
+def profile_buckets(profile: Path) -> list[str]:
+    """The `s3://` sources' buckets at `CW_ENDPOINT` in a scan profile."""
+    from yaml import safe_load
+    sources = safe_load(profile.read_text()).get("sources") or []
+    return [s["uri"].removeprefix("s3://").split("/", 1)[0] for s in sources
+            if s.get("uri", "").startswith("s3://") and s.get("endpoint", CW_ENDPOINT) == CW_ENDPOINT]
+
+
+def check(key_id: str, secret: str, buckets: list[str]) -> dict[str, str]:
+    """`ListBuckets` and each bucket's `ListObjectsV2` → "ok" or the error code."""
     from boto3 import client
     from botocore.config import Config
+    from botocore.exceptions import ClientError
     s3 = client("s3", endpoint_url=CW_ENDPOINT, region_name="us-east-1", aws_access_key_id=key_id,
                 aws_secret_access_key=secret, config=Config(s3={"addressing_style": "virtual"}, retries={"max_attempts": 3}))
-    buckets = [b["Name"] for b in s3.list_buckets().get("Buckets", [])]
-    s3.list_objects_v2(Bucket=CHECK_BUCKET, MaxKeys=1)
-    return len(buckets)
+    calls = {"ListBuckets": lambda: s3.list_buckets()} | {
+        f"ListObjectsV2 {b}": (lambda b=b: s3.list_objects_v2(Bucket=b, MaxKeys=1)) for b in buckets}
+    out = {}
+    for name, call in calls.items():
+        try:
+            call()
+            out[name] = "ok"
+        except ClientError as e:
+            out[name] = e.response.get("Error", {}).get("Code") or type(e).__name__
+    return out
 
 
 @command
@@ -92,23 +110,33 @@ def check(key_id: str, secret: str) -> int:
 @option('-o', '--org', default=CW_ORG, show_default=True, help="CoreWeave organization id")
 @option('-p', '--project', default="oa-internal-450019", show_default=True, help="Secret Manager project")
 @option('-r', '--role', default="cw-human", show_default=True, help="OpenBao identity OIDC role")
+@option('-s', '--scan-profile', type=Path, default=SCAN_PROFILE, show_default=True, help="Scan profile whose buckets the key must list")
 def main(
     duration: int,
     dry_run: bool,
     org: str,
     project: str,
     role: str,
+    scan_profile: Path,
 ) -> None:
     """Mint a CoreWeave key through OpenBao and install it as cw's scan key (no value printed)."""
+    buckets = profile_buckets(scan_profile)
+    if not buckets:
+        raise ClickException(f"{scan_profile}: no s3:// sources at {CW_ENDPOINT}")
     token = oidc_token(role)
     key_id, secret, expiry = exchange(token, duration, org)
     del token
     err(f"minted a CoreWeave key ({duration}s requested; expiry: {expiry})")
     try:
-        n = check(key_id, secret)
+        results = check(key_id, secret, buckets)
     except Exception as e:
-        raise ClickException(f"the new key failed its check ({type(e).__name__}): {str(e).replace(secret, '<secret>').replace(key_id, '<key id>')[:300]}")
-    err(f"checked: lists {n} buckets and s3://{CHECK_BUCKET}")
+        raise ClickException(f"the new key's check errored ({type(e).__name__}): {str(e).replace(secret, '<secret>').replace(key_id, '<key id>')[:300]}")
+    for name, result in results.items():
+        err(f"  {name}: {result}")
+    refused = [b for b in buckets if results[f"ListObjectsV2 {b}"] != "ok"]
+    if refused:
+        raise ClickException(f"the key can't list {len(refused)} of the profile's {len(buckets)} buckets; not installing")
+    err(f"checked: lists all {len(buckets)} of the profile's buckets")
     if dry_run:
         err("dry run: nothing installed")
         return
