@@ -131,8 +131,11 @@ CW_SECRETS = [
     "cw-s3-r2-secret-access-key",
     "cw-s3-r2-endpoint",
     "cw-s3-slack-search-token",
-    # a CoreWeave API token holding Observability Viewer only: the `quota-check` step's `COREWEAVE_API_TOKEN`
-    # (`cwobject_quota_info`, each zone's quota as CoreWeave states it; #113)
+    # the `quota-check` step's `COREWEAVE_API_TOKEN` (`cwobject_quota_info`, each zone's quota as CoreWeave states it;
+    # #113). For now a token Ryan made as himself, so it carries all his CoreWeave rights, not just the read the step
+    # needs (Ryan's call, 2026-12-09: the simplest route now, with this note to revisit it). Revisit: a dedicated
+    # CoreWeave principal granted only Observability Viewer (an Access Policy), its token here instead, then revoke
+    # Ryan's.
     "cw-s3-coreweave-api-token",
 ]
 secrets = Secrets(
