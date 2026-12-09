@@ -61,6 +61,9 @@ options:
     args: [-U]
     mem: 12GB
     age_pyramids: true
+    # Fixed: the default follows the scan's total, which crosses 3.1 TB (128 ↔ 256 KiB) as compactions come and go, and
+    # each crossing gave or took some folders' own age chart. The finer of the two drops none
+    age_floor: 128KiB
     verify: true
   static-names: {gen: 2026-10-18metab, build_args: [-x, "16,8"]}
   index-sync:
