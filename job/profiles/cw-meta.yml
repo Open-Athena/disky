@@ -37,6 +37,9 @@ machines:
 # No CoreWeave bucket to check, no interval store or over-time groups (the site reads this store per scan), no digest,
 # and the cache warm-up / probe requests carry no `store=`
 skip: [bucket-check, interval-store, over-time, warm-cache, probe, digest]
+# `age-store`: this store's age pyramids as change intervals on R2 (specs/cw-age-history.md, the rehearsal for the
+# primary's); the site's meta `AGE_STORE_PREFIX` reads it
+steps: [age-store]
 secrets:
   SLACK_BOT_TOKEN: cw-s3-slack-bot-token
   CLOUDFLARE_API_TOKEN: cw-s3-cf-pages-token
@@ -69,3 +72,6 @@ options:
   # the store's `STATIC_GEN` in `site/wrangler.toml`'s `STORES_JSON`, rebuilt over every scan once the pre-isolation scans
   # held only cw's slice of `oa-gcs-usage-dvx` (2026-10-18): this appends to it
   static-names: {gen: 2026-10-18meta, build_args: [-x, "16,8"]}
+  # `gen` names the first build only (its `CURRENT.json` is followed after). `execute: false`: the covered scans' pyramids
+  # on both copies are listed, never deleted, until Ryan okays the list
+  age-store: {store: "r2://oa-cw-s3-usage-index/history/meta-age", gen: 2026-12-10cwmeta-age, keep: 2, execute: false, copies: ["r2://oa-cw-s3-usage-index"], mem: 4GB}
