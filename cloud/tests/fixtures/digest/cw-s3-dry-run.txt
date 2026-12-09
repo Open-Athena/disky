@@ -11,7 +11,7 @@
 :pool-chip-5-80: [hero](https://cw.oa.dev/hot-data?d=26090212-1d#over-time): 18% of 500Ti, +36.4 Ti/d [over 2d12h](https://cw.oa.dev/hot-data?d=26090212-2d12h#over-time), ≈11d to full | av_deg40.png?v=4
 9/3 — 852 TiB (+45.5, 5.6%) | :pool-chip-1-80: [e02a](https://cw.oa.dev/main-data?d=260903-12h#over-time): 83.6% of 1P (149.5 Ti free), +91.0 Ti/d [over 12h](https://cw.oa.dev/main-data?d=260903-12h#over-time), ≈2d to full
 :pool-chip-5-80: [hero](https://cw.oa.dev/hot-data?d=260903-12h#over-time): 18% of 500Ti, +30.3 Ti/d [over 3d](https://cw.oa.dev/hot-data?d=260903-3d#over-time), ≈13d to full | av_deg80.png?v=4
-9/4 — 795 TiB (−58.0, 6.8%) | :pool-chip-8-30: [e02a](https://cw.oa.dev/main-data?d=26090412-1d12h#over-time): 77.0% of 1P (209.0 Ti free)
+9/4 — 795 TiB (−58.0, 6.8%) | :pool-chip-8--20: [e02a](https://cw.oa.dev/main-data?d=26090412-1d12h#over-time): 77.0% of 1P (209.0 Ti free)
 :pool-chip-6-80: [hero](https://cw.oa.dev/hot-data?d=26090412-1d12h#over-time): 18% of 500Ti, +20.6 Ti/d [over 4d12h](https://cw.oa.dev/hot-data?d=26090412-4d12h#over-time), ≈20d to full
 [more-data](https://cw.oa.dev/more-data?d=26090412-1d12h#over-time): 2 Ti | av_deg-70.png?v=4
 9/7 — 804 TiB (+8.5, 1.1%) | :pool-chip-8-10: [e02a](https://cw.oa.dev/main-data?d=260907-3d#over-time): 77.2% of 1P (207.5 Ti free)
