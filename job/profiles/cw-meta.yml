@@ -69,6 +69,9 @@ options:
   index:
     webdata: [python, /app/job/cw-webdata.py, "{web}", "{sources}", -l, our storage, -a, "{date}"]
     mem: 8GB
+    # the age pyramids' per-path floor, fixed: this store doubles for days at each static-names compaction, so a floor
+    # following its total flipped 11 times in 77 scans. 64 KiB is its value between compactions (128 KiB during one)
+    age_floor: 64KiB
   # the store's `STATIC_GEN` in `site/wrangler.toml`'s `STORES_JSON`, rebuilt over every scan once the pre-isolation scans
   # held only cw's slice of `oa-gcs-usage-dvx` (2026-10-18): this appends to it
   static-names: {gen: 2026-10-18meta, build_args: [-x, "16,8"]}
