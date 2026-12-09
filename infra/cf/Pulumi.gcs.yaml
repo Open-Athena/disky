@@ -10,3 +10,4 @@ config:
     - {domain: dev.gcs.oa.dev, branch: dev}
   gcs-usage-cf:kvName: oa-gcs-usage-cache
   gcs-usage-cf:r2Bucket: oa-gcs-usage-index   # Worker-served indexes (static name search)
+  gcs-usage-cf:r2Token: false   # the job and site use their own R2 tokens; the publish+read token went 2026-12-09
