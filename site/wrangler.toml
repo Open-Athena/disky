@@ -130,14 +130,14 @@ CF_ACCOUNT_ID = "74981a43be0de7712369306c7b19133d"
 # each scan's served subset into it (`job/cw-run.sh` stage 4c, `dt-cloud
 # publish-r2`), so the reads are byte-equivalent to GCS (same keys). FLIPPED
 # 2026-09-28 (after the dev stack, 2026-09-25). The three secrets below MUST be
-# set on the same environment as these two vars — `cf/sync-secrets -P` — and
+# set on the same environment as these two vars — `job/cw-isolation-credentials.py install-site` — and
 # the vars must never be dropped while the secrets stay: a seam-aware build
 # with the creds but no `STORE_BUCKET` reads R2 with the GCS bucket name and
 # 404s every data route (the 2026-09-25 hotfix incident).
-# Secrets (`cf/sync-secrets -p -P`, or `wrangler pages secret put <NAME> --project-name oa-cw-s3-usage`):
-#   STORE_ENDPOINT          = https://<account id>.r2.cloudflarestorage.com
-#   STORE_ACCESS_KEY_ID     = the `r2_s3_access_key_id` stack output (the R2 API token's id)
-#   STORE_SECRET_ACCESS_KEY = the `r2_s3_secret_access_key` stack output (sha256 of the token value)
+# Secrets, both environments (the key pair by `job/cw-isolation-credentials.py install-site -a <environment>`):
+#   STORE_ENDPOINT          = https://<account id>.r2.cloudflarestorage.com (`wrangler pages secret put`)
+#   STORE_ACCESS_KEY_ID    = the `cw-s3 isolation reader` token's id (stack output `isolation_r2_reader_key_id`)
+#   STORE_SECRET_ACCESS_KEY = sha256 of that token's value (`isolation_r2_reader_secret`); read-only, this bucket only
 # `STORE_PREFIXES` is set above (the base's defaults no longer include `cw-l2/`).
 STORE_BUCKET = "oa-cw-s3-usage-index"   # `r2_bucket` output; R2 ignores the region, SigV4 wants one
 STORE_REGION = "auto"
