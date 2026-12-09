@@ -28,6 +28,8 @@ if source_buckets is not None:
         account_id=account_id, name="Workers R2 Storage Bucket Item Read",
     ).apply(lambda result: _only_permission_group(result, "Workers R2 Storage Bucket Item Read"))
 
+    # `ignore_changes=["policies"]`: Cloudflare re-serializes `resources` (spacing, group order), a perpetual diff. So a
+    # bucket added to a token's list reaches the live token only through `--replace` (then `sync-secrets`).
     def readonly_token(name: str, buckets: list[str]) -> cloudflare.AccountToken:
         return cloudflare.AccountToken(
             name,
@@ -40,7 +42,10 @@ if source_buckets is not None:
             opts=pulumi.ResourceOptions(ignore_changes=["policies"]),
         )
 
-    source_reader = readonly_token("source-reader", source_buckets)
+    # The access collector's archive (`infra/cf/r2-access`): the scan's `access-r2` step reads its aggregates with the
+    # source key. Not a scanned source, so it stays out of `sourceBuckets`.
+    access_archive = cfg.get("accessArchive")
+    source_reader = readonly_token("source-reader", [*source_buckets, *([access_archive] if access_archive else [])])
     index_reader = readonly_token("index-reader", [cfg.require("r2Bucket")])
     private_index = cloudflare.R2ManagedDomain(
         "index-private", account_id=account_id, bucket_name=dash.r2.name, enabled=False,
