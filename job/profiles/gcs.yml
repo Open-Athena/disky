@@ -151,9 +151,9 @@ options:
            static_store: gs://oa-gcs-usage-dvx}
   # superseded generations (specs/done/generation-gc-and-r2-copy.md), past a 3-day grace after cutover: the interval
   # store's (what its current generation was compacted from) and the static name index's, on GCS and the R2 copy. Each
-  # 32-scan compaction otherwise leaves its predecessor (~0.2 TB interval, ~0.6 TB static, × 2 copies) until someone
-  # collects it by hand (Ryan, 2026-11-16). `static_gens`: the lineage root `retire`'s `static_gen` reads, kept with
-  # the current generation
+  # compaction (the interval store's every 32 scans, static names' every 64) otherwise leaves its predecessor (~0.2 TB
+  # interval, ~0.6 TB static, × 2 copies) until someone collects it by hand (Ryan, 2026-11-16). `static_gens`: the
+  # lineage root `retire`'s `static_gen` reads, kept with the current generation
   store-gc: {execute: true, grace: 259200, store: gs://oa-gcs-usage-dvx, copies: [r2://oa-gcs-usage-index],
              static_store: gs://oa-gcs-usage-dvx, static_copies: [r2://oa-gcs-usage-index], static_gens: [2026-10-08c],
              scratch: oa-gcs-usage-scratch}
