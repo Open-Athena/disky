@@ -29,6 +29,7 @@ CW_ORG = "208261"
 CW_ENDPOINT = "https://cwobject.com"
 SECRETS = ("cw-s3-access-key-id", "cw-s3-secret-access-key")
 CHECK_BUCKET = "marin-us-east-02a"
+USER_AGENT = "disky-cw-key/1.0"  # Cloudflare in front of api.coreweave.com refuses urllib's default (error 1010)
 GCLOUD_PYTHON = Path("/opt/homebrew/opt/python@3.12/bin/python3.12")
 
 
@@ -55,7 +56,7 @@ def oidc_token(role: str) -> str:
 
 def exchange(token: str, duration: int, org: str) -> tuple[str, str, str]:
     body = dumps({"oidcToken": token, "orgId": org, "durationSeconds": duration}).encode()
-    req = Request(CW_API, data=body, method="POST", headers={"Content-Type": "application/json", "Accept": "application/json"})
+    req = Request(CW_API, data=body, method="POST", headers={"Content-Type": "application/json", "Accept": "application/json", "User-Agent": USER_AGENT})
     try:
         with urlopen(req, timeout=30) as resp:
             payload = loads(resp.read())
