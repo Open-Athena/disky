@@ -78,6 +78,9 @@ options:
     webdata: [dt-cloud, path-index, -d, "{scan}", -l, "{data}/raw/{scan}/open-athena/*.parquet", -o, "{web}"]
     mem: 8GB
     args: [-T, "{work}/duckdb-tmp"]
+    # The age charts' smallest path, fixed: unset, it follows the scan's total and doubles as that crosses 199 TB, and
+    # each flip rewrites the age history. It doesn't rise with the store; raise it if that grows tenfold.
+    age_floor: 8MiB
   static-names:
     gen: 2026-10-18hfb   # this lineage's root; add follows compaction successors
     current_key: static-names/primary-CURRENT.json

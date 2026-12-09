@@ -50,7 +50,8 @@ env:
 pass: [DT_RECORD, DT_ALERTS]
 labels: {deployment: hf}
 options:
-  index: {mode: path-index, args: [-U], mem: 8GB, age_pyramids: true, verify: true}
+  # `age_floor`: fixed, as `hf.yml`'s; unset, it would double as these buckets' total crosses 6.07 GB (4.8 GB on 2026-12-09)
+  index: {mode: path-index, args: [-U], mem: 8GB, age_pyramids: true, age_floor: 256B, verify: true}
   static-names: {gen: 2026-10-18hfmetab, current_key: static-names/meta-CURRENT.json, mem: 8GB, build_args: [-x, "16,8"]}
   interval-store: {store: "r2://oa-hf-usage-index/history/meta", source: data, timeout: 60m, mem: 8GB}
   age-store: {store: "r2://oa-hf-usage-index/history/meta-age", gen: 2026-10-21hfmeta-age, keep: 2, execute: true, copies: ["r2://oa-hf-usage-index"]}
