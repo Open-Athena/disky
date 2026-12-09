@@ -27,16 +27,27 @@ Very little of it changes. Cells new or changed from one scan to the next, all e
 | 11-21 19Z → 11-22 00Z (a median step by object count) | 80,829 | 0.6% |
 | 11-14 18Z → 11-15 00Z (the second-largest step since 11-01) | 257,471 | 2.7% |
 
-## What it would cost (estimates, not measured)
+## What it costs (measured 2026-12-09, `job/cw-age-submit.sh bench`, n2-highmem-8)
 
-- **Size:** about 15M open cells plus ~0.1M versions a scan over 390 scans: ~50M rows, so low single-digit GB on R2, against ~138 GB now. Later scans add megabytes.
-- **First build:** the step exports and compares every covered scan before it publishes. Over 390 scans that is ~6.8 billion input cells (69 GB at ~10 bytes a cell): hours, so its own Batch job, never a scan's `post` task. Building only the newest scans first, or thinning the oldest, is the way to shorten it.
-- **Each append:** 14.7M cells to read, append and verify, ~54× hf's ~270K. Minutes, at a `threads` / `mem` well above the 2 / 2 GB defaults (`options.age-store`). To be measured before it joins the scan.
+| run | wall | peak RSS | store after |
+|---|---|---|---|
+| build over 1 scan | 117 s | 11 GB | 454 MB |
+| build over 10 | 586 s | 23 GB | 809 MB |
+| append 1, 8 threads / 40 GB | 132 s | 13 GB | 942 MB |
+| append 1, 4 threads / 16 GB (the `post` task's size) | 153 s | 12 GB | 942 MB |
+
+Every scan was compared cell for cell. The bench read its inputs from local disk, so a scan adds the fetch and the mirror of the store.
+
+- **Append:** ~3–4 min in `post`, after the map and the digest. To check on the first real run.
+- **First build:** one pass over all pending scans, whose memory doubles from 1 scan to 10, so not 390 at once: a base over ~20, then `-t` chunks (~2 min a scan, ~13 h, ~$7) in its own job, restartable between chunks.
+- **Size:** unknown for the full history. The bench's scans include floor flips (below), which is most of its growth. Measure after the first chunks.
+
+**The floor flipped.** The pyramids keep folders over 2^(round(log2 total) − 24) bytes. cw's total sits at 2^50.5 (1,448 TiB), so the floor moved between 64 and 128 MiB 14 times from 11-24 to 12-09, each time closing or reopening ~2.8M cells. Fixed at 64 MiB (`options.index.age_floor`) from the next image on; the scans already written keep their flips.
 
 ## Order
 
 1. **cw-meta.** It saves almost nothing (0.02 GB); it's the rehearsal. Add `age-store` to `job/profiles/cw-meta.yml` (`skip` has no bearing on it) with `execute: false`, and the meta store's `AGE_STORE_PREFIX` in `[env.preview]` only. Compare `/api/age-pyramid?store=meta` on dev and prod at the oldest, a middle and the newest scan, then prod.
-2. **Primary, measured on scratch.** One Batch job over ~10 recent scans, writing to the scratch bucket: rows, bytes, wall time, peak memory and disk, for the build and for one append. Go only if an append fits the `post` task without lengthening the scan by more than a few minutes.
-3. **Primary, on dev.** The full build in its own job to a new prefix on R2, then `AGE_STORE_PREFIX` on the dev stack. Same answers as prod at the root and several drilled paths, and an old-versus-new cold latency table, since the Map's age chart reads this.
+2. **Primary, measured.** Done (above). Then one scan on the fixed floor before the first build, so the store doesn't start with more flips.
+3. **Primary, on dev.** The full build in its own job, in chunks, to a new prefix on R2 (its real size checked after the first few), then `AGE_STORE_PREFIX` on the dev stack. Same answers as prod at the root and several drilled paths, and an old-versus-new cold latency table, since the Map's age chart reads this.
 4. **Prod reads it**, with the per-scan files still written and kept.
 5. **Retire the per-scan files**: `execute: true`, newest 2 kept. It deletes ~138 GB over both copies, so it needs Ryan's go with the exact list first.

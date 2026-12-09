@@ -108,6 +108,10 @@ options:
     webdata: [python, /app/job/cw-webdata.py, "{web}", "{sources}", -l, Marin CoreWeave, -a, "{date}"]
     lifecycle: true
     mem: 16GB
+    # the age pyramids' per-path floor, fixed at what cw's total gives today: by default it follows the total, and at
+    # 1,448 TiB (2^50.5) it flipped between 64 and 128 MiB 14 times from 11-24 to 12-09, dropping and restoring 130-260K
+    # folders' age charts (and rewriting them in the age store, specs/cw-age-history.md)
+    age_floor: 64MiB
   # The scan submits its due carries (not waited on); a due compaction (hours: 10-29's level 5 ran past 2 h) is deferred to
   # `compact_cmd`, its own coordinator job, never inside a scan's 6 h task. (`merge: false`, 10-24 → 10-29, left the carries
   # to nothing: 35 level-0 runs, and search refused every scan.) The fold is a candidate (`compact_candidate` in
