@@ -63,5 +63,6 @@ options:
   # each scan appended to the meta store's own interval store (a secondary's namespace: its root prefix), from the
   # data store's per-scan sorts, as `r2.yml`'s
   interval-store: {store: r2://oa-r2-usage-index/meta, source: data, mem: 12GB}
-  age-store: {store: "r2://oa-r2-usage-index/history/meta-age", gen: 2026-11-08age, keep: 2, execute: false, copies: ["r2://oa-r2-usage-index"], mem: 4GB, threads: 2}
+  # as `r2.yml`'s: executing since 2026-12-10
+  age-store: {store: "r2://oa-r2-usage-index/history/meta-age", gen: 2026-11-08age, keep: 2, execute: true, copies: ["r2://oa-r2-usage-index"], mem: 4GB, threads: 2}
   index-gc: {dry: true}
