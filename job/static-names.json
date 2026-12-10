@@ -39,7 +39,7 @@
  "anchors": true,
  "src": [],
  "hex_runs": "16,8",
- "compact_level": 5,
+ "compact_level": 6,
  "compact_candidate": true,
  "standard_stages": [],
  "drill_checkpoint": "oa-cw-s3-usage-scratch",
