@@ -10,8 +10,11 @@ name: Healthcheck
 # (exit 0) when its secret is absent. Each entry checks out its own deploy
 # branch, rather than the front door's own copy of the shared code.
 on:
-  # Hourly at :17 by the fleet clock Worker (`fleet/cron`, `HEALTH_CRON`), which dispatches this through the API: GitHub's
-  # `schedule:` ran late or not at all under load. Run it by hand too.
+  # GitHub's own clock, which runs late or skips an hour under load, but needs no token. The fleet clock Worker
+  # (`fleet/cron`, `HEALTH_CRON`) dispatches this on time at :17 when it holds a live `HEALTH_DISPATCH_TOKEN`; with one
+  # installed, drop this `schedule:`, or each hour runs twice.
+  schedule:
+    - cron: "17 * * * *"
   workflow_dispatch:
 
 jobs:
