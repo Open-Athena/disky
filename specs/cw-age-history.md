@@ -1,6 +1,6 @@
 # cw: age history as change intervals (a parity gap)
 
-Status: gap, not started (2026-12-09; Ryan asked why cw has no age store, #117). `specs/deployment-cs3-harmonization.md` has listed cw's age history as not landed since 2026-11-12, with no reason for the primary. For cw-meta it says the profile skips interval and age history "by design; the site reads meta per scan": that fits the interval store, but the age store stands alone, and gcs-meta, hf-meta and r2-meta run it. Nothing below blocks either.
+Status: cw-meta appends to its age store after every scan and the dev stack reads it (production doesn't yet); the primary's first build started 2026-12-11 (step 3 below). Opened 2026-12-09, when Ryan asked why cw has no age store (#117). `specs/deployment-cs3-harmonization.md` has listed cw's age history as not landed since 2026-11-12, with no reason for the primary. For cw-meta it says the profile skips interval and age history "by design; the site reads meta per scan": that fits the interval store, but the age store stands alone, and gcs-meta, hf-meta and r2-meta run it. Nothing below blocks either.
 
 ## What the others do
 
@@ -47,7 +47,7 @@ Every scan was compared cell for cell. The bench read its inputs from local disk
 ## Order
 
 1. **cw-meta.** It saves almost nothing (0.02 GB); it's the rehearsal. Add `age-store` to `job/profiles/cw-meta.yml` (`skip` has no bearing on it) with `execute: false`, and the meta store's `AGE_STORE_PREFIX` in `[env.preview]` only. Compare `/api/age-pyramid?store=meta` on dev and prod at the oldest, a middle and the newest scan, then prod.
-2. **Primary, measured.** Done (above). Then one scan on the fixed floor before the first build, so the store doesn't start with more flips.
-3. **Primary, on dev.** The full build in its own job, in chunks, to a new prefix on R2 (its real size checked after the first few), then `AGE_STORE_PREFIX` on the dev stack. Same answers as prod at the root and several drilled paths, and an old-versus-new cold latency table, since the Map's age chart reads this.
+2. **Primary, measured.** Done (above), and `2026-12-11T1301` is the first scan on the fixed floor, so the store's newest state is the one later scans append to.
+3. **Primary, on dev.** The full build in its own job (`job/cw-age-submit.sh build`: 392 scans, 20 at a time, to `history/primary-age` on R2, its real size checked after the first few chunks), then `AGE_STORE_PREFIX` on the dev stack. Same answers as prod at the root and several drilled paths, and an old-versus-new cold latency table, since the Map's age chart reads this.
 4. **Prod reads it**, with the per-scan files still written and kept.
 5. **Retire the per-scan files**: `execute: true`, newest 2 kept. It deletes ~138 GB over both copies, so it needs Ryan's go with the exact list first.
