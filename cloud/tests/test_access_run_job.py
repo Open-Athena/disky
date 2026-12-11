@@ -14,6 +14,7 @@ import pytest
     (3, 'taken', 'failed', 0, '2026-11-09T0820'),
     (0, 'taken', 'done', 1, '2026-11-09T0820'),  # a host snapshot failure: recorded, not posted, ingest goes on
     (0, 'taken', 'done', 1, '2026-11-09T0005'),  # ... posted once a day, by the 00 UTC run
+    (0, 'taken', 'done', None, '2026-11-09T0005'),  # no projects named: no host snapshot
 ])
 def test_access_job_lifecycle(tmp_path, rc, lease, expected_status, hosts_rc, run_id):
     script = Path(__file__).resolve().parents[2] / 'job' / 'access-run.sh'
@@ -38,15 +39,14 @@ if args[:2]==['access','ingest']:
     calls = tmp_path / 'calls.jsonl'
     result = run(['bash', str(script)], cwd=tmp_path, env={
         **os.environ, 'PATH': f'{tmp_path}:{os.environ["PATH"]}', 'CALLS': str(calls), 'RC': str(rc),
-        'LEASE': lease or '', 'HOSTS_RC': str(hosts_rc), 'ACCESS_RUN_ID': run_id, 'BATCH_JOB_UID': 'uid',
+        'LEASE': lease or '', 'HOSTS_RC': str(hosts_rc), 'ACCESS_HOSTS_PROJECTS': '' if hosts_rc is None else 'p', 'ACCESS_RUN_ID': run_id, 'BATCH_JOB_UID': 'uid',
         'SITE_URL': 'https://gcs.oa.dev', 'PARALLEL': '1',
     }, capture_output=True, text=True)
     actual = [json.loads(line) for line in calls.read_text().splitlines()]
     note = 'skipped (busy): ingest lease held by another run' if lease == 'held' else 'ingest lease taken; all configured buckets checked' if rc == 0 else ''
-    expected = [
-        ['image-sha'], ['scan-run', 'start', '-B', '-k', 'access-ingest', run_id],
-        ['scan-run', 'phase-begin', 'access-hosts'], ['access', 'hosts'], ['scan-run', 'phase-end', '-x', str(hosts_rc), 'access-hosts'],
-    ]
+    expected = [['image-sha'], ['scan-run', 'start', '-B', '-k', 'access-ingest', run_id]]
+    if hosts_rc is not None:
+        expected += [['scan-run', 'phase-begin', 'access-hosts'], ['access', 'hosts'], ['scan-run', 'phase-end', '-x', str(hosts_rc), 'access-hosts']]
     if hosts_rc and run_id.endswith('T0005'):
         expected.append(['notify', '-t', 'gcs access hosts',
                          f"host snapshot failed (exit {hosts_rc}): requester IPs this hour won't map to VMs · https://gcs.oa.dev/scans/uid"])
