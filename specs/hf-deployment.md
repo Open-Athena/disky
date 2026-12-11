@@ -42,7 +42,7 @@ Decisions, and where they differ from what was asked:
 
 ## Billing / quota
 
-The org's billing page (read 2026-10-14) showed public storage 15.7 TB of 253 TB (including a 245 TB contract add-on), private 0.02 TB of 5.1 TB (including a 5 TB add-on), and egress 5.12 TB of 30 TB this month. On 2026-12-05 it showed public 97.3 TB of 251.9 TB (the add-on runs until 2027-09-07), private 80.8 TB of 100.1 TB (a 100 TB grant from HF, 2026-12-04 to 2027-02-10), and no egress allowance. The Hub has no API for these (the page renders them for a signed-in admin; the job's read token gets the logged-out page), so the allowances are declared values in `site/src/stores/hf.tsx` (`HF_ALLOWANCES`, with the source in its comment) and `job/digest.yml`'s quotas, shown in the About panel and the root view's meters.
+The org's billing page (read 2026-10-14) showed public storage 15.7 TB of 253 TB (including a 245 TB contract add-on), private 0.02 TB of 5.1 TB (including a 5 TB add-on), and egress 5.12 TB of 30 TB this month. On 2026-12-05 it showed public 97.3 TB of 251.9 TB (the add-on runs until 2027-09-07), private 80.8 TB of 100.1 TB (a 100 TB grant from HF, 2026-12-04 to 2027-02-10), and no egress allowance. On 2026-12-11 it showed public 97.3 TB of 283 TB (the same add-on; 38 TB without it), private 80.8 TB of 526 TB (a 500 TB contract add-on, 2026-12-10 to 2027-12-10, in place of the 100 TB grant; 26 TB without it). The Hub has no API for these (the page renders them for a signed-in admin; the job's read token gets the logged-out page), so the allowances are declared values in `site/src/stores/hf.tsx` (`HF_ALLOWANCES`, with the source in its comment) and `job/digest.yml`'s quotas, shown in the About panel and the root view's meters.
 
 ## Apply checklist
 
