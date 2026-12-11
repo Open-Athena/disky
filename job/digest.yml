@@ -36,7 +36,7 @@ pin: true
 # the quota alert: one reply also sent to the channel (thrds `post(broadcast=True)`) while any pool's `≈Nd to full`
 # reads `alert_days` or less (its fastest net fill since any scan of the last 7 days, one under a day back only once
 # it added a quarter of what's free, one a day or more back that reads a fill (the pool holds more now than then) only
-# while the pool still grows by over 1/100,000 of its quota a day or a scan: `runway`'s defaults, `digest.RunwayRules`;
+# while the pool's recent rate is at least 1% of that look-back's: `runway`'s defaults, `digest.RunwayRules`;
 # the runway its chip's color reads;
 # rounded, so 3 means under 3.5 days: a Friday-evening alert still leaves Monday, Ryan 2026-11-29), edited as its
 # numbers move, struck through (kept) once every pool is further out. No fill trigger (`alert_pct`): 02a sits at
@@ -47,9 +47,11 @@ alert_days: 3
 runway_text_days: 60
 # which look-backs a pool's runway is measured over (`digest.RunwayRules`; these are its defaults): every scan back to
 # `reach_days`; one under `short_days` back only once the pool filled `short_share` of what's free since it; a longer one
-# that reads a fill (the pool holds more now than then) only while the pool grew by over `flat_share` of its quota in its
-# last `short_days` or at its latest scan (null: always). Write the share out: YAML reads `1e-5` as text
-runway: {reach_days: 7, short_days: 1, short_share: 0.25, flat_share: 0.00001}
+# that reads a fill (the pool holds more now than then) only while the pool's recent rate (the larger of its last
+# `short_days`' and its latest scan's) is at least `trend_share` of that look-back's own (null: always). When that drops
+# one, the pool has stopped or is between bursts: two or more writes in `repeat_days` (null: off), each at least
+# `repeat_share` of the biggest, and a quiet no longer than `repeat_quiet` of their longest gap, keep their pace
+runway: {reach_days: 7, short_days: 1, short_share: 0.25, trend_share: 0.01, repeat_days: 14, repeat_share: 0.5, repeat_quiet: 1.5}
 # a scheduled quota change (a quota's `changes`) this many days out or nearer is named in the replies and the OP, and raises
 # the alert when a pool would be full under it (the default)
 quota_notice_days: 30

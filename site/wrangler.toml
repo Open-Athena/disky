@@ -107,8 +107,8 @@ VIEWER_DOMAINS = "coreweave.com"
 STAGING = "1"
 # Staged-plan review in Slack (specs/done/staged-slack.md): one thread per staged plan in #cw-usage (`SLACK_STAGED_CHANNEL`,
 # where the deployment's users read; Ryan 2026-11-26: #cw-s3-admin is mostly sessions' activity); service activity stays in
-# #cw-s3-admin. `EXECUTOR` = the Store's executor, which says the Slack buttons may dispatch (plan-sweep). Secrets:
-# SLACK_BOT_TOKEN, SLACK_SIGNING_SECRET.
+# #cw-s3-admin. `EXECUTOR` = the Store's executor. Secrets: SLACK_BOT_TOKEN, and SLACK_SIGNING_SECRET for
+# the buttons that messages from before 2026-12-11 still carry (a click is answered with a link to /staged).
 SLACK_ADMIN_CHANNEL = "C0C53CPM886"
 SLACK_STAGED_CHANNEL = "C0C1YR7D0KU"
 EXECUTOR = "plan-sweep"
@@ -193,7 +193,7 @@ id = "1dbc4c60884c4f3ba61aa1aa79f494bc"
 #     submit/cancel for /api/sweep/*; `batch.jobsEditor` + actAs `gcs-usage-job`)
 #   SLACK_BOT_TOKEN — the deployment's Slack app bot token (`chat:write`,
 #     `users:read`, `users:read.email`); unset = no staged-plan threads
-#   SLACK_SIGNING_SECRET — that app's signing secret; unset = `/slack/actions` 503s
+#   SLACK_SIGNING_SECRET — that app's signing secret, for old messages' buttons; unset = `/slack/actions` 503s
 
 # ---------------------------------------------------------------------------
 # Preview environment — the dev stack (`site/deploy --dev` → `--branch dev` →
@@ -269,8 +269,8 @@ VIEWER_DOMAINS = "coreweave.com"
 STAGING = "1"
 # Staged-plan review in Slack (specs/done/staged-slack.md): one thread per staged plan in #cw-usage (`SLACK_STAGED_CHANNEL`,
 # where the deployment's users read; Ryan 2026-11-26: #cw-s3-admin is mostly sessions' activity); service activity stays in
-# #cw-s3-admin. `EXECUTOR` = the Store's executor, which says the Slack buttons may dispatch (plan-sweep). Secrets:
-# SLACK_BOT_TOKEN, SLACK_SIGNING_SECRET.
+# #cw-s3-admin. `EXECUTOR` = the Store's executor. Secrets: SLACK_BOT_TOKEN, and SLACK_SIGNING_SECRET for
+# the buttons that messages from before 2026-12-11 still carry (a click is answered with a link to /staged).
 SLACK_ADMIN_CHANNEL = "C0C53CPM886"
 SLACK_STAGED_CHANNEL = "C0C1YR7D0KU"
 EXECUTOR = "plan-sweep"
