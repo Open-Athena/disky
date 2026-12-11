@@ -430,15 +430,15 @@ def test_failed_run_alerts_the_alert_channel_once_naming_its_phase(monkeypatch, 
                 raise CalledProcessError(7, ["path-index", "xoxb-secret"])
     assert posts == [{
         "url": "https://slack.com/api/chat.postMessage", "auth": "Bearer xoxb-secret", "channel": "C0R2ALERTS",
-        "text": "*❌ OA R2 scan 2026-10-13T0716*\npath-index failed (exit 7): CalledProcessError · "
+        "text": "path-index failed (exit 7): CalledProcessError · "
                 "<https://console.cloud.google.com/logs/query;query=labels.job_uid%3D%22own-uid%22?project=oa-internal-450019|task logs>",
         "unfurl_links": False, "unfurl_media": False,
         "metadata": {"event_type": "disky_alert", "event_payload": {
             "group": "own-uid", "title": "❌ OA R2 scan 2026-10-13T0716", "priority": 1, "links": [], "lines": [{
                 "message": "path-index failed (exit 7): CalledProcessError", "url_title": "task logs",
                 "url": "https://console.cloud.google.com/logs/query;query=labels.job_uid%3D%22own-uid%22?project=oa-internal-450019",
-            }]}},
-        "icon_emoji": ":x:",
+            }], "sender": "OA R2 scan 2026-10-13T0716"}},
+        "username": "OA R2 scan 2026-10-13T0716", "icon_emoji": ":x:",
     }]
 
 
@@ -521,7 +521,9 @@ def test_a_failed_step_records_its_phase_failed_warns_once_and_the_scan_stands(m
     assert rc == 3
     assert sink.query("SELECT status, failed_phase, error FROM scan_runs") == [{"status": "succeeded", "failed_phase": None, "error": None}]
     assert sink.query("SELECT phase, status, note FROM scan_run_phases") == [{"phase": "probe", "status": "failed", "note": "failed (exit 3)"}]
-    assert [post["text"].split(" · ")[0].split("\n") for post in posts] == [["*⚠️ OA R2 scan 2026-10-16T0715*", "probe failed (exit 3): a page load 5xx'd"]]
+    assert [(post["username"], post["icon_emoji"], post["text"].split(" · ")[0]) for post in posts] == [
+        ("OA R2 scan 2026-10-16T0715", ":warning:", "probe failed (exit 3): a page load 5xx'd"),
+    ]
 
 
 @pytest.mark.parametrize("live", [False, True])
