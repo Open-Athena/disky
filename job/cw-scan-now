@@ -7,7 +7,8 @@
 #      us-east1: a scan over a running one leaves static-names busy and the run alerted. Other deployments' jobs in the
 #      project (gcs's and hf's scans) don't hold it.
 #   3. Signs in to OpenBao (role `human-s3`) unless its login is still valid: a browser sign-in, or with -B the
-#      URL printed, to open by hand (the login waits for it).
+#      URL printed, to open by hand. The login waits 2 minutes for it; with -B a missed one prints a fresh URL, 3 tries
+#      in all (the newest URL in the log is the live one).
 #   4. Mints a 12 h key and installs it as cw's scan key (`job/cw-s3-key-openbao.py`).
 #   5. Executes the `cw-usage-snapshot-submit` Cloud Run job as a manual run, triggered by the OpenBao login's
 #      address, and prints the scan's Batch job id.
@@ -74,7 +75,11 @@ if bao token lookup > /dev/null 2>&1; then
 else
   log "signing in to OpenBao (human-s3)"
   if [ -n "$no_browser" ]; then
-    bao login -no-print -method=oidc role=human-s3 skip_browser=true || { log "OpenBao sign-in failed"; exit 1; }
+    for try in 1 2 3; do
+      log "sign-in try $try/3: open the URL below within 2 minutes"
+      bao login -no-print -method=oidc role=human-s3 skip_browser=true && break
+      [ $try = 3 ] && { log "OpenBao sign-in failed"; exit 1; }
+    done
   else
     bao login -no-print -method=oidc role=human-s3 || { log "OpenBao sign-in failed"; exit 1; }
   fi
