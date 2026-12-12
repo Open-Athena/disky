@@ -1,0 +1,122 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["click"]
+# ///
+"""Delete CoreWeave object-storage folders with cw's key.
+
+The key is Secret Manager's latest `cw-s3-access-key-id` / `cw-s3-secret-access-key` (what `job/cw-s3-key-openbao.py`
+installs). It goes only into `aws`'s environment; nothing here prints it.
+
+Each PATH is a folder, `s3://BUCKET/PREFIX/`: everything under it is deleted. A bucket root, or a path without the
+trailing `/` (`run-1` would also match `run-10`), is refused. Per path: list it (objects, bytes), `aws s3 rm
+--recursive` (`-c` requests in flight; per-object errors to `-l`'s log), list it again. `-n` lists only.
+"""
+import os
+import re
+import subprocess
+import sys
+from functools import partial
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+
+from click import ClickException, argument, command, option
+
+err = partial(print, file=sys.stderr)
+
+PATH_RE = re.compile(r'^s3://([a-z0-9][a-z0-9.-]+)/(.+/)$')
+
+
+def secret(name: str, project: str) -> str:
+    env = {**os.environ, 'CLOUDSDK_PYTHON': os.environ.get('CLOUDSDK_PYTHON') or '/opt/homebrew/opt/python@3.12/bin/python3.12'}
+    r = subprocess.run(['gcloud', 'secrets', 'versions', 'access', 'latest', '--secret', name, '--project', project],
+                       capture_output=True, text=True, env=env)
+    if r.returncode:
+        raise ClickException(f'reading Secret Manager {name} failed (exit {r.returncode}): {r.stderr.strip()[-300:]}')
+    return r.stdout.strip()
+
+
+def summarize(aws: list[str], path: str, log: Path) -> tuple[int, int]:
+    """(objects, bytes) under PATH, from `aws s3 ls --recursive --summarize` (its listing kept in LOG)."""
+    with log.open('w') as f:
+        r = subprocess.run([*aws, 's3', 'ls', '--recursive', '--summarize', path], stdout=f, stderr=subprocess.PIPE, text=True)
+    text = log.read_text()
+    objects = re.search(r'Total Objects: (\d+)', text)
+    size = re.search(r'Total Size: (\d+)', text)
+    if r.returncode or not objects or not size:
+        raise ClickException(f'listing {path} failed (exit {r.returncode}): {r.stderr.strip()[-300:]}')
+    return int(objects.group(1)), int(size.group(1))
+
+
+def tb(n: int) -> str:
+    return f'{n / 1e12:.1f} TB ({n / 2**40:.1f} TiB)'
+
+
+@command(help=__doc__)
+@option('-c', '--concurrency', type=int, default=64, show_default=True, help="Delete requests in flight (`aws`'s `max_concurrent_requests`)")
+@option('-e', '--endpoint', default='https://cwobject.com', show_default=True, help="CoreWeave S3 endpoint")
+@option('-l', '--log-dir', type=Path, default=Path('tmp/cw-rm'), show_default=True, help="Listings and per-object errors, one file per path")
+@option('-n', '--dry-run', is_flag=True, help="List each path's objects and bytes; delete nothing")
+@option('-p', '--project', default='oa-internal-450019', show_default=True, help="Secret Manager project")
+@argument('paths', nargs=-1, required=True)
+def main(
+    concurrency: int,
+    endpoint: str,
+    log_dir: Path,
+    dry_run: bool,
+    project: str,
+    paths: tuple[str, ...],
+):
+    bad = [p for p in paths if not PATH_RE.match(p)]
+    if bad:
+        raise ClickException(f"not a folder path `s3://BUCKET/PREFIX/` (bucket roots refused; end with `/`): {' '.join(bad)}")
+    log_dir.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile('w', suffix='.config', delete=False) as cfg:
+        cfg.write(f'[default]\nregion = us-east-1\ns3 =\n  addressing_style = virtual\n'
+                  f'  max_concurrent_requests = {concurrency}\n  max_queue_size = 10000\n')
+    env = {k: v for k, v in os.environ.items() if not k.startswith('AWS_')}
+    env.update(AWS_ACCESS_KEY_ID=secret('cw-s3-access-key-id', project),
+               AWS_SECRET_ACCESS_KEY=secret('cw-s3-secret-access-key', project),
+               AWS_DEFAULT_REGION='us-east-1', AWS_CONFIG_FILE=cfg.name)
+    os.environ.clear()
+    os.environ.update(env)
+    aws = ['aws', '--endpoint-url', endpoint]
+    freed = failed = 0
+    try:
+        for path in paths:
+            stem = re.sub(r'[^A-Za-z0-9._-]+', '_', path.removeprefix('s3://').rstrip('/'))
+            objects, size = summarize(aws, path, log_dir / f'{stem}.ls.txt')
+            err(f'{path}: {objects:,} objects, {tb(size)}')
+            if dry_run or not objects:
+                continue
+            # One object first, so a key without delete rights stops here rather than failing every object
+            bucket = PATH_RE.match(path).group(1)
+            first = next(line.rstrip('\n').split(maxsplit=3)[3] for line in (log_dir / f'{stem}.ls.txt').open()
+                         if len(line.split(maxsplit=3)) == 4 and re.match(r'\d{4}-\d\d-\d\d ', line))
+            probe = subprocess.run([*aws, 's3api', 'delete-object', '--bucket', bucket, '--key', first],
+                                   capture_output=True, text=True)
+            if probe.returncode:
+                failed += 1
+                err(f'  refused: deleting one object failed (exit {probe.returncode}): {probe.stderr.strip()[-300:]}')
+                break
+            errors = log_dir / f'{stem}.rm.log'
+            with errors.open('w') as f:
+                r = subprocess.run([*aws, 's3', 'rm', '--recursive', '--only-show-errors', path], stdout=f, stderr=subprocess.STDOUT)
+            left, left_size = summarize(aws, path, log_dir / f'{stem}.after.txt')
+            n_err = sum(1 for _ in errors.open())
+            freed += size - left_size
+            err(f'  deleted {objects - left:,} objects, {tb(size - left_size)}; {left:,} left'
+                + (f'; exit {r.returncode}, {n_err:,} error lines in {errors}' if r.returncode or n_err else ''))
+            if r.returncode or left:
+                failed += 1
+                if n_err:
+                    err('  first error: ' + errors.read_text().splitlines()[0][:300])
+    finally:
+        os.unlink(cfg.name)
+    if not dry_run:
+        err(f'freed {tb(freed)}' + (f'; {failed} path(s) not fully deleted' if failed else ''))
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == '__main__':
+    main()
