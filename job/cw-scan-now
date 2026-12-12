@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# One manual cw scan on a freshly minted CoreWeave key: the OpenBao stopgap (specs/cw-key-per-run.md) while
+# `cw-usage-snapshot`'s cron stays paused.
+#
+#   1. With -W HOURS, waits until no Batch job is in flight and the newest cw scan started at least HOURS ago.
+#   2. Refuses while any Batch job (but `cw-age-build-*`) is in flight in us-central1 / us-east1: a scan over a
+#      running one leaves static-names busy and the run alerted.
+#   3. Signs in to OpenBao (role `human-s3`) unless its login is still valid: a browser sign-in, or with -B the
+#      URL printed, to open by hand (the login waits for it).
+#   4. Mints a 12 h key and installs it as cw's scan key (`job/cw-s3-key-openbao.py`).
+#   5. Executes the `cw-usage-snapshot-submit` Cloud Run job as a manual run, triggered by the OpenBao login's
+#      address, and prints the scan's Batch job id.
+#
+# No key or token value is printed. Logs go to tmp/cw-scan-now/.
+#
+# Usage: job/cw-scan-now [-B] [-W HOURS]
+
+PROJECT=oa-internal-450019
+REGION=us-central1
+REGIONS=(us-central1 us-east1)
+export BAO_ADDR=${BAO_ADDR:-https://openbao.oa.dev}
+export CLOUDSDK_PYTHON=${CLOUDSDK_PYTHON:-/opt/homebrew/opt/python@3.12/bin/python3.12}
+
+no_browser=
+wait_hours=
+while getopts "BW:" o; do
+  case $o in
+    B) no_browser=1 ;;
+    W) wait_hours=$OPTARG ;;
+    *) echo "usage: $0 [-B] [-W HOURS]" >&2; exit 2 ;;
+  esac
+done
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+logs=$root/tmp/cw-scan-now
+mkdir -p "$logs" || exit 1
+stamp=$(date -u +%Y%m%dT%H%M%SZ)
+log() { echo "$(date -u +%H:%M:%SZ) $*" >&2; }
+
+in_flight() {
+  local out= r
+  for r in "${REGIONS[@]}"; do
+    out+=$(gcloud batch jobs list --project $PROJECT --location "$r" \
+      --filter='status.state:(RUNNING QUEUED SCHEDULED)' --format='value(name.basename())') || return 1
+    out+=$'\n'
+  done
+  grep -v -e '^cw-age-build-' -e '^$' <<< "$out" || true
+}
+
+newest_scan_age_hours() {
+  local t
+  t=$(gcloud batch jobs list --project $PROJECT --location $REGION --filter='name:cw-usage-snapshot-' \
+        --format='value(createTime)' | sort | tail -1) || return 1
+  [ -n "$t" ] || { echo 9999; return; }
+  python3 -c 'import sys, datetime as d; t = d.datetime.fromisoformat(sys.argv[1][:19] + "+00:00"); print(int((d.datetime.now(d.timezone.utc) - t).total_seconds() // 3600))' "$t"
+}
+
+if [ -n "$wait_hours" ]; then
+  while :; do
+    busy=$(in_flight) || { log "couldn't list Batch jobs"; exit 1; }
+    age=$(newest_scan_age_hours) || { log "couldn't read the newest scan's start"; exit 1; }
+    if [ -z "$busy" ] && [ "$age" -ge "$wait_hours" ]; then break; fi
+    log "waiting: newest scan ${age}h old (want ${wait_hours}h), in flight: ${busy:-none}"
+    sleep 600
+  done
+fi
+
+busy=$(in_flight) || { log "couldn't list Batch jobs"; exit 1; }
+if [ -n "$busy" ]; then log "in flight, not scanning: $(echo $busy)"; exit 3; fi
+
+if bao token lookup > /dev/null 2>&1; then
+  log "OpenBao login still valid"
+else
+  log "signing in to OpenBao (human-s3)"
+  if [ -n "$no_browser" ]; then
+    bao login -no-print -method=oidc role=human-s3 skip_browser=true || { log "OpenBao sign-in failed"; exit 1; }
+  else
+    bao login -no-print -method=oidc role=human-s3 || { log "OpenBao sign-in failed"; exit 1; }
+  fi
+fi
+
+by=$(bao token lookup -format=json 2>/dev/null | python3 -c 'import json, sys; n = json.load(sys.stdin)["data"].get("display_name") or ""; print(n.removeprefix("oidc-"))')
+case "$by" in *@*) ;; *) log "the OpenBao login names no address"; exit 1 ;; esac
+
+"$root/job/cw-s3-key-openbao.py" 2>&1 | tee "$logs/$stamp-mint.log" >&2
+[ "${PIPESTATUS[0]}" = 0 ] || { log "mint failed; not scanning"; exit 1; }
+
+execution=$(gcloud run jobs execute cw-usage-snapshot-submit --region $REGION --project $PROJECT \
+  --update-env-vars "DT_TRIGGER=manual,DT_TRIGGER_BY=$by" --wait --format='value(metadata.name)' 2> "$logs/$stamp-execute.log")
+[ -n "$execution" ] || { log "submitter execution failed: $(tail -3 "$logs/$stamp-execute.log")"; exit 1; }
+
+for _ in $(seq 12); do
+  job=$(gcloud logging read "resource.type=\"cloud_run_job\" AND labels.\"run.googleapis.com/execution_name\"=\"$execution\"" \
+          --project $PROJECT --limit 50 --format='value(textPayload)' | grep -oE 'cw-usage-snapshot-[0-9]{8}-[0-9]{6}' | head -1)
+  [ -n "$job" ] && break
+  sleep 10
+done
+[ -n "$job" ] || { log "submitted ($execution), but its log names no scan job yet"; exit 1; }
+log "scan submitted: $job"
+echo "$job"
