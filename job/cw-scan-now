@@ -2,9 +2,10 @@
 # One manual cw scan on a freshly minted CoreWeave key: the OpenBao stopgap (specs/cw-key-per-run.md) while
 # `cw-usage-snapshot`'s cron stays paused.
 #
-#   1. With -W HOURS, waits until no Batch job is in flight and the newest cw scan started at least HOURS ago.
-#   2. Refuses while any Batch job (but `cw-age-build-*`) is in flight in us-central1 / us-east1: a scan over a
-#      running one leaves static-names busy and the run alerted.
+#   1. With -W HOURS, waits until none of cw's Batch jobs is in flight and the newest cw scan started at least HOURS ago.
+#   2. Refuses while any of cw's Batch jobs (label `deployment=cw`, but `cw-age-build-*`) is in flight in us-central1 /
+#      us-east1: a scan over a running one leaves static-names busy and the run alerted. Other deployments' jobs in the
+#      project (gcs's and hf's scans) don't hold it.
 #   3. Signs in to OpenBao (role `human-s3`) unless its login is still valid: a browser sign-in, or with -B the
 #      URL printed, to open by hand (the login waits for it).
 #   4. Mints a 12 h key and installs it as cw's scan key (`job/cw-s3-key-openbao.py`).
@@ -41,7 +42,7 @@ in_flight() {
   local out= r
   for r in "${REGIONS[@]}"; do
     out+=$(gcloud batch jobs list --project $PROJECT --location "$r" \
-      --filter='status.state:(RUNNING QUEUED SCHEDULED)' --format='value(name.basename())') || return 1
+      --filter='status.state:(RUNNING QUEUED SCHEDULED) AND labels.deployment=cw' --format='value(name.basename())') || return 1
     out+=$'\n'
   done
   grep -v -e '^cw-age-build-' -e '^$' <<< "$out" || true
