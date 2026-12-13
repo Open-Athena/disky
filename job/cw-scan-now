@@ -15,7 +15,7 @@
 #
 # With -K HOURS (for when OpenBao is down), steps 3 and 4 are skipped: the scan runs on the key already installed, if
 # the newest mint log here installed the version Secret Manager serves and its expiry is at least HOURS away (a scan
-# takes ~3 h), triggered by the address the newest manual execution recorded.
+# uses the key only while listing: its first ~50 min), triggered by the address the newest manual execution recorded.
 #
 # No key or token value is printed. Logs go to tmp/cw-scan-now/.
 #
