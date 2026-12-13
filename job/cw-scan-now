@@ -13,9 +13,13 @@
 #   5. Executes the `cw-usage-snapshot-submit` Cloud Run job as a manual run, triggered by the OpenBao login's
 #      address, and prints the scan's Batch job id.
 #
+# With -K HOURS (for when OpenBao is down), steps 3 and 4 are skipped: the scan runs on the key already installed, if
+# the newest mint log here installed the version Secret Manager serves and its expiry is at least HOURS away (a scan
+# takes ~3 h), triggered by the address the newest manual execution recorded.
+#
 # No key or token value is printed. Logs go to tmp/cw-scan-now/.
 #
-# Usage: job/cw-scan-now [-B] [-W HOURS]
+# Usage: job/cw-scan-now [-B] [-K HOURS] [-W HOURS]
 
 PROJECT=oa-internal-450019
 REGION=us-central1
@@ -24,12 +28,14 @@ export BAO_ADDR=${BAO_ADDR:-https://openbao.oa.dev}
 export CLOUDSDK_PYTHON=${CLOUDSDK_PYTHON:-/opt/homebrew/opt/python@3.12/bin/python3.12}
 
 no_browser=
+reuse_hours=
 wait_hours=
-while getopts "BW:" o; do
+while getopts "BK:W:" o; do
   case $o in
     B) no_browser=1 ;;
+    K) reuse_hours=$OPTARG ;;
     W) wait_hours=$OPTARG ;;
-    *) echo "usage: $0 [-B] [-W HOURS]" >&2; exit 2 ;;
+    *) echo "usage: $0 [-B] [-K HOURS] [-W HOURS]" >&2; exit 2 ;;
   esac
 done
 
@@ -57,6 +63,35 @@ newest_scan_age_hours() {
   python3 -c 'import sys, datetime as d; t = d.datetime.fromisoformat(sys.argv[1][:19] + "+00:00"); print(int((d.datetime.now(d.timezone.utc) - t).total_seconds() // 3600))' "$t"
 }
 
+# Whole hours left on the installed key: the newest mint log's expiry, if that mint installed the version Secret
+# Manager serves.
+installed_key_hours() {
+  local mint v cur exp
+  mint=$(ls "$logs"/*-mint.log 2>/dev/null | sort | tail -1)
+  [ -n "$mint" ] || { log "no mint log in $logs"; return 1; }
+  v=$(grep -oE 'installed cw-s3-access-key-id version [0-9]+' "$mint" | grep -oE '[0-9]+$')
+  cur=$(gcloud secrets versions list cw-s3-access-key-id --project $PROJECT --filter=state=ENABLED \
+          --sort-by=~createTime --limit=1 --format='value(name.basename())') || return 1
+  [ -n "$v" ] && [ "$v" = "$cur" ] || { log "Secret Manager serves version ${cur:-?}, $mint installed ${v:-none}"; return 1; }
+  exp=$(grep -oE 'expiry: [0-9]{4}-[0-9T:-]+Z' "$mint" | head -1)
+  [ -n "$exp" ] || { log "$mint states no expiry"; return 1; }
+  python3 -c 'import sys, datetime as d; t = d.datetime.fromisoformat(sys.argv[1].removeprefix("expiry: ").replace("Z", "+00:00")); print(int((t - d.datetime.now(d.timezone.utc)).total_seconds() // 3600))' "$exp"
+}
+
+# The trigger address the newest manual execution of the submitter recorded.
+last_manual_by() {
+  local ex by
+  for ex in $(gcloud run jobs executions list --job cw-usage-snapshot-submit --region $REGION --project $PROJECT \
+                --sort-by=~metadata.creationTimestamp --limit 10 --format='value(metadata.name)'); do
+    by=$(gcloud run jobs executions describe "$ex" --region $REGION --project $PROJECT --format=json | python3 -c '
+import json, sys
+env = {e["name"]: e.get("value", "") for e in json.load(sys.stdin)["spec"]["template"]["spec"]["containers"][0].get("env", [])}
+if env.get("DT_TRIGGER") == "manual": print(env.get("DT_TRIGGER_BY", ""))')
+    case "$by" in *@*) echo "$by"; return ;; esac
+  done
+  return 1
+}
+
 if [ -n "$wait_hours" ]; then
   while :; do
     busy=$(in_flight) || { log "couldn't list Batch jobs"; exit 1; }
@@ -70,7 +105,12 @@ fi
 busy=$(in_flight) || { log "couldn't list Batch jobs"; exit 1; }
 if [ -n "$busy" ]; then log "in flight, not scanning: $(echo $busy)"; exit 3; fi
 
-if bao token lookup > /dev/null 2>&1; then
+if [ -n "$reuse_hours" ]; then
+  left=$(installed_key_hours) || exit 1
+  [ "$left" -ge "$reuse_hours" ] || { log "the installed key has ${left}h left (want ${reuse_hours}h); not scanning"; exit 1; }
+  by=$(last_manual_by) || { log "no recent manual execution records its trigger"; exit 1; }
+  log "no sign-in: scanning on the installed key (${left}h left)"
+elif bao token lookup > /dev/null 2>&1; then
   log "OpenBao login still valid"
 else
   log "signing in to OpenBao (human-s3)"
@@ -85,11 +125,13 @@ else
   fi
 fi
 
-by=$(bao token lookup -format=json 2>/dev/null | python3 -c 'import json, sys; n = json.load(sys.stdin)["data"].get("display_name") or ""; print(n.removeprefix("oidc-"))')
-case "$by" in *@*) ;; *) log "the OpenBao login names no address"; exit 1 ;; esac
+if [ -z "$reuse_hours" ]; then
+  by=$(bao token lookup -format=json 2>/dev/null | python3 -c 'import json, sys; n = json.load(sys.stdin)["data"].get("display_name") or ""; print(n.removeprefix("oidc-"))')
+  case "$by" in *@*) ;; *) log "the OpenBao login names no address"; exit 1 ;; esac
 
-"$root/job/cw-s3-key-openbao.py" 2>&1 | tee "$logs/$stamp-mint.log" >&2
-[ "${PIPESTATUS[0]}" = 0 ] || { log "mint failed; not scanning"; exit 1; }
+  "$root/job/cw-s3-key-openbao.py" 2>&1 | tee "$logs/$stamp-mint.log" >&2
+  [ "${PIPESTATUS[0]}" = 0 ] || { log "mint failed; not scanning"; exit 1; }
+fi
 
 execution=$(gcloud run jobs execute cw-usage-snapshot-submit --region $REGION --project $PROJECT \
   --update-env-vars "DT_TRIGGER=manual,DT_TRIGGER_BY=$by" --wait --format='value(metadata.name)' 2> "$logs/$stamp-execute.log")
