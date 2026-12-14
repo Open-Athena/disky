@@ -26,6 +26,8 @@ alert_pct: 90
 # (specs/digest-runway-marks.md). hf grows in jumps (a checkpoint upload), so the day after one reads short
 quota_marks: arrow-chip
 runway_text_days: 60
+# every pool its headroom (`N T free`), however empty: with 526T private, 15% full still meant 441 T free
+quiet_pct: 0
 # a reply's pools (public, private) each on their own line, not ` · `-joined
 reply_lines: true
 discord_state: digest/discord/{webhook}
