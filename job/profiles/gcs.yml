@@ -11,6 +11,11 @@ executor:
   service_account: gcs-usage-job@oa-internal-450019.iam.gserviceaccount.com
   image: us-central1-docker.pkg.dev/oa-internal-450019/cloud-run-source-deploy/gcs-usage-snapshot:latest
   boot_disk: 50
+  # Batch's default VM image (COS) changed under the 2026-12-18 cron: build 18867.757.30 has no `/sbin/mdadm`, so the
+  # `big` task's 4 local SSDs got no array, its `/tmp` stayed a RAM tmpfs (half of RAM), and path-index's DuckDB spill
+  # ran out at 71.6 GiB. Debian's image installs mdadm at startup. `BATCH_BOOT_IMAGE` below pins the same for the
+  # Batch jobs the steps submit (the static-names and interval-store stages' local SSDs)
+  boot_image: batch-debian
 work: gs://oa-gcs-usage-dvx/nf
 data: gs://oa-gcs-usage-dvx
 layout:
@@ -80,6 +85,7 @@ env:
   # each object's GCS `generation` in the path sorts (`path-index -G`), so the interval store's versions carry it
   # (2026-10-09b.g2 onward, backfilled; specs/lean-scans.md §3.1)
   PATH_INDEX_GENERATION: "1"
+  BATCH_BOOT_IMAGE: batch-debian
   DUCKDB_MEM: 100GB
   DUCKDB_MEM_ACCESS: 48GB
   DUCKDB_THREADS: "16"
