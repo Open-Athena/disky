@@ -36,14 +36,15 @@ rc=$?
 set -e
 note=
 if [ "$rc" -eq 0 ]; then
-  note=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("skipped (busy): ingest lease held by another run" if d["lease"] == "held" else "ingest lease taken; all configured buckets checked")' "$summary")
+  note=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("skipped (busy): ingest lease held by another run" if d["lease"] == "held" else "ingest lease taken; all configured buckets checked" + ("; stalled: " + ", ".join(d["stalled"]) if d["stalled"] else ""))' "$summary")
   if [[ "$note" == skipped* ]]; then sr nop; fi
 fi
 sr phase-end -x "$rc" -q "$note" access-ingest || true
 if [ "$rc" -ne 0 ]; then
   what="ingest failed (exit $rc)"
   if [ "$rc" -eq 3 ]; then
-    what="stalled delivery: $(python3 -c 'import json,sys; print(", ".join(json.load(open(sys.argv[1]))["stalled"]))' "$summary")"
+    # exit 3: a bucket newly stalled (`access ingest -x`): posted once; while it lasts, the run's note names it
+    what="stalled delivery: $(python3 -c 'import json,sys; print(", ".join(json.load(open(sys.argv[1]))["newly_stalled"]))' "$summary") (no usage log in 24 h; posted once, until it resumes)"
   fi
   DISKY_NOTIFY=slack disk-tree notify -t "gcs access logs" "$what · ${SITE_URL%/}/scans/${BATCH_JOB_UID:-unknown}" || true
 fi

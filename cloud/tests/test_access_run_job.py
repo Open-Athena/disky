@@ -31,7 +31,7 @@ if args==['image-sha']: print('test-sha')
 if args[:2]==['access','hosts']: sys.exit(int(os.environ['HOSTS_RC']))
 if args[:2]==['access','ingest']:
  lease=os.environ.get('LEASE')
- if lease: print(json.dumps({'lease':lease,'buckets':[],'stalled':['b'] if os.environ['RC']=='3' else []}))
+ if lease: print(json.dumps({'lease':lease,'buckets':[],'stalled':['b'] if os.environ['RC']=='3' else [],'newly_stalled':['b'] if os.environ['RC']=='3' else []}))
  sys.exit(int(os.environ['RC']))
 ''')
     executable.chmod(0o755)
@@ -54,7 +54,7 @@ if args[:2]==['access','ingest']:
     if expected_status == 'nop': expected.append(['scan-run', 'nop'])
     expected.append(['scan-run', 'phase-end', '-x', str(rc), '-q', note, 'access-ingest'])
     if rc:
-        what = 'stalled delivery: b' if rc == 3 else f'ingest failed (exit {rc})'
+        what = 'stalled delivery: b (no usage log in 24 h; posted once, until it resumes)' if rc == 3 else f'ingest failed (exit {rc})'
         expected.append(['notify', '-t', 'gcs access logs', f'{what} · https://gcs.oa.dev/scans/uid'])
     expected.append(['scan-run', 'finish', '-x', str(rc)])
     assert result.returncode == rc, result.stderr
