@@ -12,6 +12,11 @@ executor:
   service_account: cw-s3-job@oa-internal-450019.iam.gserviceaccount.com
   image: us-central1-docker.pkg.dev/oa-internal-450019/cw-s3-usage/scan:latest
   boot_disk: 50
+  # Batch's default VM image (COS) changed on 2026-12-18: build 18867.757.30 has no `/sbin/mdadm`, so the 02a and 08a
+  # list tasks' two local SSDs (n2-standard-16's minimum) got no array and their `/tmp` stayed a RAM tmpfs (the
+  # 2026-12-18T1321 scan). Debian's image installs mdadm at startup. `BATCH_BOOT_IMAGE` below pins the same for the
+  # Batch jobs the steps submit (the static-names stages' 1500 GB of local SSD)
+  boot_image: batch-debian
 work: gs://oa-cw-s3-usage-data/nf
 data: gs://oa-cw-s3-usage-data
 layout:
@@ -88,6 +93,7 @@ env:
   # steps submit inherits them
   DISKY_LABELS: app=disky,deployment=cw
   BATCH_REGION: us-east1
+  BATCH_BOOT_IMAGE: batch-debian
 pass: [DT_RECORD, DT_ALERTS]
 # after each scan, the per-scan files the interval store + static index hold (specs/lean-scans.md §2), retired for real
 # since the reviewed one-off by hand (2026-10-18: 167 scans, ~874 GB over GCS + R2)
