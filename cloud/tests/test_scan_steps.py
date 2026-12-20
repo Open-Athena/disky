@@ -204,7 +204,7 @@ def test_r2_profile_writes_only_a_job_registry(tmp_path):
     root of its own gets the registry and the key beside it."""
     home = tmp_path / "home"
     env = {**R2_ENV, "HOME": str(home), "TMPDIR": str(tmp_path / "t")}
-    refused = (f"r2_profile: not a Batch task ($BATCH_TASK_INDEX unset) and no disk-tree root but {home}/.config/disk-tree: "
+    refused = (f"r2_profile: not a Batch task ($BATCH_TASK_INDEX, $AWS_BATCH_JOB_ID unset) and no disk-tree root but {home}/.config/disk-tree: "
                "writing buckets.yml there would replace this machine's own registry; set DISKY_ROOT to a scratch dir")
     for e in (dict(env), {**env, "DISKY_ROOT": str(home / ".config/disk-tree")}):
         with pytest.raises(RuntimeError) as err:
@@ -217,6 +217,19 @@ def test_r2_profile_writes_only_a_job_registry(tmp_path):
     assert sorted(p.relative_to(tmp_path) for p in tmp_path.rglob("*")) == [Path("root"), Path("root/buckets.yml"), Path("root/r2-credentials")]
     assert (e["AWS_SHARED_CREDENTIALS_FILE"], e["R2_ARCHIVE"], (root / "buckets.yml").read_text()) == (
         str(root / "r2-credentials"), "r2://r2b", "buckets:\n  - uri: r2://r2b\n    endpoint_url: https://r2.example.org\n    profile: r2\n")
+
+
+@pytest.mark.parametrize("task", [{"BATCH_TASK_INDEX": "0"}, {"AWS_BATCH_JOB_ID": "j"}], ids=["gcp", "aws"])
+def test_r2_profile_on_batch_writes_the_container_registry(tmp_path, task):
+    """A Batch task, GCP's or AWS's, owns its container's `~/.config/disk-tree`: the registry goes there, the key in
+    `$TMPDIR`."""
+    home, tmp = tmp_path / "home", tmp_path / "t"
+    tmp.mkdir()
+    e = {**R2_ENV, "HOME": str(home), "TMPDIR": str(tmp), **task}
+    S.r2_profile(e)
+    assert sorted(p.relative_to(tmp_path) for p in tmp_path.rglob("*") if p.is_file()) == [
+        Path("home/.config/disk-tree/buckets.yml"), Path("t/r2-credentials")]
+    assert (e["AWS_SHARED_CREDENTIALS_FILE"], e["R2_ARCHIVE"]) == (str(tmp / "r2-credentials"), "r2://r2b")
 
 
 def test_reproc_skips_side_effects(tmp_path, env):
@@ -839,6 +852,7 @@ def test_soft_steps_classification():
         "gcp-cost": "side",
         "soft-delete": "side",
         "quota-check": "side checks",
+        "quotas": "side",
         "access-requesters": "side",
         "access-jobs": "side converges",
         "egress": "side converges",
@@ -2337,6 +2351,29 @@ def test_egress_reads_and_attributes_the_days_before_the_scan(tmp_path, env):
     none = ctx(tmp_path, {**env, "REPROC": "1"}, steps=["egress"], options={**NL_OPTS, "egress": {"projects": ["p1"]}})
     S.egress(none, None)
     assert none.sh_impl.calls == []
+
+
+def test_quotas_writes_the_scans_table_to_the_data_store_and_r2(tmp_path, env):
+    """`quotas` (listed in `steps`): `dt-cloud quota snapshot` over the digest's config and snapshots root at this scan,
+    written under `snapshots/quotas/` in the data store and the R2 archive; `options.quotas.config` wins over the
+    digest's; no config, or REPROC: nothing run."""
+    c = ctx(tmp_path, env, steps=["quotas"], skip=["digest"], options={"list": {"import": True}, "static-names": {"profile": "sn.json"}})
+    S.quotas(c, None)
+    assert c.sh_impl.calls == []
+    r2 = {**env, **BATCH, "R2_ENDPOINT": "https://r2.example.org", "R2_BUCKET": "r2b", "R2_ACCESS_KEY_ID": "k", "R2_SECRET_ACCESS_KEY": "s"}
+    opts = {"list": {"import": True}, "static-names": {"profile": "sn.json"}, "digest": {"template": "quota", "config": "d.yml"}}
+    c = ctx(tmp_path, r2, steps=["quotas"], options=opts)
+    S.quotas(c, None)
+    c2 = ctx(tmp_path, env, steps=["quotas"], options={**opts, "quotas": {"config": "q.yml"}})
+    S.quotas(c2, None)
+    snap = "<tmp>/data/snapshots/quotas"
+    assert c.sh_impl.calls + c2.sh_impl.calls == [
+        f"dt-cloud quota snapshot -C d.yml -r <tmp>/data/snapshots/sub -s 2026-10-16T1200 -o {snap} -o r2://r2b/snapshots/quotas",
+        f"dt-cloud quota snapshot -C q.yml -r <tmp>/data/snapshots/sub -s 2026-10-16T1200 -o {snap}",
+    ]
+    c = ctx(tmp_path, {**env, "REPROC": "1"}, steps=["quotas"], options=opts)
+    S.quotas(c, None)
+    assert c.sh_impl.calls == []
 
 
 def test_soft_delete_failure_fails_its_phase_not_the_run(tmp_path, env):
