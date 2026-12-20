@@ -58,3 +58,67 @@ def test_every_batch_submit_checks_its_local_ssd_against_its_machine(monkeypatch
     with pytest.raises(ValueError) as e:
         batch.submit_job(_spec("n2-highmem-32", 375, 375), "drill-1", "us-east1", "p", waited=True)
     assert str(e.value) == "Batch job drill-1: n2-highmem-32 takes 4, 8, 16, 24 local SSDs (1500, 3000, 6000, 9000 GB), not 2 (750 GB)"
+
+
+def test_boot_image_pins_each_policy_that_names_none():
+    """`$BATCH_BOOT_IMAGE` (`batch.with_boot_image`): Batch's COS build 18867.757.30 (2026-12-18) has no `/sbin/mdadm`,
+    so a job with more than one local SSD gets no array and its `/tmp` stays a RAM tmpfs. The pin goes on each instance
+    policy without an image of its own (one that names one keeps it; an instance template is left alone), on a copy."""
+    from dt_cloud.batch import with_boot_image
+
+    spec = _spec("n2-highmem-32", 1500)
+    spec["allocationPolicy"]["instances"] += [
+        {"policy": {"machineType": "e2-standard-2", "bootDisk": {"image": "batch-cos"}}},
+        {"policy": {"machineType": "e2-standard-2"}},
+        {"instanceTemplate": "t"},
+    ]
+    assert with_boot_image(spec, None) is spec
+    assert [inst.get("policy", {}).get("bootDisk") for inst in with_boot_image(spec, "batch-debian")["allocationPolicy"]["instances"]] == [
+        {"type": "pd-balanced", "sizeGb": "100", "image": "batch-debian"},
+        {"image": "batch-cos"},
+        {"image": "batch-debian"},
+        None,
+    ]
+    assert spec["allocationPolicy"]["instances"][0]["policy"]["bootDisk"] == {"type": "pd-balanced", "sizeGb": "100"}
+
+
+def test_boot_image_reaches_the_jobs_a_job_submits():
+    """The pin also goes into each task group's env, so a job's own submits (a static-names compaction's fan-out
+    helpers, built from its profile with an env of their own) are pinned as it is; a group that sets one keeps it."""
+    from dt_cloud.batch import with_boot_image
+
+    spec = {**_spec("n2-highmem-32", 1500), "taskGroups": [
+        {"taskSpec": {"environment": {"variables": {"STATIC_NAMES_BUCKET": "b"}}}},
+        {"taskSpec": {"environment": {"variables": {"BATCH_BOOT_IMAGE": "batch-cos"}}}},
+        {"taskSpec": {}},
+    ]}
+    assert [g["taskSpec"]["environment"]["variables"] for g in with_boot_image(spec, "batch-debian")["taskGroups"]] == [
+        {"STATIC_NAMES_BUCKET": "b", "BATCH_BOOT_IMAGE": "batch-debian"},
+        {"BATCH_BOOT_IMAGE": "batch-cos"},
+        {"BATCH_BOOT_IMAGE": "batch-debian"},
+    ]
+    assert spec["taskGroups"][2] == {"taskSpec": {}}
+
+
+def test_submit_posts_the_pinned_boot_image(monkeypatch):
+    from dt_cloud import batch
+
+    posted = []
+
+    class Session:
+        def post(self, url, json, params, **kw):
+            posted.append(json)
+            return type("R", (), {"status_code": 200, "raise_for_status": lambda self: None,
+                                  "json": lambda self: {"name": "projects/p/locations/us-east1/jobs/drill-1"}})()
+
+    monkeypatch.setattr(batch, "check_spec", lambda spec, what: None)
+    monkeypatch.setattr(batch, "check_region", lambda spec, region, buckets, what: [])
+    monkeypatch.setattr(batch, "session", Session)
+    monkeypatch.setenv("BATCH_BOOT_IMAGE", "batch-debian")
+    assert batch.submit_job(_spec("n2-highmem-32", 1500), "drill-1", "us-east1", "p", waited=True) == "drill-1"
+    monkeypatch.delenv("BATCH_BOOT_IMAGE")
+    batch.submit_job(_spec("n2-highmem-32", 1500), "drill-2", "us-east1", "p", waited=True)
+    assert [p["allocationPolicy"]["instances"][0]["policy"]["bootDisk"] for p in posted] == [
+        {"type": "pd-balanced", "sizeGb": "100", "image": "batch-debian"},
+        {"type": "pd-balanced", "sizeGb": "100"},
+    ]
