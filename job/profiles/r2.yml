@@ -40,8 +40,10 @@ skip: [bucket-check, index-gc, over-time]
 # `cf-usage`: the Cloudflare usage snapshot (`snapshots/usage/<date>.json`, `/admin/usage`); `gcp-cost`: the day's GCP
 # cost snapshot (`/admin/cost/gcp`); both never fatal; `vm-pack`: VM mode's pack of the interval store
 # (`vm-pack/<gen>/<manifest>.fsb` + `vm-pack/CURRENT.json` on R2), built in the post task (r2's pack is under 1 GB: no
-# Batch job of its own), which the VM pilot's box syncs (specs/vm-pilot.md)
-steps: [access-r2, age-store, retire, cf-usage, gcp-cost, run-cost, vm-pack]
+# Batch job of its own), which the VM pilot's box syncs (specs/vm-pilot.md); `quotas`: the scan's quota table from the
+# digest config (`snapshots/quotas/` in the data store and on R2: `/api/quotas`, the fleet's Quotas panel;
+# specs/fleet-quotas.md), never fatal
+steps: [access-r2, age-store, retire, cf-usage, gcp-cost, run-cost, vm-pack, quotas]
 secrets:
   R2_ACCESS_KEY_ID: oa-r2-index-access-key-id
   R2_SECRET_ACCESS_KEY: oa-r2-index-secret-access-key
