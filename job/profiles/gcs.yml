@@ -55,7 +55,7 @@ machines:
 # also has to read Finelog's CoreWeave store. `non-live` is out too: Cloud Monitoring has refused its read on the
 # fleet project since 2026-12-08, and what it measured is negligible now (its last read, 12-07: no soft-deleted bytes
 # since the policies went off 11-14, no noncurrent, ~52 GB of multipart uploads beside ~1.66 PB live)
-steps: [access-ingest, healthcheck, retire, dups, cf-usage, gcp-cost, soft-delete, store-gc, staged-card, access-requesters, run-cost]
+steps: [access-ingest, healthcheck, retire, dups, cf-usage, gcp-cost, soft-delete, quotas, store-gc, staged-card, access-requesters, run-cost]
 # over-time groups and the generation-file sweep (`index-gc -F`) aren't in the one-VM job yet: each is its own change
 skip: [bucket-check, over-time, index-gc]
 secrets:
