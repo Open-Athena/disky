@@ -42,7 +42,9 @@ skip: [bucket-check, over-time]
 # `run-cost`: this run's compute by job (`snapshots/cost/runs/<scan>/<run>.json`, /scans' Cost section; specs/scan-cost-by-stage.md), never fatal
 # `vm-pack`: VM mode's pack of the interval store (`vm-pack/<gen>/<manifest>.fsb` + `vm-pack/CURRENT.json` on R2), built
 # in the post task (hf's store is small: no Batch job of its own), which the VM pilot's box syncs (specs/vm-pilot.md)
-steps: [age-store, retire, store-gc, cf-usage, run-cost, vm-pack]
+# `quotas`: the scan's quota table from the digest's config (`snapshots/quotas/<scan>.json` + `latest.json`, `/api/quotas`,
+# the fleet's Quotas panel; specs/fleet-quotas.md), never fatal
+steps: [age-store, retire, store-gc, cf-usage, run-cost, vm-pack, quotas]
 secrets:
   HF_TOKEN: hf-usage-hf-token
   CLOUDFLARE_API_TOKEN: hf-usage-cf-token
