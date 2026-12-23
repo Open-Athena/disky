@@ -34,7 +34,7 @@ skip: [bucket-check, interval-store, over-time, warm-cache, probe, digest, index
 # `non-live`: the data bucket's soft-deleted bytes (7 d retention; the primary's `retire` deletes each old scan's sorts
 # there daily), what the listing of current objects misses (specs/non-live-bytes.md; the R2 source has none, skipped).
 # `age-store`: the meta pyramids as change intervals on R2 (specs/age-store.md), then the covered ones retired
-steps: [non-live, age-store]
+steps: [non-live, age-store, store-gc]
 secrets:
   SLACK_BOT_TOKEN: gcs-alert-slack-bot-token
   CLOUDFLARE_API_TOKEN: cf-pages-token
@@ -68,6 +68,10 @@ options:
   # `current_key`: each append / compaction points this lineage's pointer at its generation, so the site can follow it
   # (`STATIC_CURRENT_KEY`) instead of the `STATIC_GEN` pin its compactions into `.c001`, `.c002` stranded
   static-names: {gen: 2026-10-18metab, current_key: static-names/meta-CURRENT.json, build_args: [-x, "16,8"]}
+  # its static lineage's compacted predecessors on R2, collected by its own pointer (`generation-gc -u`): a plan only (no
+  # `execute`) while the site still pins `STATIC_GEN = 2026-10-18metab`, which `static_gens` keeps meanwhile
+  store-gc: {grace: 259200, static_store: r2://oa-gcs-usage-index, static_current_key: static-names/meta-CURRENT.json,
+             static_gens: [2026-10-18metab], scratch: oa-gcs-usage-scratch}
   index-sync:
     variants: [path, bysize, age-pyramid-1h, age-pyramid-3h, age-pyramid-6h, age-pyramid-12h, age-pyramid-1d,
                age-pyramid-2d, age-pyramid-4d, age-pyramid-8d]
