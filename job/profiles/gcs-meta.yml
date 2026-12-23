@@ -65,7 +65,9 @@ options:
     # each crossing gave or took some folders' own age chart. The finer of the two drops none
     age_floor: 128KiB
     verify: true
-  static-names: {gen: 2026-10-18metab, build_args: [-x, "16,8"]}
+  # `current_key`: each append / compaction points this lineage's pointer at its generation, so the site can follow it
+  # (`STATIC_CURRENT_KEY`) instead of the `STATIC_GEN` pin its compactions into `.c001`, `.c002` stranded
+  static-names: {gen: 2026-10-18metab, current_key: static-names/meta-CURRENT.json, build_args: [-x, "16,8"]}
   index-sync:
     variants: [path, bysize, age-pyramid-1h, age-pyramid-3h, age-pyramid-6h, age-pyramid-12h, age-pyramid-1d,
                age-pyramid-2d, age-pyramid-4d, age-pyramid-8d]
