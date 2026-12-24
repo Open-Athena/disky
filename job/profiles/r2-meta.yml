@@ -33,7 +33,9 @@ machines:
 skip: [bucket-check, over-time, warm-cache, probe, digest]
 # `vm-pack`: VM mode's pack of this store (`options.interval-store.store`, so `r2://oa-r2-usage-index/meta/vm-pack/`, its own
 # pointer beside the primary's), served by the box's `oa-r2-meta` tenant. Not warmed: no `SITE_TOKEN`, and warm-cache has no `store=`.
-steps: [age-store, vm-pack]
+# `store-gc`: the meta static lineage's compacted predecessors on R2, collected by its own pointer (`generation-gc -u`), and
+# the meta interval store's (`-l`); a plan only (no `execute`)
+steps: [age-store, vm-pack, store-gc]
 secrets:
   R2_ACCESS_KEY_ID: oa-r2-index-access-key-id
   R2_SECRET_ACCESS_KEY: oa-r2-index-secret-access-key
@@ -66,3 +68,6 @@ options:
   # as `r2.yml`'s: executing since 2026-12-10
   age-store: {store: "r2://oa-r2-usage-index/history/meta-age", gen: 2026-11-08age, keep: 2, execute: true, copies: ["r2://oa-r2-usage-index"], mem: 4GB, threads: 2}
   index-gc: {dry: true}
+  # `static_gens` keeps the lineage's root; no `scratch`: only `execute` needs one, and this lineage's builder
+  # (`static-names add`, one machine) holds no lease there, so a real delete waits on its own go and that question
+  store-gc: {static_store: r2://oa-r2-usage-index, static_current_key: static-names/meta-CURRENT.json, static_gens: [2026-10-15metab]}
