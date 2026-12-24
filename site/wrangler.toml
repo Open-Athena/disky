@@ -151,10 +151,11 @@ STORE_REGION = "auto"
 # and deploy — `STORES_EXTRA` mounts the page, `STORES_JSON` gives the
 # Functions its data. The store reuses the primary's R2 secrets (same bucket,
 # named by binding in `secrets`), so no new Pages secret is needed.
-# Its own static name index (`?f=` on /meta): `STATIC_GEN` names its generation in INDEX_R2, built and
-# appended by job/profiles/cw-meta.yml's `static-names` step; without one its search is `scan-not-indexed`, never the primary's.
+# Its own static name index (`?f=` on /meta): the generation `static-names/meta-CURRENT.json` names in INDEX_R2 (`STATIC_CURRENT_KEY`,
+# which a compaction moves; no `STATIC_GEN` pin), built and appended by job/profiles/cw-meta.yml's `static-names` step (`current_key`);
+# without one its search is `scan-not-indexed`, never the primary's.
 STORES_EXTRA = "meta"
-STORES_JSON = '{"primary":{"groups":{"08a":{"label":"08a zone","buckets":["hero-checkpoints","rhoarnet-us-east-08a","marin-us-east-08a"]},"rno2a":{"label":"rno2a zone","buckets":["marinfold-exp368-rno2a","marin-rno2a"]}}},"meta":{"scope":"admin","series_scope":"fleet","path":"/meta","vars":{"ROOT_LABEL":"Marin CW disky metadata","SNAPSHOTS_SUBDIR":"meta","STORE_SCHEME":"gs://","STORE_BUCKETS":"oa-cw-s3-usage-data,oa-cw-s3-usage-index","STORE_PREFIXES":"meta-l2/,snapshots/meta/","STORE_BUCKET":"oa-cw-s3-usage-index","STORE_REGION":"auto","ROOT_TITLE":"Data behind this site: scans, indexes and listings in oa-cw-s3-usage-data (GCS) and oa-cw-s3-usage-index (R2)","STATIC_GEN":"2026-10-18meta","FILTER_STATIC_HEAVY":"1"},"secrets":{"STORE_ENDPOINT":"STORE_ENDPOINT","STORE_ACCESS_KEY_ID":"STORE_ACCESS_KEY_ID","STORE_SECRET_ACCESS_KEY":"STORE_SECRET_ACCESS_KEY"}}}'
+STORES_JSON = '{"primary":{"groups":{"08a":{"label":"08a zone","buckets":["hero-checkpoints","rhoarnet-us-east-08a","marin-us-east-08a"]},"rno2a":{"label":"rno2a zone","buckets":["marinfold-exp368-rno2a","marin-rno2a"]}}},"meta":{"scope":"admin","series_scope":"fleet","path":"/meta","vars":{"ROOT_LABEL":"Marin CW disky metadata","SNAPSHOTS_SUBDIR":"meta","STORE_SCHEME":"gs://","STORE_BUCKETS":"oa-cw-s3-usage-data,oa-cw-s3-usage-index","STORE_PREFIXES":"meta-l2/,snapshots/meta/","STORE_BUCKET":"oa-cw-s3-usage-index","STORE_REGION":"auto","ROOT_TITLE":"Data behind this site: scans, indexes and listings in oa-cw-s3-usage-data (GCS) and oa-cw-s3-usage-index (R2)","STATIC_CURRENT_KEY":"static-names/meta-CURRENT.json","FILTER_STATIC_HEAVY":"1"},"secrets":{"STORE_ENDPOINT":"STORE_ENDPOINT","STORE_ACCESS_KEY_ID":"STORE_ACCESS_KEY_ID","STORE_SECRET_ACCESS_KEY":"STORE_SECRET_ACCESS_KEY"}}}'
 
 # Static name search (specs/architecture/static-name-search.md, specs/static-append.md): the map's `?f=` filter
 # and /names read cw's static name index from its R2 bucket (INDEX_R2, below; the generation `static-names/CURRENT.json`
