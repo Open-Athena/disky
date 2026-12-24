@@ -42,8 +42,9 @@ skip: [bucket-check, index-gc, over-time]
 # (`vm-pack/<gen>/<manifest>.fsb` + `vm-pack/CURRENT.json` on R2), built in the post task (r2's pack is under 1 GB: no
 # Batch job of its own), which the VM pilot's box syncs (specs/vm-pilot.md); `quotas`: the scan's quota table from the
 # digest config (`snapshots/quotas/` in the data store and on R2: `/api/quotas`, the fleet's Quotas panel;
-# specs/fleet-quotas.md), never fatal
-steps: [access-r2, age-store, retire, cf-usage, gcp-cost, run-cost, vm-pack, quotas]
+# specs/fleet-quotas.md), never fatal; `store-gc`: the primary static lineage's compacted predecessors on R2, collected
+# by its own pointer (`generation-gc -u`), and the interval store's (`-l`): a plan only (no `execute`)
+steps: [access-r2, age-store, retire, cf-usage, gcp-cost, run-cost, vm-pack, quotas, store-gc]
 secrets:
   R2_ACCESS_KEY_ID: oa-r2-index-access-key-id
   R2_SECRET_ACCESS_KEY: oa-r2-index-secret-access-key
@@ -91,6 +92,9 @@ options:
   # `current_key`: each append / compaction points this lineage's pointer at its generation; the site follows it
   # (`STATIC_CURRENT_KEY`), so a compaction's successor is served without a re-pin
   static-names: {gen: 2026-10-15r2b, current_key: static-names/primary-CURRENT.json, mem: 12GB, build_args: [-x, "16,8"]}
+  # `static_gens` keeps the lineage's root (its `successor.json` alone would keep the chain); no `scratch`: only `execute`
+  # needs one, and this lineage's builder (`static-names add`, one machine) holds no lease there
+  store-gc: {static_store: r2://oa-r2-usage-index, static_current_key: static-names/primary-CURRENT.json, static_gens: [2026-10-15r2b]}
   publish-r2: {args: [-S]}
   interval-store: {mem: 12GB, source: data}
   # Append and compare every histogram cell, then delete the per-scan age files (and their D1 footers) of every scan but
