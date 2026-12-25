@@ -10,7 +10,6 @@
  "build_args": {
   "SITE": "build",
   "APT_PACKAGES": "time git",
-  "UV_SYNC_ARGS": "--extra overtime",
   "ENTRYPOINT": "dt-cloud scan-run supervise -- bash job/cw-run.sh"
  },
  "context": [
