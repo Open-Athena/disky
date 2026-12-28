@@ -37,7 +37,8 @@ import { sectionInView, useKeepInView } from './keepInView'
 import { SectionAnchor } from './SectionAnchor'
 import { barControls } from './pageBar'
 import { LifecycleFold } from './LifecycleFold'
-import { ClassMixTip, Tooltip } from './Tooltip'
+import { ClassMixTip, SlotTip, Tooltip } from './Tooltip'
+import { ExplainTip, Toggle } from './Toggle'
 import { fmtSpan, spanUnits } from './windowSpan'
 import { indexingScans, searchOff } from './defaultScan'
 import { SearchOffNote, SearchOffTip } from './SearchCatchUp'
@@ -73,7 +74,7 @@ import { setCurrentScan, useMyUserState, useOwnerIndex, useOwners } from './owne
 import { ledgerRevOf, ownerScope, ownerScopeReady, pageLedgerKey, scopeKeyOf } from './viewScope'
 import { useRegistryLoaded } from './identities'
 import { applyLedger } from './ledgerOverlay'
-import { MultiSelect } from './MultiSelect'
+import { MultiSelect } from 'tk-multi-select'
 import { SiteNav, topbarH } from './SiteNav'
 import { canvasWidth } from './canvas'
 import type { MenuEntry } from './SiteNav'
@@ -928,6 +929,8 @@ function AppContent() {
   const hasAttr = !!meta?.users?.length
   // The page bar's controls, each on what backs it (`pageBar.ts`).
   const bar = barControls({ owners: store.owners, hasAttr, classes: store.prices, readRange: !!readRange })
+  // A `<label>` around the color mode's `<select>`, but not around its toggle's radios (a click on the text would pick one)
+  const ColorCtl = bar.color.length === 2 ? 'span' : 'label'
   const effMode = mapColorMode(modeP, bar.color, lensDefaultMode)
   // The age chart's color axis: an explicit `?ac=` wins; otherwise it follows
   // the map. The read axis needs strata that carry `a` (scans published from
@@ -1417,7 +1420,7 @@ function AppContent() {
           </Tooltip>
         )}
         {bar.color.length > 1 && (
-          <label className="tb-ctl">
+          <ColorCtl className="tb-ctl">
             <span className="lbl">color</span>
             <Explain label={bar.color.length === 2 ? MODE_LABELS[effMode] : undefined} text={
               effMode === 'date' ? <>Object <b>{time.description}</b>, from the bucket listings (a folder’s cell = its newest object). {store.objectsNote}</>
@@ -1431,14 +1434,12 @@ function AppContent() {
             }>
               {/* two modes: a segmented toggle (one click to switch); more: a select */}
               {bar.color.length === 2
-                ? <span className="tb-seg" role="radiogroup" aria-label="Color plots by">
-                    {bar.color.map(m => <button key={m} type="button" role="radio" aria-checked={effMode === m} className={effMode === m ? 'on' : ''} onClick={() => setMode(m)}>{MODE_LABELS[m]}</button>)}
-                  </span>
+                ? <Toggle<ColorMode> className="tb-seg" aria-label="Color plots by" value={effMode} onChange={setMode} options={bar.color.map(m => ({ value: m, label: MODE_LABELS[m] }))} />
                 : <FitSelect className="tb-select" value={effMode} ariaLabel="Color plots by" onChange={e => setMode(e.target.value as ColorMode)}>
                     {bar.color.map(m => <option key={m} value={m}>{MODE_LABELS[m]}</option>)}
                   </FitSelect>}
             </Explain>
-          </label>
+          </ColorCtl>
         )}
         {bar.shade && (
           /* Secondary color axis: a shade *within* each cell's primary color.
@@ -1458,9 +1459,17 @@ function AppContent() {
             <span className="lbl">class</span>
             <MultiSelect<ClassAxis>
               label="storage classes"
-              options={CLASS_AXES.map(c => ({ key: c, label: CLASS_NAMES[CLASS_OF[c]], glyph: '●', color: CLASS_COLORS[CLASS_OF[c]], tip: `Only bytes in ${CLASS_NAMES[CLASS_OF[c]]} storage — every size on the page shrinks to that share (objects pro-rated).` }))}
+              items={CLASS_AXES.map(c => ({ value: c, label: CLASS_NAMES[CLASS_OF[c]], color: CLASS_COLORS[CLASS_OF[c]], tip: `Only bytes in ${CLASS_NAMES[CLASS_OF[c]]} storage — every size on the page shrinks to that share (objects pro-rated).` }))}
               selected={classSet ? [...classSet] : CLASS_AXES}
               onChange={setClasses}
+              // Not the `Tooltip` wrapper: its span would sit between the row and its `<label>`
+              Tip={SlotTip}
+              // Each row's name in its class's color, as the button's
+              renderItem={({ item, defaultNode }) => <span className="ms-kind" style={{ color: item.color }}>{defaultNode}</span>}
+              className="tb-select ms-btn"
+              summary={s => s.length === CLASS_AXES.length
+                ? <span className="ms-all">all</span>
+                : s.map(c => <span key={c} className="ms-sel" style={{ color: CLASS_COLORS[CLASS_OF[c]] }}><span className="ms-glyph" aria-hidden>●</span>{CLASS_NAMES[CLASS_OF[c]]}</span>)}
             />
           </span>
         )}
@@ -1793,18 +1802,21 @@ function AppContent() {
               </Tooltip>
             )}
             {!startPinned && durationPicks.length > 0 && (
-              <span className="gran spans" role="radiogroup" aria-label="Diff span (back from the after scan)">
-                {durationPicks.map(({ label, ms, scan, current }) => (
-                  <Explain key={label} text={current
+              // Each pick's scan is distinct (`spanPicks`), so the lit one is the pick whose scan is the start
+              <Toggle className="gran spans" look="pills" aria-label="Diff span (back from the after scan)" Tip={ExplainTip}
+                value={durationPicks.find(p => p.scan === diffPrev)?.label ?? null}
+                onChange={v => {
+                  const p = durationPicks.find(p => p.label === v)
+                  if (p && !p.current) setSpan(p.scan === prevScan ? undefined : p.ms)
+                }}
+                options={durationPicks.map(({ label, ms, scan, current }) => ({
+                  value: label,
+                  label,
+                  className: current ? 'current' : undefined,
+                  tip: current
                     ? <>The window now: {fmtS(scan)} → {fmtS(asof)} ({spanUnits(ms).join(' · ')}), not one of the presets</>
-                    : <>Diff over the last {label}: {fmtS(scan)} → {fmtS(asof)}</>}>
-                    <button role="radio" aria-checked={diffPrev === scan} className={`${diffPrev === scan ? 'on' : ''}${current ? ' current' : ''}`}
-                      onClick={() => !current && setSpan(scan === prevScan ? undefined : ms)}>
-                      {label}
-                    </button>
-                  </Explain>
-                ))}
-              </span>
+                    : <>Diff over the last {label}: {fmtS(scan)} → {fmtS(asof)}</>,
+                }))} />
             )}
             {diff && !diffStale ? null : diffErr && !diffStale && /^(404|409)/.test(diffErr.message) ? (
               <span className="tab-note">
