@@ -31,7 +31,7 @@ from . import heartbeat
 from . import static_names as sn
 from . import static_roots as sr
 from .checkpoint import Checkpoint, code_version, Parts
-from .static_names import CODEC, OPEN, PREFIX, U64, Progress, _batches, err, q
+from .static_names import CODEC, OPEN, PREFIX, U64, Progress, _batches, err, insert_rows, q  # noqa: F401 (`sd.insert_rows`)
 from .static_profile import data_bucket
 from .resource_monitor import heap_snapshot, memory_snapshot, monitor_resources, outside_bytes, resource_stage
 
@@ -133,20 +133,6 @@ ROLLUP_COLS_NAMES = [c.split()[0] for c in ROLLUP_COLS.split(", ")]
 #: `ROLLUP_COLS` as Arrow: a checkpoint's parts of rollup rows (settling's, the newly heavy directories').
 ROLLUP_ARROW = pa.schema([("q", pa.string()), ("dir", pa.string()), ("kind", pa.int8()), ("child", pa.string()), ("vf", pa.int64()),
                           ("b", pa.int64()), ("o", pa.int64())])
-
-
-def insert_rows(con, table: str, rows: list[tuple]) -> None:
-    """`rows` appended to DuckDB table `table` (its columns, in order), as one Arrow table: `executemany` took minutes for a
-    few hundred thousand rows (the probes' and settling's inserts were ~17% of gcs 10-11's short drill)."""
-    if not rows:
-        return
-    schema = con.execute(f"SELECT * FROM {table} LIMIT 0").to_arrow_table().schema
-    t = pa.table([pa.array(col, f.type) for col, f in zip(zip(*rows), schema)], schema=schema)
-    con.register("_insert_rows", t)
-    try:
-        con.execute(f"INSERT INTO {table} SELECT * FROM _insert_rows")
-    finally:
-        con.unregister("_insert_rows")
 
 
 # ── Tiers ──────────────────────────────────────────────────────────────────
@@ -1143,26 +1129,38 @@ def history_rows(readers, terms: list[str]) -> pa.Table:
     })
 
 
+#: `history_table`'s scans per statement. Each holds a file open from bind to the statement's end (a list scan closes the
+#: rest of its files as it finishes them), so this bounds the descriptors the read holds, whatever the terms and files.
+HISTORY_SCANS = 64
+
+
 def history_table(con, dirs: list[str], terms: list[str]) -> pa.Table:
-    """`history_rows` read by DuckDB straight from the suffix files: each tier dir's (`sx/`, `sidecar.parquet`) files whose
-    `s` span meets a literal's range, range-filtered (row groups pruned by their statistics), combined (smallest `vt`)."""
+    """`history_rows` read by DuckDB straight from the suffix files: per literal and tier dir (`sx/`, `sidecar.parquet`),
+    one scan of the files whose `s` span meets the literal's range, range-filtered (row groups pruned by their statistics),
+    `HISTORY_SCANS` scans a statement, combined (smallest `vt`)."""
     tops = [t for t in sorted(set(terms)) if not any(t != u and t.startswith(u) for u in terms)]
-    parts = []
+    scans = []
     for d in dirs:
         side = pq.read_table(f"{d}/sidecar.parquet", columns=["file", "s_min", "s_max"]).to_pylist()
         span: dict[str, list[str]] = {}
         for g in side:
             e = span.setdefault(g["file"], [g["s_min"], g["s_max"]])
             e[0], e[1] = min(e[0], g["s_min"]), max(e[1], g["s_max"])
-        for f, (lo, hi) in sorted(span.items()):
-            for t in tops:
-                if hi >= t and lo < t + "\U0010ffff":
-                    parts.append(f"""SELECT s, depth, path, usr, epoch(vf)::BIGINT AS vf, epoch(vt)::BIGINT AS vt, size, n_files
-                        FROM read_parquet({q(f"{d}/{f}")}) WHERE s >= {q(t)} AND s < {q(t + "\U0010ffff")} AND starts_with(s, {q(t)})""")
-    if not parts:
+        for t in tops:
+            files = [q(f"{d}/{f}") for f, (lo, hi) in sorted(span.items()) if hi >= t and lo < t + "\U0010ffff"]
+            if files:
+                scans.append(f"""SELECT s, depth, path, usr, epoch(vf)::BIGINT AS vf, epoch(vt)::BIGINT AS vt, size, n_files
+                    FROM read_parquet([{', '.join(files)}]) WHERE s >= {q(t)} AND s < {q(t + "\U0010ffff")} AND starts_with(s, {q(t)})""")
+    if not scans:
         return history_rows([], [])
-    return con.execute(f"""SELECT s, any_value(depth)::UTINYINT AS depth, path, usr, vf, min(vt) AS vt, any_value(size) AS size,
-            any_value(n_files) AS n_files FROM ({' UNION ALL '.join(parts)}) GROUP BY s, path, usr, vf ORDER BY s, path, usr, vf""").to_arrow_table()
+    for i in range(0, len(scans), HISTORY_SCANS):
+        part = " UNION ALL ".join(scans[i:i + HISTORY_SCANS])
+        con.execute(f"CREATE OR REPLACE TEMP TABLE history_scans AS {part}" if i == 0 else f"INSERT INTO history_scans {part}")
+    try:
+        return con.execute("""SELECT s, any_value(depth)::UTINYINT AS depth, path, usr, vf, min(vt) AS vt, any_value(size) AS size,
+                any_value(n_files) AS n_files FROM history_scans GROUP BY s, path, usr, vf ORDER BY s, path, usr, vf""").to_arrow_table()
+    finally:
+        con.execute("DROP TABLE history_scans")
 
 
 # ── One scan's run: rollups ────────────────────────────────────────────────

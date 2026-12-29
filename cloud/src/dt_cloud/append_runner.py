@@ -2017,6 +2017,11 @@ class Runner:
     #: scan's step submits a coordinator of its own rather than wait out an hours-long fold inside the scan).
     defer_compaction: bool = False
     deferred: str | None = None
+    #: More scans pending than this (`-H`): `run` appends none of them, nor anything else, and `handoff` lists them, for
+    #: the caller to hand to a coordinator of its own (a scan's step: a backlog outlasts its head's task, cw 12-28's 6 h).
+    #: Decided under the coordinator lease, so a catch-up already holding it is `Busy` first. None: append them all here.
+    hand_off: int | None = None
+    handoff: list[str] | None = None
     #: The compaction stage writes a candidate (`compact -N`): nothing pointed at it, its compaction lease marked
     #: `candidate` (appends go on); `adopt` catches it up and promotes it.
     candidate: bool = False
@@ -2072,6 +2077,15 @@ class Runner:
         runs = self.read_json(keys[-1])["runs"] if keys else []
         return scans_of(base, runs), self.layouts(base)
 
+    def latest(self) -> str | None:
+        """The newest published scan the generation (followed to its newest successor) doesn't have yet, else None:
+        nothing pending. What a scheduled catch-up appends through (`runs add -l`), read without the lease (`run`
+        decides again under it)."""
+        self.follow()
+        have, layouts = self.have()
+        pending = [s for s in self.published(layouts, have[-1]) if s > have[-1]]
+        return max(pending) if pending else None
+
     def run(self, scan_id: str, catch_up: bool = False) -> list[str]:
         """Append `scan_id` (and with `catch_up` every earlier pending scan, in order), then the merge stage, holding the
         coordinator lease throughout (`coordination`; `Busy` when another run holds it). Returns the scans appended."""
@@ -2089,6 +2103,10 @@ class Runner:
         self.wait_compaction()
         have, layouts = self.have()
         todo = pending_scans(have, self.published(layouts, have[-1]), scan_id, catch_up)
+        if self.hand_off is not None and len(todo) > self.hand_off:
+            self.log(f"{len(todo)} scans pending ({', '.join(todo)}), more than {self.hand_off}: handed off, none appended here")
+            self.handoff = todo
+            return []
         # Every listed run's missing tiers first (a scan's own build reads its earlier runs').
         built = self.backfill()
         if not todo:
@@ -2775,12 +2793,12 @@ class Compactor:
     #: `blobstore.upload_new`'s `tier` over `publish_order`'s keys (None: every file in turn): consecutive keys of one
     #: tier go up together, a key of tier None alone. `compaction.json` always goes up alone, last.
     publish_tier: Callable[[str], object] | None = None
-    #: Whether `fold` takes `source`: the generation's store URL (`store.uri(<prefix>/<gen>)`), to copy what it reads many
-    #: times onto the work disk around `gen_dir` (a bucket mount).
+    #: Whether `fold` and `verify` take `source`: the generation's store URL (`store.uri(<prefix>/<gen>)`), to copy what
+    #: they read whole onto the work disk around `gen_dir` (a bucket mount).
     source: bool = False
     #: The new generation checked against the old before anything is published: `verify(gen_dir, out, work, *, gen, new,
-    #: manifest, threads, mem, jobs, log)` → `{pass, note, failure}`, writing its marker into `out` (published with the
-    #: generation). A failure publishes nothing (`compact_store`). None: unchecked.
+    #: manifest, threads, mem, jobs, log[, source])` → `{pass, note, failure}`, writing its marker into `out` (published
+    #: with the generation). A failure publishes nothing (`compact_store`). None: unchecked.
     verify: Callable[..., dict] | None = None
     #: Whether a predecessor may leave the store (`prune_predecessors`): `gate(store, prefix, old, into)` → None, or why
     #: it stays (its successor `into` isn't verified). None: no condition but the grace.
@@ -2889,7 +2907,7 @@ def compact_store(store, c: Compactor, gen: str, gen_dir: Path, work: Path, *, p
     if c.verify is not None:
         # Before anything of `new` is published (and before `compaction.json`'s md5s: the marker is one of its files).
         with phase(rec, "verify") as ph:
-            check = c.verify(gen_dir, out, work, gen=gen, new=new, manifest=manifest, threads=threads, mem=mem, jobs=jobs, log=log)
+            check = c.verify(gen_dir, out, work, gen=gen, new=new, manifest=manifest, threads=threads, mem=mem, jobs=jobs, log=log, **src)
             ph.note = check["note"]
             if not check["pass"]:
                 if not promote:
