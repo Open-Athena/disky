@@ -44,7 +44,13 @@ cmd = (
     "export STATIC_NAMES_PROFILE=/app/job/static-names.json\n"
     "set -x\n"
     + ("dt-cloud static-names runs merge\n" if os.environ['MERGE'] else
-       f"dt-cloud static-names runs add -c {shlex.quote(os.environ['SCAN'])}{' -M' if os.environ['NO_MERGE'] else ''}\n")
+       f"add() {{ dt-cloud static-names runs add -c {shlex.quote(os.environ['SCAN'])}{' -M' if os.environ['NO_MERGE'] else ''}; }}\n"
+       "rc=0; add || rc=$?\n"
+       # a retry can meet its own lost attempt's lease, live for up to `append_runner.COORD_TTL_S` (15 min): wait it out once
+       'if [ "$rc" -eq 4 ] && [ "${BATCH_TASK_RETRY_ATTEMPT:-0}" -gt 0 ]; then sleep 960; rc=0; add || rc=$?; fi\n'
+       # busy: another coordinator (a hand-run one, a scan's step) holds the lease, and it or a later run appends these scans
+       'if [ "$rc" -eq 4 ]; then echo "static-names: another coordinator holds the lease; it appends these scans"; exit 0; fi\n'
+       '[ "$rc" -eq 0 ] || exit "$rc"\n')
     + "echo STATIC-CATCHUP-DONE"
 )
 print(json.dumps({
@@ -52,7 +58,10 @@ print(json.dumps({
         "taskCount": 1, "parallelism": 1,
         "taskSpec": {
             "runnables": [{"container": {"imageUri": os.environ["IMAGE"], "entrypoint": "bash", "commands": ["-c", cmd]}}],
-            "maxRetryCount": 0,
+            # a lost VM or a stage's transient failure retries; the stages resume at the first missing output. Busy (4,
+            # the merge's) and not-next (3) never do: the next scan's step or the scheduled catch-up gets those scans
+            "maxRetryCount": 2,
+            "lifecyclePolicies": [{"action": "FAIL_TASK", "actionCondition": {"exitCodes": [3, 4]}}],
             "maxRunDuration": f"{48 * 3600}s",
             # what its merge and compaction jobs need to record their runs on /scans (`maint_runs.PASS_ENV`;
             # `append_runner.record_env`): unset, every deferred fold ran unrecorded (11-22 .. 11-26)
