@@ -243,5 +243,23 @@ meta = BatchCron(
     depends_on=ready,
 )
 
+# The static name index's hourly catch-up (specs/static-backlog-pipeline.md step 7): `runs add -c -l -B` through the
+# newest published scan, so search follows the scans on its own rather than on their cadence, and a catch-up that
+# failed or a head that died is picked up within the hour. It reads only the data bucket, no CoreWeave key, so it runs
+# while `cw-usage-snapshot` stays paused. Nothing pending, or the store's lease held, it ends in about a minute. Batch
+# in us-east1, beside the data bucket, as `cw-static-submit.sh` submits it by hand.
+ensure = BatchCron(
+    "cw-static-names-ensure",
+    project=project,
+    region="us-east1",
+    schedule="23 * * * *",
+    submitter=job_dir / "cw-static-ensure-submit.sh",
+    sa_email=job.email,
+    notify=[events.topic_path],
+    description="Hourly static-names catch-up (job/cw-static-ensure-submit.sh PIN=1 DRY=1 body): runs add -c -l -B",
+    adopt=adopt,
+    depends_on=ready,
+)
+
 pulumi.export("job_account", job.email)
-pulumi.export("crons", [scan.cron.name, meta.job.name])
+pulumi.export("crons", [scan.cron.name, meta.job.name, ensure.job.name])
