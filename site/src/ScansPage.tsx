@@ -13,7 +13,9 @@ import { TS_PAD, XOverview } from '@disk-tree/react'
 import { SiteNav } from './SiteNav'
 import { useDocTitle } from './title'
 import { SiteKbd } from './SiteKbd'
+import { AnchorTooltip, pointAt } from 'tk-tooltip'
 import { Tooltip } from './Tooltip'
+import { Toggle } from './Toggle'
 import { Explain } from './Help'
 import { RunScanButton } from './RunScan'
 import { CancelScanButton } from './CancelScan'
@@ -118,17 +120,19 @@ function useBytes(alwaysSuffix = false) {
 }
 
 /** A tip for SVG marks (the HTML `Tooltip` wraps its reference in a span,
- * which SVG can't hold): marks set it on pointer move, the wrapper renders it. */
+ * which SVG can't hold): marks set it on pointer move, at the pointer, and the chart renders `el`. The point is kept
+ * from the chart's wrapper, so the tip stays with the mark as the page scrolls. */
 function useSvgTip() {
-  const [tip, setTip] = useState<{ x: number; y: number; content: ReactNode } | null>(null)
+  const [tip, setTip] = useState<{ x: number; y: number; within: Element; content: ReactNode } | null>(null)
   const on = (content: ReactNode) => ({
     onPointerMove: (e: ReactPointerEvent<SVGElement>) => {
-      const box = (e.currentTarget.ownerSVGElement ?? e.currentTarget).parentElement!.getBoundingClientRect()
-      setTip({ x: e.clientX - box.left, y: e.clientY - box.top, content })
+      const within = (e.currentTarget.ownerSVGElement ?? e.currentTarget).parentElement!
+      const box = within.getBoundingClientRect()
+      setTip({ x: e.clientX - box.left, y: e.clientY - box.top, within, content })
     },
     onPointerLeave: () => setTip(null),
   })
-  const el = tip && <div className="sr-svgtip tooltip-content" style={{ left: tip.x, top: tip.y }}>{tip.content}</div>
+  const el = tip && <AnchorTooltip title={tip.content} anchor={pointAt(tip.x, tip.y - 6, tip.within)} placement="top" />
   return { on, el }
 }
 
@@ -346,11 +350,10 @@ export function ScanDurationChart(props: DurationProps) {
     <div className="sr-chart-head" ref={headRef}>
       <h3>End-to-end duration by run</h3>
       <XRangeControls domain={domain} set={setDomain} fit={fit} shown={{ n: range ? xs.filter(x => x >= range[0] && x <= range[1]).length : xs.length, of: xs.length, unit: 'runs' }} />
-      <span className="gran" role="group" aria-label="Y-axis scale">
-        <span className="lbl">y-axis</span>
-        <Tooltip content="Collapse a large empty interval automatically, with a visible axis break. Run ends and phase transitions stay visible."><button type="button" aria-pressed={yb !== '0'} className={yb !== '0' ? 'on' : ''} onClick={() => setYb(undefined)}>auto break</button></Tooltip>
-        <Tooltip content="Show the full linear scale, including empty ranges."><button type="button" aria-pressed={yb === '0'} className={yb === '0' ? 'on' : ''} onClick={() => setYb('0')}>full</button></Tooltip>
-      </span>
+      <Toggle className="gran" look="pills" legend="y-axis" aria-label="Y-axis scale" value={yb === '0' ? 'full' : 'auto'} onChange={v => setYb(v === 'full' ? '0' : undefined)} options={[
+        { value: 'auto', label: 'auto break', tip: 'Collapse a large empty interval automatically, with a visible axis break. Run ends and phase transitions stay visible.' },
+        { value: 'full', label: 'full', tip: 'Show the full linear scale, including empty ranges.' },
+      ]} />
     </div>
     <p className="dim">Includes capture and queue wait. The table shows processing time separately when the queue timing is recorded.</p>
     <DurationStrip {...props} range={range} autoBreak={yb !== '0'} />
