@@ -32,6 +32,7 @@
  "ssd_gb": 750,
  "spot": true,
  "append_tasks": 4,
+ "pipeline_depth": 3,
  "measure_tasks": 8,
  "anchor_tasks": 8,
  "fold_tasks": 8,
