@@ -75,7 +75,10 @@ print(json.dumps({
                 k: os.environ.get(k) or v for k, v in (
                     ("D1_DB_ID", "7f1e1326-b879-4ecd-8621-846621c24f36"),  # oa-cw-s3-usage-db (job/profiles/cw.yml)
                     ("CLOUDFLARE_ACCOUNT_ID", "74981a43be0de7712369306c7b19133d"),
-                    ("SCAN_RUNS_PROFILE", "/app/job/scan-runs.json"))}}},
+                    ("SCAN_RUNS_PROFILE", "/app/job/scan-runs.json"),
+                    # the stage jobs' VM image (job/static-names.env, cw.yml): on Batch's default COS (no `mdadm`) a
+                    # stage's local SSD isn't set up and `/stage` runs out of space (12-30: 0337's appends, ENOSPC)
+                    ("BATCH_BOOT_IMAGE", "batch-debian"))}}},
         },
     }],
     "allocationPolicy": {
