@@ -3,7 +3,7 @@ config:
   gcp:region: us-west1
   r2:dailyEnabled: "true"
   r2:scanEvents: "true"
-  r2:scanImage: us-west1-docker.pkg.dev/oa-internal-450019/oa-r2-usage/scan@sha256:db3e0576faa2588228347cb20f3cf9b53606befadd4d88f5813a98398748cd21
+  r2:scanImage: us-west1-docker.pkg.dev/oa-internal-450019/oa-r2-usage/scan@sha256:815d61b5fb8c8f406ef8083730fd9adbbf8e045d245962ce47c1c7b6fb0109c0
   r2:heads:
     - profile: r2.yml
       schedule: "15 7 * * *"
