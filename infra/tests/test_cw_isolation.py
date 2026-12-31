@@ -1,4 +1,4 @@
-"""CW isolation preparation registers only its eight new resources."""
+"""CW isolation preparation: its buckets, image repository and secrets, and who reads or writes each."""
 
 from pathlib import Path
 import sys
@@ -28,22 +28,36 @@ def test_additive_cw_foundation() -> pulumi.Output:
     mocks = Mocks()
     pulumi.runtime.set_mocks(mocks, project="fixture", stack="cw-s3", preview=False)
     member = "serviceAccount:cw-s3-job@fixture.iam.gserviceaccount.com"
-    resources = prepare_isolation("fixture", member)
+    builder = "serviceAccount:cw-s3-builder@fixture.iam.gserviceaccount.com"
+    resources = prepare_isolation("fixture", member, builder)
 
     def check(_: object) -> None:
+        bucket_member = "gcp:storage/bucketIAMMember:BucketIAMMember"
+        repo_member = "gcp:artifactregistry/repositoryIamMember:RepositoryIamMember"
+        secret_member = "gcp:secretmanager/secretIamMember:SecretIamMember"
         assert mocks.types == {
             "cw-isolation-data": "gcp:storage/bucket:Bucket",
-            "cw-isolation-data-job": "gcp:storage/bucketIAMMember:BucketIAMMember",
+            "cw-isolation-data-job": bucket_member,
+            "cw-isolation-data-job-viewer": bucket_member,
             "cw-isolation-scratch": "gcp:storage/bucket:Bucket",
-            "cw-isolation-scratch-job": "gcp:storage/bucketIAMMember:BucketIAMMember",
+            "cw-isolation-scratch-job": bucket_member,
+            "cw-isolation-scratch-job-viewer": bucket_member,
+            "cw-isolation-scratch-builder": bucket_member,
             "cw-isolation-images": "gcp:artifactregistry/repository:Repository",
-            "cw-isolation-images-job": "gcp:artifactregistry/repositoryIamMember:RepositoryIamMember",
+            "cw-isolation-images-writer-0": repo_member,
+            "cw-isolation-images-job": repo_member,
             "cw-isolation-cf-token": "gcp:secretmanager/secret:Secret",
-            "cw-isolation-cf-token-job": "gcp:secretmanager/secretIamMember:SecretIamMember",
+            "cw-isolation-cf-token-job": secret_member,
+            "cw-cf-analytics-token": "gcp:secretmanager/secret:Secret",
+            "cw-cf-analytics-token-job": secret_member,
         }
         labels = {"app": "disky", "deployment": "cw"}
+        data_rules = [
+            {"action": {"type": "Delete"}, "condition": {"age": days, "matchesPrefixes": [prefix]}}
+            for prefix, days in (("nf/work/", 14), ("nf/cache/", 14), ("nf/runs/", 30), ("meta-listing/", 30))
+        ]
         for component, seconds, rules in (
-            ("data", 604800, []),
+            ("data", 604800, data_rules),
             ("scratch", 0, [{"action": {"type": "Delete"}, "condition": {"age": 7}}]),
         ):
             bucket = "oa-cw-s3-usage-" + component
@@ -56,22 +70,46 @@ def test_additive_cw_foundation() -> pulumi.Output:
             assert mocks.resources[f"cw-isolation-{component}-job"] == {
                 "bucket": bucket, "role": "roles/storage.objectAdmin", "member": member,
             }
-        assert mocks.resources["cw-isolation-images"] == {
+            assert mocks.resources[f"cw-isolation-{component}-job-viewer"] == {
+                "bucket": bucket, "role": "roles/storage.bucketViewer", "member": member,
+            }
+        assert mocks.resources["cw-isolation-scratch-builder"] == {
+            "bucket": "oa-cw-s3-usage-scratch", "role": "roles/storage.objectViewer", "member": builder,
+            "condition": {
+                "title": "build-contexts",
+                "description": "Only the build contexts under builds/",
+                "expression": 'resource.name.startsWith("projects/_/buckets/oa-cw-s3-usage-scratch/objects/builds/")',
+            },
+        }
+        repository = dict(mocks.resources["cw-isolation-images"])
+        assert [policy["id"] for policy in repository.pop("cleanupPolicies")] == [
+            "keep-deployment-tags", "keep-recent", "delete-old",
+        ]
+        assert repository == {
             "project": "fixture", "location": "us-central1", "repositoryId": "cw-s3-usage", "format": "DOCKER",
-            "description": "CW deployment images; no GCS image tags", "labels": {**labels, "component": "images"},
+            "description": "cw deployment images (`scan`; `:latest` is the deployment's)",
+            "labels": {"component": "images", "deployment": "cw"}, "cleanupPolicyDryRun": False,
         }
-        assert mocks.resources["cw-isolation-images-job"] == {
-            "project": "fixture", "location": "us-central1", "repository": "cw-s3-usage",
-            "role": "roles/artifactregistry.reader", "member": member,
-        }
-        assert mocks.resources["cw-isolation-cf-token"] == {
-            "project": "fixture", "secretId": "cw-s3-cf-pages-token", "replication": {"auto": {}},
-            "labels": {**labels, "component": "secret"},
-        }
-        assert mocks.resources["cw-isolation-cf-token-job"] == {
-            "project": "fixture", "secretId": "cw-s3-cf-pages-token",
-            "role": "roles/secretmanager.secretAccessor", "member": member,
-        }
+        for name, role, who in (
+            ("cw-isolation-images-writer-0", "writer", builder),
+            ("cw-isolation-images-job", "reader", member),
+        ):
+            assert mocks.resources[name] == {
+                "project": "fixture", "location": "us-central1", "repository": "cw-s3-usage",
+                "role": f"roles/artifactregistry.{role}", "member": who,
+            }
+        for name, secret_id in (
+            ("cw-isolation-cf-token", "cw-s3-cf-pages-token"),
+            ("cw-cf-analytics-token", "cw-s3-cf-analytics-token"),
+        ):
+            assert mocks.resources[name] == {
+                "project": "fixture", "secretId": secret_id, "replication": {"auto": {}},
+                "labels": {**labels, "component": "secret"},
+            }
+            assert mocks.resources[name + "-job"] == {
+                "project": "fixture", "secretId": secret_id,
+                "role": "roles/secretmanager.secretAccessor", "member": member,
+            }
 
     return pulumi.Output.all(*[resource.id for resource in resources]).apply(check)
 
