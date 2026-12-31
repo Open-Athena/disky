@@ -5,7 +5,7 @@ import pytest
 from click import ClickException
 
 
-module = run_path(str(Path(__file__).resolve().parents[1] / "cf/sync-secrets"))
+module = run_path(str(Path(__file__).resolve().parents[1] / "sync-secrets"))
 
 
 OUTPUTS = {
