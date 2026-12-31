@@ -55,7 +55,6 @@ ROOT_LABEL = "Marin GCS"        # the store root's crumb label (`_lib/view.ts`)
 MARK = "gcs"                    # favicon + apple-touch icon: `public/icons/gcs*` (vite.config.ts injects the links)
 OG_CARDS = "1"                  # dynamic share cards for every page (specs/done/dogi.md)
 BASE_SCOPE = "gcs"              # the viewer scope this deployment grants (`_lib/auth.ts`)
-AUTH_HOST_COOKIES = "1"   # on https the session, its handle, both nonces and the Google hint are `__Host-` named; switched on 2026-11-13 (signed everyone out once)
 OA_LOGIN_ISSUER = "https://login.oa.dev"   # "Sign in with OA" (specs/oa-login-rp.md) on prod since 2026-11-16 (Ryan): the wall's button, the silent sign-in, the scan thread's starter emoji (`/api/scan-runs?emoji=1`)
 OA_LOGIN_CLIENT_ID = "disky-gcs"            # registered at the broker with callback https://gcs.oa.dev/auth/oa/callback; secret OA_LOGIN_CLIENT_SECRET (production env)
 STAGED_CARD_GRANT = "giqyHV5Uwz5_"   # the job's grant (`gcs-snapshot-job`, its SITE_TOKEN): the scan's `staged-card` step re-renders the open plan's Slack card at the new scan (`/api/plans/staged/card`); prod only, dev names none
@@ -182,7 +181,6 @@ DEV_HOST = "dev.gcs.oa.dev"
 PAGES_SUBDOMAIN = "oa-gcs-usage.pages.dev"
 SOURCE_REF = "gcs"
 SWEEP_DISPATCH = "0"   # shared prod data: no sweep or undo starts from dev, though GCP_SA_KEY (for "Run a scan") is set
-AUTH_HOST_COOKIES = "1"   # on https the session, its handle, both nonces and the Google hint are `__Host-` named; switched on 2026-11-13 (signed everyone out once)
 DIFF_LOOKUP_CAP = "32"   # cloud's diff walk, at gcs prod's old latency (2026-11-13 sweep vs the reverted walk: same cold time, the gained names ~20× the lost by bytes)
 OWNER_HISTORY_BATCH = "1"   # scoped series in bounded windows (`seriesRead`); dev only until measured
 OA_LOGIN_ISSUER = "https://login.oa.dev"   # "Sign in with OA" (specs/oa-login-rp.md): OA's broker; dev first
