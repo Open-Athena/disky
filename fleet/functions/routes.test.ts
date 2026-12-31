@@ -57,6 +57,13 @@ const outcome = (r: Response) => [r.status, r.headers.get('location'), r.headers
 const PAGE = [200, null, []]
 
 interface SlackCall { method: string; body: Record<string, unknown> }
+/** A Slack call as thrds sends it, by Slack's reference for the method: a GET's query, a form POST's fields, a JSON POST's body. */
+function slackCall(url: URL, init?: RequestInit): SlackCall {
+  const method = url.pathname.slice('/api/'.length)
+  if (init?.body == null) return { method, body: Object.fromEntries(url.searchParams) }
+  const json = (new Headers(init.headers).get('content-type') ?? '').startsWith('application/json')
+  return { method, body: json ? JSON.parse(String(init.body)) : Object.fromEntries(new URLSearchParams(String(init.body))) }
+}
 let slackCalls: SlackCall[]
 let slackAnswers: Record<string, unknown>[]
 
@@ -69,9 +76,8 @@ beforeEach(() => {
   const deployments = stubFetch(ANSWERS)
   vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input)
-    const slack = /^https:\/\/slack\.com\/api\/(.+)$/.exec(url)
-    if (!slack) return deployments(input, init)
-    slackCalls.push({ method: slack[1], body: JSON.parse(String(init?.body)) })
+    if (!url.startsWith('https://slack.com/api/')) return deployments(input, init)
+    slackCalls.push(slackCall(new URL(url), init))
     return Response.json(slackAnswers.shift() ?? { ok: false, error: 'unexpected' })
   })
 })
@@ -211,7 +217,7 @@ describe('POST /api/fleet/slack', () => {
       slackCalls,
     ]).toEqual([
       [502, { error: 'no post to update: bind FLEET_KV, or post one with `?new=1` and set SLACK_FLEET_TS to its ts' }],
-      ['dry', 'disky fleet: gcs finished; cw finished · 1 open: warm-cache; hf finished; r2 finished', true, ['section', 'section', 'section', 'section', 'section', 'context']],
+      ['dry', 'disky fleet: gcs finished; cw finished · 1 open: warm-cache · 3 known; hf finished; r2 finished', true, ['section', 'section', 'section', 'section', 'section', 'context']],
       // the refused run read the workspace's custom emoji (answered with an error: written as they are); the dry run, nothing
       [{ method: 'emoji.list', body: {} }],
     ])

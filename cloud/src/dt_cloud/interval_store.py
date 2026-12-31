@@ -923,8 +923,9 @@ def _served_writer(out: Path, schema: pa.Schema, page: int | None) -> pq.Parquet
 
 def _file_rows(path: str, start: int, n: int, batch: int, columns: list[str]):
     """Rows `[start, start + n)` of parquet `path` (`columns`), as record batches of at most `batch` rows: only the row
-    groups holding them are decoded, one at a time."""
-    pf = pq.ParquetFile(path)
+    groups holding them are decoded, one at a time. No pre-buffering (`ParquetFile`'s default from pyarrow 26), which
+    would hold every such group's bytes at once, past `tree_mem.worker_bytes`."""
+    pf = pq.ParquetFile(path, pre_buffer=False)
     md = pf.metadata
     rgs, pos, at = [], 0, 0
     for g in range(md.num_row_groups):
@@ -1060,7 +1061,10 @@ class RunSpool:
         starts = self.starts
         g = int(np.searchsorted(starts, a, "right")) - 1
         g1 = int(np.searchsorted(starts, z, "left"))
-        pf = pq.ParquetFile(self.path, metadata=self.md)
+        # No pre-buffering (`ParquetFile`'s default from pyarrow 26; off through 22): this runs inside DuckDB's scan of
+        # `write_served`'s piece reader, on an Arrow pool thread, where a pre-buffered read's `ReadRangeCache` wait
+        # never returned (every `write_served` test hung, on pyarrow 26.0.1). A local spool gains nothing from it.
+        pf = pq.ParquetFile(self.path, metadata=self.md, pre_buffer=False)
         while g < g1:
             e = max(g + 1, min(g1, int(np.searchsorted(starts, starts[g] + batch, "left"))))
             t0 = monotonic()
@@ -1256,9 +1260,8 @@ def write_served(con, src: str | list[str], sort: str, out: Path, schema: pa.Sch
     joining): never the sort's size (`tree_mem.Budget.cut` sizes `procs` to a budget). Peak disk: the run spools (lz4,
     the sort's rows once), plus a merged sort's piece spools (once more) until the parts are written, then the parts
     (≈ `out`) beside `out`."""
-    from concurrent.futures import ProcessPoolExecutor
     from contextlib import nullcontext
-    from multiprocessing import get_context
+    from disk_tree.spawned import spawn_pool
 
     from .parquet_pages import concat
 
@@ -1372,7 +1375,7 @@ def write_served(con, src: str | list[str], sort: str, out: Path, schema: pa.Sch
         parts = cut_plan(segs, rg_rows, min(k, max(1, total // part_rows)) if part_rows else k)
         t2 = monotonic()
 
-        with ProcessPoolExecutor(len(parts), mp_context=get_context("spawn"), initializer=tm.worker_init) if len(parts) > 1 else nullcontext() as ex:
+        with spawn_pool(len(parts), tm.worker_init) if len(parts) > 1 else nullcontext() as ex:
             def args(i: int, groups: list) -> tuple:
                 lo, hi = (groups[0][1], groups[-1][1] + groups[-1][2]) if groups else (0, 0)
                 return _trim(pieces, lo, hi), groups, str(work / f"part-{i:04d}.parquet"), schema, size_col, kv, page_rows, rg_rows

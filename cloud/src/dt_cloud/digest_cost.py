@@ -23,9 +23,10 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import emoji_vocab as V
 from .digest import (
-    AVATAR_REV, GIB, LINK_ARROW, MINUS, TIB, DigestConfig, PlotUnavailable, Reply, Unit, _dlink, _pct, _pct_val, _tb, deg,
-    list_scans, load_window, read_metas, scan_slugs, scan_ts, site_render, window_scans,
+    AVATAR_REV, GIB, LINK_ARROW, MINUS, TIB, DayLine, DigestConfig, PlotUnavailable, Reply, Unit, _dlink, _pct, _pct_val, _tb,
+    deg, list_scans, load_window, read_metas, scan_slugs, scan_ts, scans_as_of, site_render, weekly_units, window_scans,
     window_start,
 )
 
@@ -147,32 +148,60 @@ def reply(r: Scan, cfg: DigestConfig, platform: str = "slack") -> Reply:
     The avatar is the day's colour-coded trend arrow (URL carries AVATAR_REV --
     Slack caches avatars per-URL, so glyph redesigns must bust it)."""
     d = r.day
-    dtb = r.dtb or 0
+    dtb = 0.0 if r.dtb is None else r.dtb  # `or 0` would drop a rounded decrease's `-0.0` (`_tb`)
     dcost = r.dcost or 0
     sender = f"{d.month}/{d.day} — {r.tb:,.0f} TiB ({_tb(dtb)}, {_pct(dtb, r.tb)}%)"
     url = f"{cfg.site_url}/?d={_dlink(r.date, r.slug)}#diff"
     link = f"· [view →]({url})" if platform == "discord" else f"[{LINK_ARROW}]({url})"
     body = f"${r.cost:,}/mo ({_usd(dcost)}) {link}"
-    # project the scan's Δ% over its real interval to a weekly rate (a day: ×7)
-    # (a daily scan keeps the fixed ×7 even across a missed day)
-    hours = (scan_ts(r.date) - scan_ts(r.prev)).total_seconds() / 3600 if r.prev and "T" in r.date + r.prev else 24
-    avatar = f"{cfg.need('icons_base')}/arrows/av_deg{deg(_pct_val(dtb, r.tb), 168 / hours if hours > 0 else 7)}.png?v={AVATAR_REV}"
+    avatar = f"{cfg.need('icons_base')}/arrows/av_deg{_deg(r)}.png?v={AVATAR_REV}"
     return Reply(sender, body, icon_url=avatar)
 
 
-def load_month(root: str, month: dt.date, prices: dict[str, float], triggers: Mapping[str, str] | None = None) -> Month | None:
+def _hours(r: Scan) -> float:
+    """``r``'s interval from the scan before it, in hours (24 when either id has no time: a daily scan keeps the fixed
+    day even across a missed one)."""
+    return (scan_ts(r.date) - scan_ts(r.prev)).total_seconds() / 3600 if r.prev and "T" in r.date + r.prev else 24
+
+
+def _deg(r: Scan) -> int:
+    """``r``'s trend arrow: its Δ% projected over its real interval to a weekly rate (a day: ×7)."""
+    hours = _hours(r)
+    return deg(_pct_val(r.dtb or 0, r.tb), 168 / hours if hours > 0 else 7)
+
+
+def day_line(r: Scan, cfg: DigestConfig) -> DayLine:
+    """``r``'s line in a weekly reply: its arrow, its day linked to its diff, the size and $/mo with their changes."""
+    d, dtb, dcost = r.day, 0.0 if r.dtb is None else r.dtb, r.dcost or 0
+    url = f"{cfg.site_url}/?d={_dlink(r.date, r.slug)}#diff"
+    return DayLine(d, r.date, f"{V.trend(_deg(r))} [{d.month}/{d.day}]({url}) — **{r.tb:,.0f} TiB** ({_tb(dtb)}, "
+                              f"{_pct(dtb, r.tb)}%) · ${r.cost:,}/mo ({_usd(dcost)})")
+
+
+def week_summary(rows: list[Scan]) -> str:
+    """A weekly reply's first line: the week so far over ``rows`` (its days), its arrow at the week's rate."""
+    tb = rows[-1].tb
+    dtb, dcost = round(sum(r.dtb or 0 for r in rows), 1), sum(r.dcost or 0 for r in rows)
+    hours = sum(_hours(r) for r in rows)
+    d = deg(_pct_val(dtb, tb), 168 / hours if hours > 0 else 1)
+    return f"{V.trend(d)} *week:* **{_tb(dtb)} TiB ({_pct(dtb, tb)}%)** · {_usd(dcost)}/mo"
+
+
+def load_month(root: str, month: dt.date, prices: dict[str, float], triggers: Mapping[str, str] | None = None,
+               as_of: dt.date | None = None, now: dt.datetime | None = None) -> Month | None:
     """Per-day ``Scan`` rows for ``month`` (UTC), over each day's sender (`senders`, by ``triggers``), from ``root``'s
     snapshots (``gs://<bucket>/snapshots``: one ``<id>/meta.json`` per scan), each delta vs. the day before's sender,
     and the OP window's days before it (``pre``, `window_scans`); the earliest day's seeds the first delta and is
-    sliced off. None if the month has no scans."""
-    scans = list_scans(root)
+    sliced off; ``as_of``: only the scans through that day (`scans_as_of`); ``now``: the slugs' clock (`scan_slugs`;
+    default the current time). None if the month has no scans."""
+    scans = scans_as_of(list_scans(root), as_of)
     w = load_window(root, month, scans)
     if w is None:
         return None
     lead, in_month = w
     pairs = read_metas(root, window_scans(scans, month, (lead or in_month)[0][0])) + lead + in_month
     keep = set(senders([s for s, _ in pairs], triggers or {}, closed=scans[-1] > in_month[-1][0]))
-    rows = rows_from_meta([p for p in pairs if p[0] in keep], prices, slugs=scan_slugs(pairs))
+    rows = rows_from_meta([p for p in pairs if p[0] in keep], prices, slugs=scan_slugs(pairs, now))
     n_before = len([s for s, _ in pairs[: len(pairs) - len(in_month)] if s in keep])
     # the earliest day only seeds the next one's delta
     return Month(rows=rows[n_before:], pre=rows[1:n_before])
@@ -181,23 +210,24 @@ def load_month(root: str, month: dt.date, prices: dict[str, float], triggers: Ma
 class CostTemplate:
     """The `cost` template over a :class:`DigestConfig` (see `digest.Template`)."""
 
-    variants = ("sender",)
-    edited_variants = ()
+    variants = ("sender", "weekly")
+    edited_variants = ("weekly",)
     track_scan = False
 
-    def __init__(self, cfg: DigestConfig):
+    def __init__(self, cfg: DigestConfig, as_of: dt.date | None = None):
         self.cfg = cfg
+        self.as_of = as_of
 
     def load(self, root: str, month: dt.date) -> Month | None:
         from . import digest_quota
 
-        return load_month(root, month, self.cfg.prices, digest_quota.site_triggers(self.cfg))
+        return load_month(root, month, self.cfg.prices, digest_quota.site_triggers(self.cfg), self.as_of)
 
     def n_scans(self, data: Month) -> int:
         return len(data.rows)
 
-    def op_body(self, data: Month, month: dt.date, plot_url: str | None, prev_url: str | None = None) -> str:
-        return site_render(self.cfg, self.rows_json(data), month, plot_url, prev_url)["text"]
+    def op_body(self, data: Month, month: dt.date, plot_url: str | None, prev_url: str | None = None, next_url: str | None = None) -> str:
+        return site_render(self.cfg, self.rows_json(data), month, plot_url, prev_url, next_url)["text"]
 
     def image_request(self, data: Month, month: dt.date) -> dict:
         return site_render(self.cfg, self.rows_json(data), month)["image"]
@@ -215,11 +245,21 @@ class CostTemplate:
         return {"template": "cost", "pre": [row(r) for r in data.pre], "rows": [row(r) for r in data.rows]}
 
     def units(self, data: Month, variant: str, platform: str = "slack") -> list[Unit]:
+        if variant == "weekly":
+            rows = data.rows
+            return weekly_units([day_line(r, self.cfg) for r in rows], lambda i, j: week_summary(rows[i:j + 1]), self.cfg.op_sender())
         return [Unit(r.date[:10], r.date, reply(r, self.cfg, platform)) for r in data.rows]
 
     def provisional(self, data: Month, variant: str) -> None:
         """A day's reply is posted once its sender is known: never provisional."""
         return None
+
+    def stamp_key(self, data: Month, variant: str) -> None:
+        """No reply carries its scan's time: a deployment scanning once a day never reads a reply behind its OP."""
+        return None
+
+    def alert_resolved(self, data: Month) -> str:
+        return ":white_check_mark: Resolved."
 
     def alert(self, data: Month) -> None:
         """No quotas: never a quota alert."""

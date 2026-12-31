@@ -9,6 +9,8 @@
   --ok: #1f8a4c;
   --warn: #a86200;
   --bad: #c62828;
+  /* a run with only accepted issues, an accepted pause: `--ok` muted toward the grey (`OUTCOME_COLOR.known`) */
+  --known: #4d7759;
   --tip-bg: #ffffff;
   color-scheme: light dark;
 }
@@ -24,6 +26,7 @@
     --ok: #4ade80;
     --warn: #e3b341;
     --bad: #f2635a;
+    --known: #7ab488;
     --tip-bg: #2b2b29;
   }
 }
@@ -70,20 +73,25 @@ main.fleet h1 { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 
 .shrank { color: var(--bad); }
 .o-ok { color: var(--ok); }
 .o-issues { color: var(--warn); }
+.o-known { color: var(--known); }
 .o-failed { color: var(--bad); }
 .o-running { color: var(--accent); }
 .o-cancelled { color: var(--ink3); }
 .scroll { overflow-x: auto; }
 
-/* tooltips (`Tip.tsx`) */
-.tip {
-  z-index: 10; max-width: min(320px, calc(100vw - 16px)); padding: 6px 9px; border-radius: 6px;
-  background: var(--tip-bg); color: var(--ink); border: 1px solid var(--line);
-  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.18); font-size: 12.5px; line-height: 1.45; pointer-events: none;
+/* tooltips (`Tip.tsx`: tk-tooltip's `.tk-tip`) */
+:root {
+  --tk-tip-bg: var(--tip-bg); --tk-tip-fg: var(--ink); --tk-tip-border: var(--line); --tk-tip-radius: 6px;
+  --tk-tip-padding: 6px 9px; --tk-tip-font-size: 12.5px; --tk-tip-line-height: 1.45;
+  --tk-tip-shadow: 0 4px 14px rgba(0, 0, 0, 0.18); --tk-tip-max-width: 320px;
 }
-.tip .tip-head { display: flex; align-items: center; gap: 5px; }
-.tip .run-info > div { white-space: nowrap; }
-.tip .run-info > .words, .tip .run-info.wrap > div { white-space: normal; }
+.tk-tip .tip-head { display: flex; align-items: center; gap: 5px; }
+.tk-tip .run-info > div { white-space: nowrap; }
+.tk-tip .run-info > .words, .tk-tip .run-info.wrap > div, .tk-tip .run-info > .accepted { white-space: normal; }
+/* accepted gaps (specs/accepted-issues.md): a line per cause, its why in the ink */
+.accepted > div + div { margin-top: 3px; }
+.accepted .why { color: var(--ink); }
+.accepted code { font-size: 11.5px; }
 
 /* the summary: a row per deployment */
 .summary { border-collapse: collapse; width: 100%; font-size: 13px; }
@@ -133,9 +141,9 @@ main.fleet h1 { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 
 .charts-head h2 { font-size: 16px; margin: 0; }
 .legend { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 13px; color: var(--ink2); }
 .legend > span { display: inline-flex; align-items: center; gap: 5px; }
-.seg { display: inline-flex; margin-left: auto; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
-.seg button { font: inherit; font-size: 12px; padding: 2px 10px; border: 0; background: none; color: var(--ink2); cursor: pointer; }
-.seg button[aria-pressed='true'] { background: var(--accent); color: #fff; font-weight: 600; }
+/* tk-toggle's, from fleet's tokens */
+.seg { margin-left: auto; --tk-tg-font-size: 12px; --tk-tg-padding: 2px 10px; --tk-tg-radius: 6px; --tk-tg-border: var(--line); --tk-tg-fg: var(--ink2); --tk-tg-on-bg: var(--accent); --tk-tg-on-fg: #fff; }
+.seg .tk-tg-option:has(:checked) { font-weight: 600; }
 .chart-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 440px), 1fr)); gap: 10px 20px; }
 .panel { min-width: 0; }
 .panel-title { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 10px; font-size: 13px; color: var(--ink2); margin-bottom: 2px; }
@@ -179,3 +187,26 @@ main.fleet h1 { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 
 .runs-table td { padding: 3px 10px 3px 0; border-bottom: 1px solid var(--line); }
 .num, .runs-table th.num { text-align: right; font-variant-numeric: tabular-nums; }
 .deployment .more { margin: 6px 0 0; font-size: 13px; }
+
+/* the quota table (`quotas.tsx`) */
+.quotas .runs-head { display: flex; align-items: center; gap: 12px; }
+.unit-toggle { font-weight: 400; --tk-tg-font-size: 12px; --tk-tg-padding: 2px 8px; --tk-tg-radius: 6px; --tk-tg-border: var(--line); --tk-tg-fg: var(--ink3); --tk-tg-on-bg: var(--panel); --tk-tg-on-fg: var(--ink); --tk-tg-focus: var(--accent); }
+.unit-toggle .tk-tg-option:has(:checked) { font-weight: 600; }
+.quota-table { border-collapse: collapse; width: 100%; font-size: 13px; white-space: nowrap; }
+.quota-table th { text-align: left; font-size: 12px; padding: 2px 12px 4px 0; border-bottom: 1px solid var(--line); }
+.quota-table td { padding: 5px 12px 5px 0; border-bottom: 1px solid var(--line); vertical-align: baseline; }
+.quota-table th.num, .quota-table td.num { text-align: right; font-variant-numeric: tabular-nums; }
+.quota-table .dep a { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; color: var(--ink); text-decoration: none; }
+.quota-table th button.sort { color: var(--ink3); font-weight: 600; }
+.quota-table th[aria-sort='ascending'] button.sort, .quota-table th[aria-sort='descending'] button.sort { color: var(--ink); }
+.quota-table td.fill { min-width: 110px; }
+.qbar { display: inline-block; width: 64px; height: 7px; border-radius: 4px; background: var(--line); overflow: hidden; vertical-align: middle; margin-right: 6px; }
+.qbar i { display: block; height: 100%; }
+.qbar.q-red i { background: var(--bad); }
+.qbar.q-orange i { background: var(--warn); }
+.qbar.q-yellow i { background: #d4b106; }
+.qbar.q-green i { background: var(--ok); }
+.quota-table .pct { font-variant-numeric: tabular-nums; color: var(--ink2); }
+.quota-totals { display: flex; flex-wrap: wrap; gap: 4px 18px; margin: 6px 0 0; font-size: 13px; color: var(--ink2); }
+.quota-totals span { display: inline-flex; align-items: center; gap: 5px; }
+.quota-none { margin: 6px 0 0; font-size: 13px; }

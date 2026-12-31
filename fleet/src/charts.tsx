@@ -2,15 +2,17 @@
  *  the last 7 or 30 UTC days, one trace per deployment in its colour. Hovering (or, on a touch screen, tapping) reads out
  *  the nearest point; clicking it (a second tap) opens its run's `/scans/<run>` page.
  *  - `/meta` store size and the primary store's objects and bytes: the newest scan per day, log y.
- *  - Scan duration: each run (hollow: a step issue left open, or it failed).
+ *  - Scan duration: each run (hollow: a step issue left open, or it failed; a run whose only issues are accepted ones,
+ *    `known`, is filled: its gap is stated once, specs/accepted-issues.md).
  *  - Cost: a row per deployment on its own scale, a bar per UTC day stacked from its runs, scheduled under hand-started.
  *  - Scan age: a row per deployment on its own scale (one scans every few hours, another daily, and overlaid they'd hide
  *    each other), how old its newest finished scan was at each moment (`ageSpans`) against its usual limit then, solid
  *    where it was past that. */
-import { fmtSI, interWidth, niceTicks, spread } from '@disk-tree/pages-kit/og/text'
+import { fmtSI, niceTicks, spread, textWidth } from '@disk-tree/pages-kit/og/text'
 import { type ReactNode, type PointerEvent as RPointerEvent, useCallback, useRef, useState, useSyncExternalStore } from 'react'
 import { fmtCount, fmtTick, fmtUsd, mix } from '../functions/_lib/card'
 import type { FleetDeployment, FleetDoc, FleetRun } from '../functions/_lib/fleetTypes'
+import { Toggle } from 'tk-toggle'
 import { type AgeSpan, ageSpans, type FreshState, STALE, usualWords } from '../functions/_lib/freshness'
 import { runOutcome } from '../functions/_lib/runOutcome'
 import { age, DAY, Delta, RunInfo, runHref, TipHead, when } from './runs'
@@ -126,7 +128,7 @@ function yScale(vals: number[], log: boolean, y0: number, h: number, fmt: (v: nu
     return { ticks: ticks.map(t => [t.v, fmt(t.v)]), Y: v => y0 + h - ((log10(v) - a) / (b - a)) * h }
   }
   const top = max(...vals) * 1.1 || 1
-  const nt = niceTicks(0, top, 4)
+  const nt = niceTicks(0, top, { n: 4 })
   const hi = max(top, nt[nt.length - 1])
   return { ticks: nt.map(v => [v, fmt(v)]), Y: v => y0 + h - (v / hi) * h }
 }
@@ -165,7 +167,7 @@ function LinePanel({ title, keys, note, series, log, fmtTick, from, to }: {
   const [hover, setHover] = useState<{ s: number; i: number } | null>(null)
   const act = useOpen()
   const live = series.filter(s => s.pts.length)
-  const gutter = max(32, ...live.map(s => interWidth(s.label, 10.5, 600))) + 10
+  const gutter = max(32, ...live.map(s => textWidth(s.label, 10.5, 600))) + 10
   const right = max(LEFT + 40, w - gutter)
   const X = (t: number) => LEFT + ((t - from) / (to - from)) * (right - LEFT)
   const { ticks, Y } = live.length ? yScale(live.flatMap(s => s.pts.map(p => p.v)), log, TOP, LINE_H, fmtTick) : { ticks: [], Y: () => 0 }
@@ -248,7 +250,7 @@ function LinePanel({ title, keys, note, series, log, fmtTick, from, to }: {
 /** The smallest round number (a `niceTicks` step multiple) at or above `v`; 0 for 0. */
 function niceCeil(v: number): number {
   if (!v) return 0
-  const nt = niceTicks(0, v, 2)
+  const nt = niceTicks(0, v, { n: 2 })
   const step = nt.length > 1 ? nt[1] - nt[0] : v
   return ceil(v / step - 1e-9) * step
 }
@@ -274,7 +276,7 @@ function costDays(runs: FleetRun[], from: number, to: number): CostDay[] {
 
 /** A row panel's layout at width `w`: a band per deployment, its label to the right of the plot. */
 function rowLayout(w: number, rows: { d: FleetDeployment; label: string; empty: boolean }[], from: number, to: number) {
-  const gutter = max(32, ...rows.map(r => interWidth(`${r.d.name} ${r.label}`, 10.5, 600))) + 10
+  const gutter = max(32, ...rows.map(r => textWidth(`${r.d.name} ${r.label}`, 10.5, 600))) + 10
   const right = max(LEFT + 40, w - gutter)
   let y = TOP
   const bands = rows.map(r => {
@@ -551,9 +553,7 @@ export function Charts({ doc }: { doc: FleetDoc }) {
           {ds.map(d => <span key={d.name}><i className="dot" style={{ background: d.color }} /> {d.name}</span>)}
         </span>
         {ranges.length > 1 && (
-          <span className="seg" role="group" aria-label="range">
-            {ranges.map(n => <button key={n} type="button" aria-pressed={range === n} onClick={() => setRange(n)}>{n}d</button>)}
-          </span>
+          <Toggle className="seg" aria-label="range" value={String(range)} onChange={v => setRange(Number(v))} options={ranges.map(n => ({ value: String(n), label: `${n}d` }))} />
         )}
       </div>
       <div className="chart-grid">
@@ -561,7 +561,7 @@ export function Charts({ doc }: { doc: FleetDoc }) {
         <LinePanel title="objects (primary store)" note={missing(ds.filter((_, k) => !objs[k].pts.length).map(d => d.name), 'n/a')} series={objs} log fmtTick={fmtCount} from={from} to={to} />
         <LinePanel
           title="scan duration"
-          keys={<span className="keys"><i className="pt" /> ok <i className="pt hollow" /> issue open / failed</span>}
+          keys={<span className="keys"><i className="pt" /> ok / known <i className="pt hollow" /> issue open / failed</span>}
           note={missing(ds.filter((_, k) => !dur[k].pts.length).map(d => d.name), 'no scans')}
           series={dur} log={false} fmtTick={v => `${v}h`} from={from} to={to}
         />

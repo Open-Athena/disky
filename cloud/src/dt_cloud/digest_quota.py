@@ -47,16 +47,18 @@ from collections import OrderedDict
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from urllib.parse import quote
 
 from . import emoji_vocab as V
 
 from .digest import (
-    AVATAR_REV, HOURS_PER_WEEK, LINK_ARROW, TIB, UNITS, DigestConfig, PlotUnavailable, Quota, Reply, Unit, Units,
+    AVATAR_REV, HOURS_PER_WEEK, LINK_ARROW, TIB, UNITS, DayLine, DigestConfig, PlotUnavailable, Quota, Reply, RunwayRules, Unit,
+    Units,
     _dlink, _err, _md, _pct, _pct_val, _span, _tb, deg, list_scans, load_window, read_metas, site_render,
-    scan_slugs, scan_ts, window_scans, window_start,
+    scan_slugs, scan_ts, scans_as_of, weekly_units, window_scans, window_start,
 )
 
-VARIANTS = ("sender", "body")
+VARIANTS = ("sender", "body", "weekly")
 # a provisional reply's avatar: neutral (no trend), and fixed at post time like its sender
 PROVISIONAL_ICON = ":hourglass_flowing_sand:"
 
@@ -83,12 +85,27 @@ def _qlabel(b: int) -> str:
     return f"{b / 10**15:g}P" if b >= 10**15 else f"{b / 10**12:g}T"
 
 
-def _diff_url(scan: str, since: dt.datetime | None, site_url: str, bucket: str = "", slug: str | None = None) -> str:
-    """The dashboard's over-time view (optionally scoped to ``bucket``) pinned
-    to ``scan`` (by ``slug``, its canonical slug, else its minute), looking back
-    to ``since`` (None: the baked previous scan)."""
+#: What `encodeURIComponent` leaves unescaped beyond `quote`'s own (`_.-~`), so a `?g=` matches the site's `diffUrl`.
+URI_SAFE = "!*'()"
+
+
+def _diff_url(scan: str, since: dt.datetime | None, site_url: str, bucket: str = "", slug: str | None = None,
+              group: str | None = None) -> str:
+    """The dashboard's over-time view (optionally scoped to ``bucket``, or at the root to bucket ``group``: `?g=`)
+    pinned to ``scan`` (by ``slug``, its canonical slug, else its minute), looking back to ``since`` (None: the baked
+    previous scan). The site's `digest/common.ts` `diffUrl`."""
     span = f"-{_span(since, scan_ts(scan))}" if since is not None else ""
-    return f"{site_url}/{bucket}?d={_dlink(scan, slug)}{span}#over-time"
+    g = f"&g={quote(group, safe=URI_SAFE)}" if group else ""
+    return f"{site_url}/{bucket}?d={_dlink(scan, slug)}{span}{g}#over-time"
+
+
+def _pool_url(g: list[str], scan: str, since: dt.datetime | None, cfg: DigestConfig, slug: str | None = None) -> str:
+    """A pool's over-time view since ``since``: a zone's (buckets sharing a ``zone``) at the root as its bucket group
+    (a zone's name is its site group's, `?g=`), a lone bucket's at its site ``path``."""
+    b = cfg.buckets.get(g[0])
+    if len(g) > 1 and b is not None and b.zone:
+        return _diff_url(scan, since, cfg.site_url, slug=slug, group=b.zone)
+    return _diff_url(scan, since, cfg.site_url, g[0] if b is None or b.path is None else b.path, slug)
 
 
 def _bucket_link(bucket: str, scan: str, since: dt.datetime | None, cfg: DigestConfig, slug: str | None = None) -> str:
@@ -98,23 +115,38 @@ def _bucket_link(bucket: str, scan: str, since: dt.datetime | None, cfg: DigestC
     return f"[{(b.label if b else None) or bucket}]({_diff_url(scan, since, cfg.site_url, path, slug)})"
 
 
-#: `quota_marks: circles` / `runway`: a pool under this share renders as a bare `NN%` (no quota, no headroom).
-QUIET_PCT = 25
-#: The `quota_marks` whose clauses are brief (`QUIET_PCT`) and marked by a circle.
+#: The `quota_marks` whose clauses are brief (a pool under `DigestConfig.quiet_pct`: `NN% of <quota>`, no headroom) and
+#: marked by a circle.
 BRIEF_MARKS = ("circles", "runway", "runway-hue", "arrow-chip")
+
+
+def _brief(cfg: DigestConfig) -> float | None:
+    """The share under which a clause is brief: ``quiet_pct`` under a `BRIEF_MARKS` style, else None (never)."""
+    return cfg.quiet_pct if cfg.quota_marks in BRIEF_MARKS else None
 #: The `quota_marks` that mark each pool by its runway, in config order.
 RUNWAY_MARKS = ("runway", "runway-hue", "arrow-chip")
 
 
-def _quota_clause(tb: float, q: Quota, u: Units = UNITS["TiB"], brief: bool = False) -> str:
-    """`NN.N% of <quota> (<n> Ti free)` (`over` past the quota); ``brief`` (`quota_marks: circles`): under
-    `QUIET_PCT`, just `NN% of <quota>`."""
+def _notice(q: Quota) -> str:
+    """A resolved quota's next change (`DigestConfig.quotas_at` keeps those due within ``quota_notice_days``), as a
+    clause names it: `0.1T private from 2/10`; `''` when none is due."""
+    if not q.changes:
+        return ""
+    c = q.changes[0]
+    return f"{c.short or _qlabel(c.bytes)} from {c.at.month}/{c.at.day}"
+
+
+def _quota_clause(tb: float, q: Quota, u: Units = UNITS["TiB"], quiet: float | None = None) -> str:
+    """`NN.N% of <quota> (<n> Ti free)` (`over` past the quota); under ``quiet`` percent (`_brief`), just `NN% of
+    <quota>`. A change due soon (`_notice`) closes the parenthesis: `(<n> Ti free; 0.1T private from 2/10)`, or opens
+    one after a brief share."""
     qt = q.bytes / u.bytes
     pct = tb / qt * 100
-    if brief and pct < QUIET_PCT:
-        return f"{pct:.0f}% of {q.short or _qlabel(q.bytes)}"
+    n = _notice(q)
+    if quiet is not None and pct < quiet:
+        return f"{pct:.0f}% of {q.short or _qlabel(q.bytes)}" + (f" ({n})" if n else "")
     room = f"{qt - tb:,.1f} {u.short} free" if tb <= qt else f"{tb - qt:,.1f} {u.short} over"
-    return f"{pct:.1f}% of {q.short or _qlabel(q.bytes)} ({room})"
+    return f"{pct:.1f}% of {q.short or _qlabel(q.bytes)} ({room}{f'; {n}' if n else ''})"
 
 
 def _bucket_clause(bucket: str, tb: float, scan: str, since: dt.datetime | None, cfg: DigestConfig, slug: str | None = None,
@@ -127,16 +159,27 @@ def _bucket_clause(bucket: str, tb: float, scan: str, since: dt.datetime | None,
     link = _bucket_link(bucket, scan, since, cfg, slug)
     if not qs:
         return f"{link}: {tb:,.0f} {cfg.unit.short}"
-    return f"{link}: " + ", ".join(_quota_clause(_scoped(tb, classes, q), q, cfg.unit, cfg.quota_marks in BRIEF_MARKS) for q in qs)
+    return f"{link}: " + ", ".join(_quota_clause(_scoped(tb, classes, q), q, cfg.unit, _brief(cfg)) for q in qs)
 
 
 def _zone_clause(members: list[tuple[str, float]], scan: str, since: dt.datetime | None, cfg: DigestConfig, slug: str | None = None) -> str:
     """Buckets sharing a zone quota as one clause: `[<a>](…) 82 + [<b>](…) 3 Ti:
-    NN.N% of <quota> (<free> Ti free)` — the free figure is the zone's."""
+    NN.N% of <quota> (<free> Ti free)` — the free figure is the zone's. A member that rounds to 0 isn't listed
+    (`shown_members`); with one listed (or none), the clause reads as that bucket's (its link, the zone's numbers)."""
     q = cfg.buckets[members[0][0]].quota
-    parts = " + ".join(f"{_bucket_link(b, scan, since, cfg, slug)} {tb:,.0f}" for b, tb in members)
     total = sum(tb for _, tb in members)
-    return f"{parts} {cfg.unit.short}" + (f": {_quota_clause(total, q, cfg.unit, cfg.quota_marks in BRIEF_MARKS)}" if q else "")
+    shown = shown_members(members)
+    if len(shown) <= 1:
+        link = _bucket_link((shown or members)[0][0], scan, since, cfg, slug)
+        return f"{link}: " + (_quota_clause(total, q, cfg.unit, _brief(cfg)) if q else f"{total:,.0f} {cfg.unit.short}")
+    parts = " + ".join(f"{_bucket_link(b, scan, since, cfg, slug)} {tb:,.0f}" for b, tb in shown)
+    return f"{parts} {cfg.unit.short}" + (f": {_quota_clause(total, q, cfg.unit, _brief(cfg))}" if q else "")
+
+
+def shown_members(members: list[tuple[str, float]]) -> list[tuple[str, float]]:
+    """A zone's members a line lists: those holding at least what rounds to 1 of the unit (Ryan, 2026-11-30: cw's
+    `marinfold 0` beside `rno2a 54`). One that grows past it is listed again."""
+    return [(b, tb) for b, tb in members if f"{tb:,.0f}" not in ("0", "-0")]
 
 
 def _tail_sep(cfg: DigestConfig) -> str:
@@ -161,17 +204,48 @@ def _compact_quiet_lines(rows: list[tuple[str, bool]]) -> list[str]:
     return out
 
 
+def _pool_change(day: DayRow, q: Quota) -> float | None:
+    """What ``q``'s pool gained since the prior day's reply scan; None without one, or without its per-class sizes."""
+    p = day.prev
+    if p is None or (q.classes and p.classes is None):
+        return None
+    return _scoped(day.tb, day.classes, q) - _scoped(p.tb, p.classes, q)
+
+
+def _change(d: float | None) -> str:
+    """` (+3.7)` (`_tb`), as the OP's pool line shows its change; '' for none, or one too small to show."""
+    return "" if d is None or abs(d) < 0.05 else f" ({_tb(d)})"
+
+
 def _tail(day: DayRow, cfg: DigestConfig) -> str:
     """The daily reply's per-bucket tail: the primary then each extra bucket as
     a linked `% of quota (free)` clause, joined by `_tail_sep`. Buckets sharing a
     ``zone`` collapse into one clause at the first one's position. A store of
     one configured bucket (hf: the whole org) drops the label, which would only
-    repeat the store: its clause, then a trailing `[↗︎]` over-time link (`LINK_ARROW`)."""
+    repeat the store: its clause, then a trailing `[↗︎]` over-time link (`LINK_ARROW`). Under `RUNWAY_MARKS` each of
+    its quotas is a pool of its own (hf: public, private), as the OP's pool line reads: its mark, size and change since
+    the prior reply scan (`_pool_change`), brief clause and runway, joined by `_tail_sep`.
+    Each quota is the one in force at the day's scan (`DigestConfig.quotas_at`)."""
+    cfg = cfg.quotas_at(scan_ts(day.scan))
     if len(cfg.buckets) <= 1 and not day.extra:
         b = cfg.buckets.get(cfg.primary)
         qs = b.quotas if b else ()
         link = _diff_url(day.scan, day.since, cfg.site_url, cfg.primary if b is None or b.path is None else b.path, day.slug)
-        body = ", ".join(_quota_clause(_scoped(day.tb, day.classes, q), q, cfg.unit) for q in qs) if qs else f"{day.tb:,.0f} {cfg.unit.short}"
+        if qs and b is not None and cfg.quota_marks in RUNWAY_MARKS:
+            rows = []
+            for q in qs:
+                v = _scoped(day.tb, day.classes, q)
+                r = _quota_runway([cfg.primary], day, q, cfg)
+                fill = v / (q.bytes / cfg.unit.bytes) * 100
+                url = _pool_url([cfg.primary], day.scan, r.since, cfg, day.slug) if r.since else None
+                tail = _runway_text(r, cfg, url)
+                change = _change(_pool_change(day, q))
+                rows.append((f"{_pool_mark(r, fill, b.shape, cfg)} {v:,.0f} {cfg.unit.short}{change} · "
+                             f"{_quota_clause(v, q, cfg.unit, quiet=cfg.quiet_pct)}{tail}",
+                             fill < cfg.quiet_pct and not tail and not change))
+            body = _tail_sep(cfg).join(_compact_quiet_lines(rows) if cfg.reply_lines else [text for text, _ in rows])
+        else:
+            body = ", ".join(_quota_clause(_scoped(day.tb, day.classes, q), q, cfg.unit) for q in qs) if qs else f"{day.tb:,.0f} {cfg.unit.short}"
         return f"{body} [{LINK_ARROW}]({link})"
     cs = list(zip(_clauses(day, cfg), _groups(day, cfg)))
     if cfg.quota_marks == "circles":
@@ -179,18 +253,20 @@ def _tail(day: DayRow, cfg: DigestConfig) -> str:
     lines = []
     for (c, fill, over, r, shape), group in cs:
         if cfg.quota_marks in RUNWAY_MARKS:
-            text = f"{_pool_mark(r, fill, shape, cfg)} {c}{_runway_text(r, cfg)}" if fill is not None else c
+            url = _pool_url([b for b, _ in group], day.scan, r.since, cfg, day.slug) if r is not None and r.since else None
+            text = f"{_pool_mark(r, fill, shape, cfg)} {c}{_runway_text(r, cfg, url)}" if fill is not None else c
         else:
             mark = _mark(fill, over, cfg)
             text = f"{mark} {c}" if mark else c
         # low-info: the line says only a size or a brief `NN%` (no headroom, no runway), whatever the bytes behind it
-        quiet = not over and (fill is None or fill < QUIET_PCT) and not (r and _runway_text(r, cfg))
+        quiet = not over and (fill is None or fill < cfg.quiet_pct) and not (r and _runway_text(r, cfg))
         lines.append((text, quiet))
     return _tail_sep(cfg).join(_compact_quiet_lines(lines) if cfg.reply_lines else [text for text, _ in lines])
 
 
 
-#: Marks a quota clause at or over `alert_pct` (the daily replies' tail and the alert reply).
+#: Marks a quota clause at or over `alert_pct` (`quota_marks: warning`). The alert reply's body has no leading one: its
+#: sender icon is already `digest.ALERT_ICON`.
 ALERT_MARK = ":warning:"
 #: `quota_marks: circles`, every pool one: red at or over `mark_pct`, orange within `ORANGE_PTS` below it, yellow
 #: within `YELLOW_PTS`, green under that (the site's `digest/pools.ts` `mark`).
@@ -212,11 +288,11 @@ def _mark(fill: float | None, over: bool, cfg: DigestConfig) -> str | None:
 
 
 #: `quota_marks: runway` (specs/digest-runway-marks.md §2; the site's `digest/pools.ts` mirrors these names and rules):
-#: growth is the fastest net fill over these look-backs (days), each from the latest scan at or before it.
-RUNWAY_WINDOWS_D = (1, 3, 7)
+#: growth is the fastest net fill over the look-backs the config's `RunwayRules` admit (`_growth`).
 #: 🔴 under `RUNWAY_RED_D` days to full (or over quota), 🟠 under `RUNWAY_ORANGE_D` (or at least `RUNWAY_FULL_PCT` full),
-#: 🟡 under `RUNWAY_YELLOW_D`, 🟢 otherwise; a clause under `RUNWAY_TEXT_D` days also shows its rate and runway.
-RUNWAY_RED_D, RUNWAY_ORANGE_D, RUNWAY_YELLOW_D, RUNWAY_TEXT_D = 3, 14, 30, 60
+#: 🟡 under `RUNWAY_YELLOW_D`, 🟢 otherwise; a clause under `DigestConfig.runway_text_days` (default 60) also shows its
+#: rate and runway.
+RUNWAY_RED_D, RUNWAY_ORANGE_D, RUNWAY_YELLOW_D = 3, 14, 30
 RUNWAY_FULL_PCT = 95
 
 
@@ -224,32 +300,87 @@ RUNWAY_FULL_PCT = 95
 class Runway:
     """A quota group's runway at a scan: ``days`` to full at ``growth`` (its unit per day; None: no earlier scan in
     reach), ``math.inf`` when not growing, 0 when at or over quota. ``used``: what its quota counts now, set by a
-    group's reading (`_group_runway`). ``window_d``: the look-back (`RUNWAY_WINDOWS_D`, days) ``growth`` came from."""
+    group's reading (`_group_runway`). ``span``: the look-back ``growth`` was measured over (`_span`: `12h`, `3d`,
+    `1d6h`), ``since`` the scan it was measured from (the `over …` link's start)."""
     days: float
     growth: float | None
     used: float = 0.0
-    window_d: int | None = None
+    span: str | None = None
+    since: dt.datetime | None = None
 
 
-def _growth(hist: list[tuple[dt.datetime, float]], t: dt.datetime, v: float) -> tuple[float, int] | None:
-    """The fastest net fill per day reaching ``v`` at ``t`` over `RUNWAY_WINDOWS_D`, and the window (days) it came
-    from: each window from the latest ``hist`` point at or before ``t`` minus it; None when no window has one. A tie
-    names the longest window: a shorter one whose look-back found no scan of its own falls back to the same older
-    point, so the longer names the span the rate was measured over."""
-    rates = []
-    for w in RUNWAY_WINDOWS_D:
-        then = [(ts, x) for ts, x in hist if ts <= t - dt.timedelta(days=w)]
-        if then:
-            ts0, v0 = then[-1]
-            rates.append(((v - v0) / ((t - ts0).total_seconds() / 86400), w))
-    return max(rates) if rates else None
+def _hours(a: dt.datetime, b: dt.datetime) -> int:
+    """The look-back a→b in whole hours, rounded as `_span` rounds it (a scan that drifted a minute still reads `1d`)."""
+    return round((b - a).total_seconds() / 3600)
 
 
-def _runway(free: float, growth: tuple[float, int] | None) -> Runway:
-    rate, w = growth if growth is not None else (None, None)
+def _bursts(hist: list[tuple[dt.datetime, float]], t: dt.datetime, v: float, rules: RunwayRules) -> list[tuple[dt.datetime, float]]:
+    """The ``hist`` points, ``short_days`` or more before ``t``, that ended a write of a pool between bursts
+    (`RunwayRules.repeat_days`); none when the rule is off, the pool made fewer than two comparable writes, or it has been
+    quiet past its own pace."""
+    if rules.repeat_days is None:
+        return []
+    pts = [(ts, x) for ts, x in hist if t - dt.timedelta(days=rules.repeat_days + 1) <= ts < t]
+    old = [ts for ts, _ in pts if ts <= t - dt.timedelta(days=rules.repeat_days)]
+    pts = [p for p in pts if not old or p[0] >= old[-1]] + [(t, v)]
+    added = [(b, b[1] - a[1]) for a, b in zip(pts, pts[1:])]
+    biggest = max((x for _, x in added), default=0.0)
+    ends = [p for p, x in added if x > 0 and x >= rules.repeat_share * biggest]
+    gaps = [_hours(a[0], b[0]) for a, b in zip(ends, ends[1:])]
+    short_h = 24 * rules.short_days
+    if not gaps or _hours(ends[-1][0], t) > max(short_h, rules.repeat_quiet * max(gaps)):
+        return []
+    return [p for p in ends if _hours(p[0], t) >= short_h]
+
+
+def _growth(hist: list[tuple[dt.datetime, float]], t: dt.datetime, v: float, free: float,
+            rules: RunwayRules = RunwayRules()) -> tuple[float, str, dt.datetime] | None:
+    """The fastest net fill per day reaching ``v`` at ``t`` from an earlier ``hist`` point (in order), the look-back it
+    spans (`_span`) and the point. Of the points in the ``rules.reach_days + 1`` days before ``t``, every one from the
+    latest at or before ``reach_days`` back on counts (all of them when none is that old), except that:
+    - one under ``short_days`` back (`_hours`) counts only when the fill since it is at least ``short_share`` of
+      ``free`` (what the quota has left at ``t``);
+    - one ``short_days`` or more back that reads a fill counts only while the pool's recent rate, the larger of its rate
+      since the latest such point and since its latest scan, is at least ``trend_share`` of that point's own rate (None:
+      always). One that reads none (flat, or draining: its arrow points down) counts as ever.
+    When that last rule drops a point, the pool has stopped or is between bursts: if its earlier ones make a pattern, the
+    points that ended them (`_bursts`) count too, where they read a fill.
+    None when no point counts. A tie names the longest look-back."""
+    every = hist
+    hist = [(ts, x) for ts, x in hist if t - dt.timedelta(days=rules.reach_days + 1) <= ts < t]
+    old = [ts for ts, _ in hist if ts <= t - dt.timedelta(days=rules.reach_days)]
+    short_h = 24 * rules.short_days
+
+    def per_day(ts0: dt.datetime, v0: float) -> float:
+        return (v - v0) / ((t - ts0).total_seconds() / 86400)
+
+    longs = [p for p in hist if _hours(p[0], t) >= short_h]
+    recent = max(per_day(*longs[-1]), per_day(*hist[-1])) if longs else 0.0
+    best, dropped = None, False
+    for ts0, v0 in hist:
+        if old and ts0 < old[-1]:
+            continue
+        rate = per_day(ts0, v0)
+        if _hours(ts0, t) < short_h:
+            if v - v0 < rules.short_share * free:
+                continue
+        elif v > v0 and rules.trend_share is not None and recent < rules.trend_share * rate:
+            dropped = True
+            continue
+        if best is None or rate > best[0]:
+            best = (rate, _span(ts0, t), ts0)
+    for ts0, v0 in _bursts(every, t, v, rules) if dropped else ():
+        rate = per_day(ts0, v0)
+        if v > v0 and (best is None or rate > best[0]):
+            best = (rate, _span(ts0, t), ts0)
+    return best
+
+
+def _runway(free: float, growth: tuple[float, str, dt.datetime] | None) -> Runway:
+    rate, span, since = growth if growth is not None else (None, None, None)
     if free <= 0:
-        return Runway(0.0, rate, window_d=w)
-    return Runway(free / rate if rate is not None and rate > 0 else math.inf, rate, window_d=w)
+        return Runway(0.0, rate, span=span, since=since)
+    return Runway(free / rate if rate is not None and rate > 0 else math.inf, rate, span=span, since=since)
 
 
 def _runway_mark(r: Runway, fill: float) -> str:
@@ -296,14 +427,15 @@ def _pool_mark(r: Runway, fill: float, shape: str, cfg: DigestConfig) -> str:
     return _runway_hue(r, fill, shape) if cfg.quota_marks == "runway-hue" else _runway_mark(r, fill)
 
 
-def _runway_text(r: Runway, cfg: DigestConfig) -> str:
-    """`, +4.1 Ti/d over 3d, ≈8d to full` for a pool filling within `RUNWAY_TEXT_D` days: its rate, the look-back
-    window that rate came from (`Runway.window_d`), and its runway (commas: ` · ` separates the pools); `''`
-    otherwise (flat, shrinking, far off, or already over: its clause says so)."""
-    if not 0 < r.days < RUNWAY_TEXT_D or r.growth is None:
+def _runway_text(r: Runway, cfg: DigestConfig, url: str | None = None) -> str:
+    """`, +4.1 Ti/d over 3d, ≈8d to full` for a pool filling within ``cfg.runway_text_days`` days: its rate, the look-back
+    that rate was measured over (`Runway.span`; `[over 3d](url)` with the pool's ``url`` over that look-back), and
+    its runway (commas: ` · ` separates the pools); `''` otherwise (flat, shrinking, far off, or already over: its
+    clause says so)."""
+    if not 0 < r.days < cfg.runway_text_days or r.growth is None:
         return ""
-    days = "<1d" if r.days < 1 else f"{r.days:.0f}d"
-    over = f" over {r.window_d}d" if r.window_d is not None else ""
+    days = "<1d" if r.days < 1 else f"{shown_days(r.days)}d"
+    over = "" if r.span is None else f" [over {r.span}]({url})" if url else f" over {r.span}"
     return f", +{r.growth:.1f} {cfg.unit.short}/d{over}, ≈{days} to full"
 
 
@@ -323,13 +455,15 @@ def _group_runway(g: list[str], day: DayRow, cfg: DigestConfig) -> Runway | None
     qs = tuple(q for q in qs if q is not None)
     if not qs:
         return None
-    t = scan_ts(day.scan)
-    out = []
-    for q in qs:
-        v = _group_used(g, day, q, cfg)
-        hist = [(scan_ts(x.scan), _group_used(g, x, q, cfg)) for x in day.hist if x.scan < day.scan]
-        out.append(replace(_runway(q.bytes / cfg.unit.bytes - v, _growth(hist, t, v)), used=v))
-    return min(out, key=lambda r: r.days)
+    return min((_quota_runway(g, day, q, cfg) for q in qs), key=lambda r: r.days)
+
+
+def _quota_runway(g: list[str], day: DayRow, q: Quota, cfg: DigestConfig) -> Runway:
+    """Group ``g``'s runway against one quota ``q``, from ``day.hist``."""
+    v = _group_used(g, day, q, cfg)
+    hist = [(scan_ts(x.scan), _group_used(g, x, q, cfg)) for x in day.hist if x.scan < day.scan]
+    free = q.bytes / cfg.unit.bytes - v
+    return replace(_runway(free, _growth(hist, scan_ts(day.scan), v, free, cfg.runway)), used=v)
 
 
 def _groups(day: DayRow, cfg: DigestConfig) -> list[list[tuple[str, float]]]:
@@ -354,6 +488,19 @@ def _fill(g: list[tuple[str, float]], day: DayRow, cfg: DigestConfig) -> float |
     return max((_scoped(tb, classes, q) / (q.bytes / cfg.unit.bytes) * 100 for q in b.quotas), default=None) if b else None
 
 
+def _fill_after(g: list[tuple[str, float]], day: DayRow, cfg: DigestConfig) -> float | None:
+    """A group's fullest share under its quotas' next changes (a resolved config's, `DigestConfig.quotas_at`: those due
+    within ``quota_notice_days``); None when none is due."""
+    if len(g) > 1:
+        q = cfg.buckets[g[0][0]].quota
+        return sum(tb for _, tb in g) / (q.changes[0].bytes / cfg.unit.bytes) * 100 if q and q.changes else None
+    name, tb = g[0]
+    b = cfg.buckets.get(name)
+    classes = day.classes if name == cfg.primary else None
+    return max((_scoped(tb, classes, q) / (q.changes[0].bytes / cfg.unit.bytes) * 100 for q in (b.quotas if b else ()) if q.changes),
+               default=None)
+
+
 def _clauses(day: DayRow, cfg: DigestConfig, runway: bool = False) -> list[tuple[str, float | None, bool, Runway | None, str]]:
     """Each group's clause (`_bucket_clause` / `_zone_clause`), its fill (`_fill`), whether that is at or over
     ``cfg.alert_pct``, its runway (`quota_marks: runway`, or ``runway``: the alert's, under any marks; else None), and its shape (`Bucket.shape`: a zone's members
@@ -369,22 +516,58 @@ def _clauses(day: DayRow, cfg: DigestConfig, runway: bool = False) -> list[tuple
     return out
 
 
+def shown_days(days: float) -> float:
+    """A runway's days as the replies show them (`_runway_text`'s `≈Nd`): rounded (half to even, as `{:.0f}`), 0 under a
+    day (`<1d`); not filling (`math.inf`) as is."""
+    return days if not math.isfinite(days) else 0 if days < 1 else round(days)
+
+
+def _alerting(fill: float | None, r: Runway | None, cfg: DigestConfig, after: float | None = None) -> bool:
+    """Whether a quota group raises the quota alert: at or over ``cfg.alert_pct``, or within ``cfg.alert_days`` of full
+    as the replies show its runway (`shown_days`: `≈3d` alerts at 3, so anything under 3.5 days; `_group_runway`: over
+    quota is 0 days, not filling never), or ``after`` (`_fill_after`: its share under a quota change due within
+    ``quota_notice_days``) at or over ``cfg.alert_pct`` (unset: 100)."""
+    return ((cfg.alert_pct is not None and fill is not None and fill >= cfg.alert_pct)
+            or (cfg.alert_days is not None and r is not None and shown_days(r.days) <= cfg.alert_days)
+            or (after is not None and after >= (100 if cfg.alert_pct is None else cfg.alert_pct)))
+
+
 def alert_body(month: Month, cfg: DigestConfig) -> str | None:
-    """The quota alert reply's body: every group at or over ``cfg.alert_pct`` as of the month's latest scan, each with
-    its runway as the replies show it (`_runway_text`: rate, look-back window, days to full; none when flat, far off or
-    already over, which its clause says), else None (no threshold, none over, or a closed month: the next month's
-    thread carries it)."""
-    if cfg.alert_pct is None or month.closed:
+    """The quota alert reply's body: every group at or over ``cfg.alert_pct``, within ``cfg.alert_days`` of full, or
+    facing a quota change it would be over (`_alerting`) as of the month's latest scan (its quotas as then in force), once each, with its runway as the replies show it (`_runway_text`: rate,
+    look-back window, days to full; none when flat, far off or already over, which its clause says), else None (no
+    threshold, none raising it, or a closed month: the next month's thread carries it)."""
+    if (cfg.alert_pct is None and cfg.alert_days is None) or month.closed:
         return None
     last = month.rows[-1]
     day = _row(last.date, last, None, seen=month.pre + month.lead + month.rows)
-    over = [(c + (_runway_text(r, cfg) if r else ""), f) for c, f, o, r, _ in _clauses(day, cfg, runway=True) if o]
+    cfg = cfg.quotas_at(scan_ts(day.scan))
+    over = [(c + (_runway_text(r, cfg, _pool_url([b for b, _ in g], day.scan, r.since, cfg, day.slug) if r.since else None) if r else ""), f)
+            for (c, f, _, r, _), g in zip(_clauses(day, cfg, runway=True), _groups(day, cfg))
+            if _alerting(f, r, cfg, _fill_after(g, day, cfg))]
     if cfg.quota_marks == "circles":
         over.sort(key=lambda c: -c[1])
     over = [c for c, _ in over]
     if not over:
         return None
-    return f"{ALERT_MARK} **Quota alert**: {' · '.join(over)} · _as of {_md(last.date)} {scan_ts(last.scan):%H:%M}Z_"
+    return f"**Quota alert**: {' · '.join(over)} · _as of {_md(last.date)} {scan_ts(last.scan):%H:%M}Z_"
+
+
+def _days(n: float) -> str:
+    return f"{n:g} day{'' if n == 1 else 's'}"
+
+
+def resolved_note(month: Month, cfg: DigestConfig) -> str:
+    """The line a resolved quota alert gains (`digest.resolved_alert`): why (every quota back under ``cfg.alert_pct``
+    and more than ``cfg.alert_days`` from full, whichever are set; or the month closed: its next thread carries any
+    alert), then the scan it resolved at, as the alert's own line ends (`· _as of 11/30 12:03Z_`). Never a colon after
+    the time: Slack reads `12:03Z: …`'s `:03Z:` as an emoji shortcode (a blank box on mobile, cw 2026-11-30)."""
+    last = month.rows[-1] if month.rows else None
+    when = f" · _as of {_md(last.date)} {scan_ts(last.scan):%H:%M}Z_" if last else ""
+    under = [*([f"back under {cfg.alert_pct:g}%"] if cfg.alert_pct is not None else []),
+             *([f"more than {_days(cfg.alert_days)} from full"] if cfg.alert_days is not None else [])]
+    why = "the month closed; its next thread carries any alert" if month.closed else f"every quota is {' and '.join(under)}"
+    return f":white_check_mark: Resolved: {why}{when}" if when else f":white_check_mark: Resolved: {why}."
 
 
 @dataclass(frozen=True)
@@ -520,8 +703,10 @@ class DayRow:
     provisional: bool = False  # `sender`: the day's latest scan before its reply scan has landed
     slug: str | None = field(default=None, compare=False)  # `scan`'s canonical `?d=` slug; None: its minute
     classes: dict[int, float] | None = field(default=None, compare=False)  # `scan`'s primary per class (`Scan.classes`)
-    # the scans up to and including `scan` within the runway look-back (`RUNWAY_WINDOWS_D`; `quota_marks: runway`)
+    # the scans up to and including `scan`, its runway's history (`_growth` keeps those within its look-back)
     hist: tuple[Scan, ...] = field(default=(), compare=False)
+    # the prior day's reply scan (each pool's change, `_pool_change`); None: none
+    prev: Scan | None = field(default=None, compare=False)
 
 
 def day_rows(month: Month, variant: str, reply_hour: int, provisional: bool = False) -> list[DayRow]:
@@ -563,9 +748,8 @@ def day_rows(month: Month, variant: str, reply_hour: int, provisional: bool = Fa
 def _row(date: str, s: Scan, prev: Scan | None, provisional: bool = False, seen: list[Scan] | tuple[Scan, ...] = ()) -> DayRow:
     """``date``'s reply over scan ``s``, Δ vs ``prev`` (the prior day's reply scan); ``seen`` (chronological) gives
     its runway history."""
-    reach = scan_ts(s.scan) - dt.timedelta(days=max(RUNWAY_WINDOWS_D) + 1)
     return DayRow(
-        hist=tuple(x for x in seen if x.scan <= s.scan and scan_ts(x.scan) >= reach),
+        hist=tuple(x for x in seen if x.scan <= s.scan),
         date=date,
         scan=s.scan,
         tb=s.tb,
@@ -577,6 +761,7 @@ def _row(date: str, s: Scan, prev: Scan | None, provisional: bool = False, seen:
         provisional=provisional,
         slug=s.slug,
         classes=s.classes,
+        prev=prev,
     )
 
 
@@ -585,20 +770,27 @@ def _headline(day: DayRow, cfg: DigestConfig) -> tuple[float, float]:
     """A reply's headline size and change: the primary's, or (`total_headline`) every bucket's, a bucket with no
     earlier scan adding to the size but not the change, as the OP's `layout: pools` totals."""
     if not cfg.total_headline:
-        return day.tb, day.dtb or 0
+        return day.tb, 0.0 if day.dtb is None else day.dtb  # a rounded decrease's `-0.0` kept (`_tb`)
     moved = (day.dtb or 0) + sum(v for v in day.dextra.values() if v is not None)
     return round(day.tb + sum(day.extra.values()), 1), round(moved, 1)
 
 
-def reply(day: DayRow, variant: str, cfg: DigestConfig) -> Reply:
+def as_of(day: DayRow) -> str:
+    """A day's reply's last line: the scan its numbers are from (`_as of 11/29 12:03Z_`, the OP's stamp), so a reply read
+    beside the OP's later numbers says which scan it is (Ryan, 2026-11-29)."""
+    return f"\n_as of {_md(day.date)} {scan_ts(day.scan):%H:%M}Z_"
+
+
+def reply(day: DayRow, variant: str, cfg: DigestConfig, stamp: bool = True) -> Reply:
     """One day's reply. ``sender``: headline as the sender name (plain text --
     Slack renders no links/emoji/markdown there), trend-arrow avatar, the
     per-bucket tail as the body. ``body``: everything in the body under the
     static ``cfg.title`` sender, headline bold, arrow as the leading emoji.
-    The arrow projects the day's Δ% over its real interval to a weekly rate.
-    A ``provisional`` day (``sender``) keeps a fixed sender + neutral icon —
-    both outlive every edit — and carries the numbers so far, as of its
-    latest scan, in the body."""
+    Either ends with its scan's time (`as_of`; ``stamp`` off: a weekly reply's
+    day line, `day_line`). The arrow projects the day's Δ% over its real
+    interval to a weekly rate. A ``provisional`` day (``sender``) keeps a fixed
+    sender + neutral icon — both outlive every edit — and carries the numbers
+    so far, as of its latest scan, in the body."""
     tb, dtb = _headline(day, cfg)
     mult = HOURS_PER_WEEK / day.hours if day.hours else 7.0
     d = deg(_pct_val(dtb, tb), mult)
@@ -609,12 +801,28 @@ def reply(day: DayRow, variant: str, cfg: DigestConfig) -> Reply:
     if day.provisional:
         url = _diff_url(day.scan, day.since, cfg.site_url, slug=day.slug)
         return Reply(f"{_md(day.date)} · so far", f"{V.trend(d)} **{size}** · [as of {scan_ts(day.scan):%H:%M}Z]({url}){_tail_sep(cfg)}{tail}", icon_emoji=PROVISIONAL_ICON)
+    foot = as_of(day) if stamp else ""
     if variant == "sender":
-        return Reply(f"{_md(day.date)} — {size}", tail, icon_url=f"{cfg.need('icons_base')}/arrows/av_deg{d}.png?v={AVATAR_REV}")
+        return Reply(f"{_md(day.date)} — {size}", tail + foot, icon_url=f"{cfg.need('icons_base')}/arrows/av_deg{d}.png?v={AVATAR_REV}")
     if variant == "body":
         url = _diff_url(day.scan, day.since, cfg.site_url, slug=day.slug)
-        return Reply(cfg.title, f"{V.trend(d)} [{_md(day.date)}]({url}) — **{size}**{_tail_sep(cfg)}{tail}", **cfg.op_sender())
+        return Reply(cfg.title, f"{V.trend(d)} [{_md(day.date)}]({url}) — **{size}**{_tail_sep(cfg)}{tail}{foot}", **cfg.op_sender())
     raise ValueError(f"variant must be one of {VARIANTS}, not {variant!r}")
+
+
+def day_line(day: DayRow, cfg: DigestConfig) -> DayLine:
+    """``day``'s line in a weekly reply: the ``body`` variant's text over the ``sender`` variant's day (its morning
+    scan, so each day's change is the daily reply's)."""
+    return DayLine(dt.date.fromisoformat(day.date), day.scan, reply(day, "body", cfg, stamp=False).body)
+
+
+def week_summary(days: list[DayRow], cfg: DigestConfig) -> str:
+    """A weekly reply's first line: the week so far over ``days``, its arrow at the week's rate."""
+    tb = _headline(days[-1], cfg)[0]
+    dtb = round(sum(_headline(d, cfg)[1] for d in days), 1)
+    hours = sum(d.hours or 24 for d in days)
+    d = deg(_pct_val(dtb, tb), HOURS_PER_WEEK / hours)
+    return f"{V.trend(d)} *week:* **{_tb(dtb)} {cfg.unit.name} ({_pct(dtb, tb)}%)**"
 
 
 def scan_triggers(runs: Iterable[Mapping]) -> dict[str, str]:
@@ -640,17 +848,20 @@ def site_triggers(cfg: DigestConfig) -> dict[str, str]:
     return scan_triggers(s["run"] for s in res["runs"]) if res.get("configured") else {}
 
 
-def load_month(root: str, month: dt.date, primary: str, unit: int = TIB, triggers: Mapping[str, str] | None = None) -> Month | None:
+def load_month(root: str, month: dt.date, primary: str, unit: int = TIB, triggers: Mapping[str, str] | None = None,
+               as_of: dt.date | None = None, now: dt.datetime | None = None) -> Month | None:
     """The month's scans from ``root`` (``gs://<bucket>/snapshots/cw``), sizes in ``unit`` bytes, each with its trigger
     (``triggers``), with ``lead`` = every scan of the last calendar day before it, ``pre`` = the OP window's scans
-    before that (`window_scans`), ``closed`` once a later month's scan exists. None if the month has no scans."""
-    scans = list_scans(root)
+    before that (`window_scans`), ``closed`` once a later month's scan exists; ``as_of``: only the scans through that
+    day (`scans_as_of`); ``now``: the slugs' clock (`scan_slugs`; default the current time). None if the month has no
+    scans."""
+    scans = scans_as_of(list_scans(root), as_of)
     w = load_window(root, month, scans)
     if w is None:
         return None
     lead, in_month = w
     pre = read_metas(root, window_scans(scans, month, (lead or in_month)[0][0]))
-    rows = rows_from_meta(pre + lead + in_month, primary, unit=unit, triggers=triggers)
+    rows = rows_from_meta(pre + lead + in_month, primary, now=now, unit=unit, triggers=triggers)
     n, k = len(pre), len(pre) + len(lead)
     return Month(lead=rows[n:k], rows=rows[k:], closed=scans[-1] > in_month[-1][0], pre=rows[:n])
 
@@ -674,20 +885,21 @@ class QuotaTemplate:
     """The `quota` template over a :class:`DigestConfig` (see `digest.Template`)."""
 
     variants = VARIANTS
-    edited_variants = ("body",)
+    edited_variants = ("body", "weekly")
     track_scan = True
 
-    def __init__(self, cfg: DigestConfig):
+    def __init__(self, cfg: DigestConfig, as_of: dt.date | None = None):
         self.cfg = cfg
+        self.as_of = as_of
 
     def load(self, root: str, month: dt.date) -> Month | None:
-        return load_month(root, month, self.cfg.primary, self.cfg.unit.bytes, site_triggers(self.cfg))
+        return load_month(root, month, self.cfg.primary, self.cfg.unit.bytes, site_triggers(self.cfg), self.as_of)
 
     def n_scans(self, month: Month) -> int:
         return len(month.rows)
 
-    def op_body(self, month: Month, m: dt.date, plot_url: str | None, prev_url: str | None = None) -> str:
-        return site_render(self.cfg, self.rows_json(month), m, plot_url, prev_url)["text"]
+    def op_body(self, month: Month, m: dt.date, plot_url: str | None, prev_url: str | None = None, next_url: str | None = None) -> str:
+        return site_render(self.cfg, self.rows_json(month), m, plot_url, prev_url, next_url)["text"]
 
     def image_request(self, month: Month, m: dt.date) -> dict:
         return site_render(self.cfg, self.rows_json(month), m)["image"]
@@ -695,7 +907,8 @@ class QuotaTemplate:
     def rows_json(self, month: Month) -> dict:
         """The month's scans as the site's renderer reads them (`src/digest/quota.ts` `QuotaRows`)."""
         def scan(r: Scan) -> dict:
-            return {"scan": r.scan, "slug": r.slug, "tb": r.tb, "extra": r.extra, "classes": None if r.classes is None else {str(c): v for c, v in r.classes.items()}}
+            return {"scan": r.scan, "slug": r.slug, "tb": r.tb, "extra": r.extra, "classes": None if r.classes is None else {str(c): v for c, v in r.classes.items()},
+                    "objs": r.objs}
 
         return {"template": "quota", "closed": month.closed, "pre": [scan(r) for r in month.pre],
                 "lead": [scan(r) for r in month.lead], "rows": [scan(r) for r in month.rows]}
@@ -705,13 +918,29 @@ class QuotaTemplate:
         c = self.cfg
         triggers = {r.scan: r.trigger for r in month.pre + month.lead + month.rows if r.trigger}
         return {"quota_marks": c.quota_marks, "total_headline": c.total_headline, **({"reply_lines": True} if c.reply_lines else {}), "reply_hour": c.reply_hour, "provisional": c.provisional,
-                "alert_pct": c.alert_pct, "op_sender": c.op_sender(), "avatar_rev": AVATAR_REV, "triggers": triggers}
+                "alert_pct": c.alert_pct, **({} if c.alert_days is None else {"alert_days": c.alert_days}), "op_sender": c.op_sender(),
+                "avatar_rev": AVATAR_REV, "triggers": triggers}
 
     def units(self, month: Month, variant: str, platform: str = "slack") -> list[Unit]:
-        return [Unit(day.date, day.scan, reply(day, variant, self.cfg)) for day in day_rows(month, variant, self.cfg.reply_hour)]
+        if variant == "weekly":
+            # the `sender` variant's days (each its morning scan, the day the daily replies and the site's `?d=` links
+            # date a change by), each rendered as the `body` variant's line
+            days = day_rows(month, "sender", self.cfg.reply_hour)
+            return weekly_units([day_line(d, self.cfg) for d in days], lambda i, j: week_summary(days[i:j + 1], self.cfg), self.cfg.op_sender())
+        stamp = self.stamp_key(month, variant) if platform == "slack" else None
+        return [Unit(day.date, day.scan, reply(day, variant, self.cfg, stamp=day.date == stamp)) for day in day_rows(month, variant, self.cfg.reply_hour)]
+
+    def stamp_key(self, month: Month, variant: str) -> str | None:
+        """The one day reply that ends with its scan's time (`as_of`): the newest scan's day's, while the month is open
+        (Ryan, 2026-11-30: the stamp says which scan a day still under way reads; a later day's first scan, or the
+        month's close, takes it off). A weekly reply's day lines never carry it."""
+        return None if variant == "weekly" or month.closed or not month.rows else month.rows[-1].date
 
     def alert(self, month: Month) -> str | None:
         return alert_body(month, self.cfg)
+
+    def alert_resolved(self, month: Month) -> str:
+        return resolved_note(month, self.cfg)
 
     def provisional(self, month: Month, variant: str) -> Unit | None:
         """The still-open day's provisional reply (``sender`` only), else None."""

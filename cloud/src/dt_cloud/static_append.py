@@ -24,9 +24,10 @@ import json
 import shutil
 from collections import deque
 from collections.abc import Callable, Collection
-from concurrent.futures import FIRST_COMPLETED, Future, ProcessPoolExecutor, ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from pathlib import Path
 from time import monotonic
+from typing import TYPE_CHECKING
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -35,12 +36,16 @@ from click import IntRange, group, option
 from . import static_catalog as sc
 from .append_runner import COMPACT_LEVEL, StateIncomplete, latest_key, run_key, scans_of  # noqa: F401 — shared with the interval store
 from .hex_runs import HexRule, occurs, occurs_sql, rule_json
+from .merge_stats import describe
 from .static_profile import data_bucket, layouts as profile_layouts, profile, scratch_bucket
 from .static_names import (
     ANSWER_COLS, CINTERVAL_SCHEMA, CODEC, INTERVAL_RG, KEY_COLS, OPEN, PREFIX, SX_RG,
     SX_SCHEMA, Reader, _batches, _src, _sx_cast, _task, answer_rows, connect, err, hist_sql, q, range_preds,
     SCAN_ID, gen_rule_at, read_json, scan_epoch, scan_sql, sidecar_rows, suffix_sql, upload_tree, write_sorted,
 )
+
+if TYPE_CHECKING:
+    from pyrmts.runs import MergeStats
 
 CDELTA_SCHEMA = CINTERVAL_SCHEMA.append(pa.field("op", pa.int8(), nullable=False))
 #: A run's shards: about this many suffix rows each (the base's target).
@@ -333,27 +338,34 @@ def _counted(batches, counts: list[list]):
         yield b
 
 
-def _merge_range(inputs: list, lo: Key | None, hi: Key | None):
+def _merge_range(inputs: list, lo: Key | None, hi: Key | None, stats: MergeStats | None = None):
     from pyrmts.runs import merge_sorted
 
-    return merge_sorted([_range_batches(files, lo, hi) for files in inputs], MERGE_KEY, reduce={"vt": "min"})
+    return merge_sorted([_range_batches(files, lo, hi) for files in inputs], MERGE_KEY, reduce={"vt": "min"}, stats=stats)
 
 
-def _shard_task(inputs: list, lo: Key | None, hi: Key | None, out: str, i: int, rg_rows: int) -> tuple[int, int]:
-    """A planned shard: the inputs' rows in `[lo, hi)` merged into `sx/s####.parquet`; its `(rows, prefixes)`."""
+def _shard_task(inputs: list, lo: Key | None, hi: Key | None, out: str, i: int, rg_rows: int) -> tuple[int, int, MergeStats]:
+    """A planned shard: the inputs' rows in `[lo, hi)` merged into `sx/s####.parquet`; its `(rows, prefixes)` and the
+    merge's `MergeStats`."""
+    from pyrmts.runs import MergeStats
+
     counts: list[list] = []
-    _write_shard(_counted(_merge_range(inputs, lo, hi), counts), Path(out), i, rg_rows)
-    return sum(n for _, n in counts), len(counts)
+    st = MergeStats()
+    _write_shard(_counted(_merge_range(inputs, lo, hi, st), counts), Path(out), i, rg_rows)
+    return sum(n for _, n in counts), len(counts), st
 
 
-def _piece_task(inputs: list, lo: Key | None, hi: Key | None, dst: str, piece_rg: int) -> list[list]:
+def _piece_task(inputs: list, lo: Key | None, hi: Key | None, dst: str, piece_rg: int) -> tuple[list[list], MergeStats]:
     """A range's merged rows as an intermediate piece (`piece_rg`-row groups; none written when empty); its
-    `[p3, rows]` in order."""
+    `[p3, rows]` in order, and the merge's `MergeStats`."""
+    from pyrmts.runs import MergeStats
+
     counts: list[list] = []
-    write_sorted(_counted(_merge_range(inputs, lo, hi), counts), Path(dst), SX_SCHEMA, piece_rg, dictionary=["usr"])
+    st = MergeStats()
+    write_sorted(_counted(_merge_range(inputs, lo, hi, st), counts), Path(dst), SX_SCHEMA, piece_rg, dictionary=["usr"])
     if not counts:
         Path(dst).unlink()
-    return counts
+    return counts, st
 
 
 def _cut_task(segs: list[tuple[str, int, int]], out: str, i: int, rg_rows: int, piece_rg: int) -> None:
@@ -430,7 +442,7 @@ def merge_shards(run_dirs: list[Path], out: Path, target_rows: int = RUN_SHARD_R
     `target_rows`), each written from the pieces' rows once it closes (each piece deleted once its shards are).
     Byte-identical to `merge_shards_serial`."""
     import tempfile
-    from multiprocessing import get_context
+    from disk_tree.spawned import spawn_pool
 
     jobs = jobs or default_jobs()
     rg_rows, piece_rg = SX_RG, PIECE_RG
@@ -438,7 +450,7 @@ def merge_shards(run_dirs: list[Path], out: Path, target_rows: int = RUN_SHARD_R
     inputs = _input_groups(run_dirs)
     out.mkdir(parents=True, exist_ok=True)
     (out / "sidecar").mkdir(parents=True, exist_ok=True)
-    pool = _Inline() if jobs == 1 else ProcessPoolExecutor(jobs, mp_context=get_context("spawn"), initializer=_worker_init)
+    pool = _Inline() if jobs == 1 else spawn_pool(jobs, _worker_init)
     with pool as ex:
         if plan is not None:
             keys: list[Key] = [(x["lo"], "") for x in plan["shards"]]
@@ -451,9 +463,10 @@ def merge_shards(run_dirs: list[Path], out: Path, target_rows: int = RUN_SHARD_R
             futs: dict = {}
             for _, k, sel, lo, hi in sorted(tasks, key=lambda t: (-t[0], t[1])):  # the biggest first: the shortest tail
                 futs[k] = ex.submit(_shard_task, sel, lo, hi, str(out), plan["shards"][k]["i"], rg_rows)
-            shards = [{"i": x["i"], "lo": x["lo"], "rows": r, "prefixes": p}
-                      for x, (r, p) in zip(plan["shards"], (futs[k].result() for k in range(len(keys))))]
+            res = [futs[k].result() for k in range(len(keys))]
+            shards = [{"i": x["i"], "lo": x["lo"], "rows": r, "prefixes": p} for x, (r, p, _) in zip(plan["shards"], res)]
             err(f"merge_shards: {len(shards)} planned shards, {sum(sh['rows'] for sh in shards):,} rows, {jobs} jobs in {monotonic() - t0:.1f}s")
+            err(f"merge_shards: {describe([st for *_, st in res])}")
             return _finish_shards(out, shards, target_rows, plan)
         est = sum(sum(rows) for files in inputs for *_, rows in files)
         n = ranges or max(1, min(RANGES_PER_JOB * jobs, est // MIN_RANGE_ROWS))
@@ -471,6 +484,7 @@ def merge_shards(run_dirs: list[Path], out: Path, target_rows: int = RUN_SHARD_R
             active: set[Future] = set()
             refs: dict[int, int] = {}
             shards: list[dict] = []
+            stats: list[MergeStats] = []
 
             def fill() -> None:
                 while queue and len(active) < jobs:
@@ -501,7 +515,9 @@ def merge_shards(run_dirs: list[Path], out: Path, target_rows: int = RUN_SHARD_R
                 active.difference_update(done)
                 while nxt < len(los) and nxt in pieces and pieces[nxt].done():
                     off = 0
-                    for p3, rows in pieces.pop(nxt).result():
+                    counts, st = pieces.pop(nxt).result()
+                    stats.append(st)
+                    for p3, rows in counts:
                         if p3 != last:
                             if not shards or shards[-1]["rows"] >= target_rows:
                                 if shards:
@@ -522,6 +538,7 @@ def merge_shards(run_dirs: list[Path], out: Path, target_rows: int = RUN_SHARD_R
                         t1 = monotonic()
                         err(f"merge_shards: {len(los)} ranges merged into pieces, {sum(sh['rows'] for sh in shards):,} rows, "
                             f"{jobs} jobs in {t1 - t0:.1f}s")
+                        err(f"merge_shards: {describe(stats)}")
                         if shards:
                             shards[-1]["cut"] = True
                             cut(shards[-1])
@@ -565,11 +582,13 @@ def merge_catalogs(tiers: list[Path], out: Path, membership: dict | None = None,
     the newest tier's row winning (headers; cells are never duplicated across tiers): the base plus every run is
     the whole catalog, equal to a rebuild; runs alone, a merged run's catalog. `membership` (a merged run's: the
     newest input's): also `out/meta.json`, which the readers require of every tier."""
-    from pyrmts.runs import merge_parquets
+    from pyrmts.runs import MergeStats, merge_parquets
 
     out.mkdir(parents=True, exist_ok=True)
-    stream = merge_parquets([t / "cells.parquet" for t in tiers], ["q", "bucket", "vf"], reduce="newest")
+    st = MergeStats()
+    stream = merge_parquets([t / "cells.parquet" for t in tiers], ["q", "bucket", "vf"], reduce="newest", stats=st)
     rows, index = sc.write_cells(stream, out / "cells.parquet")
+    err(f"merge_catalogs: {describe([st])}")
     pq.write_table(index, out / "index.parquet", compression=CODEC)
     doc = {"cells_rows": rows, "row_groups": index.num_rows, "bytes": (out / "cells.parquet").stat().st_size}
     if membership is not None:
@@ -613,19 +632,22 @@ def carried_inputs(con, state_root: Path, gen_dir: Path, runs: list[dict]) -> tu
 
 def catalog_delta(con, tiers: list[Path], base: sc.BaseShards, deltas: list[list[str]], V: int, out: Path, tmp: Path,
                   rule: HexRule | None = None, *, state: Path | None = None, history: list[sc.RunTier] | None = None,
-                  state_out: Path | None = None, scan: str | None = None) -> dict:
+                  state_out: Path | None = None, scan: str | None = None, steps: sc.Steps | None = None) -> dict:
     """A run's catalog: `static_catalog.append` from the merged `tiers` (the base and every live run) and every
     scan's `cdelta` since the base (`deltas`, oldest first, the last = this run's scan), minus what the tiers
     hold: the new cells and the new or changed headers. `state` + `history` (the previous scan's trusted `xcount`,
     the live runs' shards) carry the earlier deltas' counts instead of expanding them; `state_out` gets this scan's
-    (specs/append-open-state.md). The cells are the same either way."""
+    (specs/append-open-state.md). The cells are the same either way. `steps` times each sub-step (`sc.Steps`)."""
+    step = steps or (lambda name: None)
+    step(f"merge the tiers' catalogs ({len(tiers)})")
     prev, full = tmp / "prev", tmp / "full"
     for d in (prev, full):
         if d.exists():
             shutil.rmtree(d)
     merge_catalogs(tiers, prev)
     doc = sc.append(con, prev=prev, base=base, deltas=deltas, V=V, out=full, rule=rule, state=state, history=history,
-                    state_out=state_out, scan=scan)
+                    state_out=state_out, scan=scan, steps=steps)
+    step("diff against the tiers")
     pf, ff = q(str(prev / "cells.parquet")), q(str(full / "cells.parquet"))
     gone = con.execute(f"SELECT count(*) FILTER (WHERE bucket <> ''), count(*) FROM (SELECT * FROM read_parquet({pf}) EXCEPT SELECT * FROM read_parquet({ff}))").fetchone()
     if gone[0]:
@@ -988,12 +1010,13 @@ def shards_cmd(bucket, date, gen, mount, mem, target_rows, out, threads, tmp) ->
 @option("-M", "--mem", default="100GB", help="DuckDB memory limit")
 @option("-p", "--threads", default=16, type=int, help="DuckDB threads")
 @option("-R", "--refold", is_flag=True, help="Expand every scan's `cdelta` since the base even when the previous scan's `xcount` is trusted")
-@option("-S", "--scratch", default=scratch_bucket, help="Bucket for the carried counts (`state/<D>/catalog/xcount.*`)")
+@option("-S", "--scratch", default=scratch_bucket, help="Bucket for the carried counts (`state/<D>/catalog/{xcount,bexact}.*`)")
 @option("-T", "--tmp", default="/stage/tmp", help="DuckDB spill dir")
 def catalog_cmd(bucket, date, gen, mount, mem, threads, refold, scratch, tmp) -> None:
     """The run's catalog delta → `deltas/<D>/catalog/{cells,index}.parquet`, `meta.json` (last), and its carried counts →
-    `state/<D>/catalog/xcount.{parquet,json}` (scratch, before `meta.json`). The earlier scans' counts come from the previous
-    scan's `xcount` when it is trusted (specs/append-open-state.md), else every scan's `cdelta` since the base is expanded."""
+    `state/<D>/catalog/{xcount,bexact}.{parquet,json}` (scratch, before `meta.json`). The earlier scans' counts come from the
+    previous scan's `xcount` when it is trusted (specs/append-open-state.md), else every scan's `cdelta` since the base is
+    expanded; its `bexact` spares the `members` step re-reading the base for candidates it already counted."""
     prefix = f"{PREFIX}/{gen}"
     run = f"{prefix}/{run_key(date, date)}"
     _, runs = _state(bucket, gen, date)
@@ -1004,16 +1027,20 @@ def catalog_cmd(bucket, date, gen, mount, mem, threads, refold, scratch, tmp) ->
     side = pq.read_table(f"{mount}/{prefix}/sidecar.parquet")
     con = connect(threads, mem, tmp)
     t0 = monotonic()
+    steps = sc.Steps(date)
+    steps("carried inputs")
     state, history = (None, None) if refold else carried_inputs(con, Path(mount).parent / scratch / prefix / "state", Path(mount) / prefix, runs)
     err(f"catalog {date}: xcount {'carried from ' + days[-2] if state is not None else 'refold'} ({len(days)} scans past the base)")
     out = Path(tmp) / "catalog-run"
     xout = Path(tmp) / "catalog-state"
     meta = catalog_delta(con, tiers, sc.BaseShards(f"{mount}/{prefix}", side), deltas, V, out, Path(tmp) / "catalog-work",
-                         gen_rule_at(bucket, gen), state=state, history=history, state_out=xout, scan=date)
-    upload_tree(xout, scratch, f"{prefix}/state/{date}/catalog", last=("xcount.json",))
+                         gen_rule_at(bucket, gen), state=state, history=history, state_out=xout, scan=date, steps=steps)
+    steps("upload")
+    upload_tree(xout, scratch, f"{prefix}/state/{date}/catalog", last=("bexact.json", "xcount.json"))
     shutil.rmtree(xout)
     upload_tree(out, bucket, f"{run}/catalog", last=("meta.json",))
     shutil.rmtree(out)
+    steps(None)
     meta["s"] = round(monotonic() - t0, 1)
     print(json.dumps(meta, indent=1))
 

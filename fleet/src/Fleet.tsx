@@ -6,7 +6,8 @@ import { runWords } from '../functions/_lib/words'
 import { useWhoami } from './App'
 import { Charts } from './charts'
 import { useNewBuild } from './newBuild'
-import { age, bytes, DAY, Delta, Faces, hours, MARK, RunInfo, runHref, Trigger, usd, when } from './runs'
+import { Quotas } from './quotas'
+import { Accepted, age, bytes, DAY, Delta, Faces, hours, MARK, RunInfo, runHref, Trigger, usd, when } from './runs'
 import { Tip } from './Tip'
 
 class Unauthenticated extends Error {}
@@ -59,7 +60,7 @@ function Newest({ d, fresh, now }: { d: FleetDeployment; fresh: Freshness; now: 
       <div className="what">
         {r.trigger && <Tip content={<RunInfo d={d} r={r} />}><span tabIndex={0}><Trigger r={r} /></span></Tip>}
         <a href={runHref(d, r)}>{r.scan}</a>{' '}
-        <span className={`words o-${o}`}>{runWords(r)}</span>
+        <Tip content={<RunInfo d={d} r={r} />}><span tabIndex={0} className={`words o-${o}`}>{runWords(r)}</span></Tip>
       </div>
       <div className="muted">
         {o === 'running' ? `started ${ago ?? '—'}` : [ago, r.secs !== null && hours(r.secs), r.cost_usd !== null && usd(r.cost_usd)].filter(Boolean).join(' · ')}
@@ -76,7 +77,8 @@ function Newest({ d, fresh, now }: { d: FleetDeployment; fresh: Freshness; now: 
 /** Each freshness state's class (its colour; the words say it too). */
 const FRESH_CLASS: Record<Freshness['state'], string> = { normal: 'o-ok', late: 'o-issues', stale: 'o-failed', unknown: 'muted' }
 
-/** How old the newest finished scan is, whether that's normal for this deployment, and an overdue cron. */
+/** How old the newest finished scan is, whether that's normal for this deployment, and an overdue cron (muted when its
+ *  pause is accepted, with why on hover). */
 function Fresh({ d, fresh, cron, now, days }: { d: FleetDeployment; fresh: Freshness; cron: Cron | null; now: number; days: number }) {
   const overdue = cronWords(cron, now)
   return (
@@ -88,13 +90,16 @@ function Fresh({ d, fresh, cron, now, days }: { d: FleetDeployment; fresh: Fresh
         {cron
           ? <div>last scheduled run {when(cron.last)} UTC{cron.gap !== null ? `, usually every ${age(cron.gap)}` : ''}</div>
           : <div className="muted">no scheduled run on record</div>}
+        {cron?.known && <Accepted rows={[cron.known]} />}
       </div>}>
         <span tabIndex={0}>
           <b className={FRESH_CLASS[fresh.state]}>{freshWords(fresh, days) ?? (d.errors.runs ? 'unknown' : '—')}</b>
           {fresh.usual !== null && <span className="muted usual">{usualWords(fresh.usual)}</span>}
         </span>
       </Tip>
-      {overdue && <div className="o-issues">{overdue}</div>}
+      {overdue && (cron?.known
+        ? <Tip content={<div className="run-info wrap"><Accepted rows={[cron.known]} /></div>}><div tabIndex={0} className="o-known">{overdue}</div></Tip>
+        : <div className="o-issues">{overdue}</div>)}
     </>
   )
 }
@@ -181,7 +186,7 @@ function Runs({ d, now, days }: { d: FleetDeployment; now: number; days: number 
       </summary>
       <dl>
         <dt>newest finished scan</dt><dd>{fresh.scan ?? '—'} <span className={FRESH_CLASS[fresh.state]}>{freshWords(fresh, days)}</span> <span className="muted">{usualWords(fresh.usual)}</span></dd>
-        <dt>last scheduled run</dt><dd>{cron ? <>{when(cron.last)} UTC <span className="muted">{cron.gap !== null ? `usually every ${age(cron.gap)}` : ''}</span> {cron.overdue && <span className="o-issues">overdue</span>}</> : '—'}</dd>
+        <dt>last scheduled run</dt><dd>{cron ? <>{when(cron.last)} UTC <span className="muted">{cron.gap !== null ? `usually every ${age(cron.gap)}` : ''}</span> {cron.overdue && (cron.known ? <span className="o-known">paused (known)</span> : <span className="o-issues">overdue</span>)}</> : '—'}</dd>
         <dt>coverage gaps</dt><dd>{d.health ? d.health.gaps : '—'}</dd>
         <dt>/meta size</dt><dd>{bytes(d.meta?.now)} <span className="muted">1d</span> <Delta now={d.meta?.now} then={d.meta?.d1} /> <span className="muted">7d</span> <Delta now={d.meta?.now} then={d.meta?.d7} /></dd>
       </dl>
@@ -220,7 +225,7 @@ function Wall({ signIn }: { signIn: boolean }) {
   return (
     <main>
       <h1>Fleet</h1>
-      <p>Each deployment’s newest scans and its <code>/meta</code> store’s size, for staff.</p>
+      <p>Each deployment’s newest scans, its storage quotas and its <code>/meta</code> store’s size, for staff.</p>
       {signIn ? <p><a className="button" href="/auth/oa?next=%2Ffleet">Sign in with OA</a></p> : <p className="error">Sign-in isn’t configured here.</p>}
     </main>
   )
@@ -252,6 +257,7 @@ export function Fleet() {
           {newBuild && <button type="button" className="link card-link" onClick={() => location.reload()}>new version of this page: reload</button>}
         </h1>
         <div className="scroll"><Summary doc={doc} /></div>
+        <Quotas doc={doc} />
         <Charts doc={doc} />
         <h2 className="runs-head">Runs</h2>
         {doc.deployments.map(d => <Runs key={d.name} d={d} now={doc.now} days={doc.days} />)}

@@ -1,10 +1,11 @@
 import { Tooltip } from './Tooltip'
 import { SectionAnchor } from './SectionAnchor'
 import { Explain } from './Help'
-import { TimeSeries, XOverview } from '@disk-tree/react'
+import { ExplainTip, Toggle } from './Toggle'
+import { TimeSeries, TS_PAD, XOverview } from '@disk-tree/react'
 import type { Annotation, Series as TsSeries } from '@disk-tree/react'
 import { slotColor } from './colors'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query'
 import { type ReactNode, useMemo, useRef, useState } from 'react'
 import { boolParam, useUrlState } from 'use-prms'
 import { shortName } from './UserChip'
@@ -12,7 +13,7 @@ import { useStore, useStoreFetch } from './store'
 import { useUnits } from './units'
 import { fmtBytesStep } from './types'
 import { bandCallouts, fillSeriesWindows, pickAnnotations, relativeSeries, seriesGaps, stackSeries, unitTicks, youngestGenesis } from './series'
-import { DAY, fmtScan, scanInstant, type ScanLabel, type ScanTimes } from './scan'
+import { DAY, fmtScan, latestScan, scanInstant, type ScanLabel, type ScanTimes } from './scan'
 import type { Band } from './series'
 import { stringParam } from 'use-prms'
 import { perf, usePerfCommit } from './perf'
@@ -20,6 +21,7 @@ import { SERIES_MAX_PATHS } from '../functions/_lib/seriesLimits'
 import { ApiError, apiError } from './filterCaps'
 import { LoadFailure } from './LoadFailure'
 import { SeriesEmpty } from './SeriesEmpty'
+import { Busy } from './Busy'
 import { SeriesMissingNote } from './UnionNotes'
 import { defaultNoteAt, noteMarkers, notesHere, type ChartAnnotation, type NoteMarker } from './chartNotes'
 import { NoteForm, NoteTip, useChartNotes, useNoteWrite } from './NoteWidgets'
@@ -27,7 +29,8 @@ import { manualScans } from './scanRunsModel'
 import { fmtCount } from './usageModel'
 import { useScanRuns } from './scanRunsUi'
 import { useActions } from 'use-kbd'
-import { brushDomain, fitToWindow, fmtXr, inXDomain, parseXr, resolveXDomain, spanDomain, type XDomain } from './xDomain'
+import { autoScans, brushDomain, fitToWindow, fmtXr, inXDomain, parseXr, resolveXDomain, spanDomain, type XDomain } from './xDomain'
+import { useWidth } from './useWidth'
 import { XRangeControls } from './XRangeControls'
 
 // Stored bytes over the historical scans, scoped exactly like the map: the
@@ -53,7 +56,8 @@ type Layout = 'stacked' | 'lines'
 type Values = 'abs' | 'delta' | 'pct'
 
 // The displayed x-range (`?xr=`, `xDomain.ts`): `1w` / `1m` (the last N days before the latest scan), a brushed
-// span of two scans (`<from>..<to>`), or every scan (the default). Separate from the diff window, which it only
+// span of two scans (`<from>..<to>`), every scan (`all`), or by default the newest scans the chart's width holds
+// (reaching back to keep the diff window in view). Separate from the diff window, which it only
 // frames: zooming never moves the window, and the chart keeps the context around it.
 // Scans a hand submit started (`manualScans`), drawn apart from the schedule's (`?mm`): a tick under the x-axis
 // (default), hollow dots (`h`), or not at all (`0`). The tooltip names them in every style, and the legend the mark.
@@ -66,14 +70,8 @@ const MANUAL_MARKS: [ManualMark, string][] = [
 
 function ManualMarkToggle({ v, set }: { v: ManualMark; set: (m: ManualMark) => void }) {
   return (
-    <span className="gran" role="radiogroup" aria-label="Manual scans">
-      <span className="lbl">manual scans</span>
-      {MANUAL_MARKS.map(([m, text]) => (
-        <Explain key={m} text={text}>
-          <button role="radio" aria-checked={v === m} className={v === m ? 'on' : ''} onClick={() => set(m)}>{m}</button>
-        </Explain>
-      ))}
-    </span>
+    <Toggle className="gran" look="pills" legend="manual scans" aria-label="Manual scans" Tip={ExplainTip}
+      options={MANUAL_MARKS.map(([m, text]) => ({ value: m, label: m, tip: text }))} value={v} onChange={set} />
   )
 }
 
@@ -82,14 +80,10 @@ function ManualMarkToggle({ v, set }: { v: ManualMark; set: (m: ManualMark) => v
 // root's own movement).
 function LayoutToggle({ v, set }: { v: Layout; set: (l: Layout) => void }) {
   return (
-    <span className="gran" role="radiogroup" aria-label="Roots layout">
-      <span className="lbl">roots</span>
-      {(['stacked', 'lines'] as Layout[]).map(l => (
-        <Explain key={l} text={l === 'stacked' ? 'One band per bucket, stacked to the total; a bucket’s band starts at the first scan that covered it' : 'One line per bucket (the total is in the tooltip — drawn, it would dwarf them)'}>
-          <button role="radio" aria-checked={v === l} className={v === l ? 'on' : ''} onClick={() => set(l)}>{l}</button>
-        </Explain>
-      ))}
-    </span>
+    <Toggle<Layout> className="gran" look="pills" legend="roots" aria-label="Roots layout" Tip={ExplainTip} value={v} onChange={set} options={[
+      { value: 'stacked', label: 'stacked', tip: 'One band per bucket, stacked to the total; a bucket’s band starts at the first scan that covered it' },
+      { value: 'lines', label: 'lines', tip: 'One line per bucket (the total is in the tooltip — drawn, it would dwarf them)' },
+    ]} />
   )
 }
 
@@ -99,14 +93,10 @@ function LayoutToggle({ v, set }: { v: Layout; set: (l: Layout) => void }) {
 // stack's top edge (the total's own movement), clipping the bands below.
 function YFromToggle({ v, set, stacked }: { v: YFrom; set: (y: YFrom) => void; stacked: boolean }) {
   return (
-    <span className="gran" role="radiogroup" aria-label="Y-axis range">
-      <span className="lbl">y-axis</span>
-      {(['zero', 'data'] as YFrom[]).map(y => (
-        <Explain key={y} text={y === 'data' ? (stacked ? 'Zoom the y-range to the top of the stack — the total’s own movement, and which band it came from' : 'Fit the y-range to the data (a small movement in a large total stays visible)') : 'Start the y-axis at zero (honest proportions)'}>
-          <button role="radio" aria-checked={v === y} className={v === y ? 'on' : ''} onClick={() => set(y)}>{y === 'data' ? 'fit' : 'from 0'}</button>
-        </Explain>
-      ))}
-    </span>
+    <Toggle<YFrom> className="gran" look="pills" legend="y-axis" aria-label="Y-axis range" Tip={ExplainTip} value={v} onChange={set} options={[
+      { value: 'zero', label: 'from 0', tip: 'Start the y-axis at zero (honest proportions)' },
+      { value: 'data', label: 'fit', tip: stacked ? 'Zoom the y-range to the top of the stack — the total’s own movement, and which band it came from' : 'Fit the y-range to the data (a small movement in a large total stays visible)' },
+    ]} />
   )
 }
 
@@ -121,14 +111,8 @@ function ValuesToggle({ v, set }: { v: Values; set: (m: Values) => void }) {
     ['pct', '%', 'Growth since each trace’s first shown scan, as a percentage of its size then'],
   ]
   return (
-    <span className="gran" role="radiogroup" aria-label="Y-axis values">
-      <span className="lbl">values</span>
-      {opts.map(([m, label, text]) => (
-        <Explain key={m} text={text}>
-          <button role="radio" aria-checked={v === m} className={v === m ? 'on' : ''} onClick={() => set(m)}>{label}</button>
-        </Explain>
-      ))}
-    </span>
+    <Toggle className="gran" look="pills" legend="values" aria-label="Y-axis values" Tip={ExplainTip}
+      options={opts.map(([m, label, text]) => ({ value: m, label, tip: text }))} value={v} onChange={set} />
   )
 }
 
@@ -141,13 +125,8 @@ function MetricToggle({ v, set }: { v: Metric; set: (m: Metric) => void }) {
     ['objects', 'objects', 'Objects per scan: what listing and indexing time grow with'],
   ]
   return (
-    <span className="gran" role="radiogroup" aria-label="What the chart counts">
-      {opts.map(([m, label, text]) => (
-        <Explain key={m} text={text}>
-          <button role="radio" aria-checked={v === m} className={v === m ? 'on' : ''} onClick={() => set(m)}>{label}</button>
-        </Explain>
-      ))}
-    </span>
+    <Toggle className="gran" look="pills" aria-label="What the chart counts" Tip={ExplainTip}
+      options={opts.map(([m, label, text]) => ({ value: m, label, tip: text }))} value={v} onChange={set} />
   )
 }
 /** A count on an axis whose ticks are `step` apart: `fmtCount`'s K / M / G, with the decimals that tell the ticks apart. */
@@ -187,7 +166,7 @@ const fmtPct = (y: number) => {
   return a === 0 ? '0%' : signed(y, `${a >= 10 ? a.toFixed(0) : a.toFixed(1)}%`)
 }
 
-export function SizeOverTime({ scans, times, fmt = fmtScan, prefix, user, pool, ledgerRev, scopeReady = true, onPickDate, onBrush, window: win, admin = false, scopeLabel = 'all buckets', refused, paths, pathsTotal, queryOnly, filterLabel, filterQs }: {
+export function SizeOverTime({ scans, times, fmt = fmtScan, prefix, user, pool, group, ledgerRev, scopeReady = true, onPickDate, onBrush, window: win, admin = false, scopeLabel = 'all buckets', refused, paths, pathsTotal, queryOnly, filterLabel, filterQs }: {
   /** The store's root scope word for the unscoped subtitle (`all buckets`, `the whole bucket`). */
   scopeLabel?: string
   /** The page view's filter refusal (`term-too-common`, …): no match roots to sum, so the series is never asked
@@ -222,6 +201,8 @@ export function SizeOverTime({ scans, times, fmt = fmtScan, prefix, user, pool, 
   /** The owner axis's pool — `unowned` = bytes no person owns, `owned`
    * = bytes some person owns — under `prefix`, per scan. `user` wins. */
   pool?: 'unowned' | 'owned' | null
+  /** The page's bucket group (`?g=`): at the root, the series is its members' (specs/bucket-groups.md). */
+  group?: string
   /** Click a point → view the page as of that scan (pins `?d=`). */
   onPickDate?: (date: string) => void
   /** Drag across the chart → make [from, to] the page's diff window. */
@@ -277,7 +258,7 @@ export function SizeOverTime({ scans, times, fmt = fmtScan, prefix, user, pool, 
   // answers it from the static name index, or refuses (400) and the chart says why.
   const nPaths = pathsTotal ?? paths?.length ?? 0
   const overMax = nPaths > SERIES_MAX_PATHS
-  const scope = (user ? `&lens=user:${encodeURIComponent(user)}` : pool ? `&o=${pool}` : '') + (paths?.length && !overMax && !queryOnly ? `&paths=${encodeURIComponent(paths.join(','))}` : '') + (filterLabel && filterQs ? filterQs : '') + (split ? '&split=roots' : '')
+  const scope = (user ? `&lens=user:${encodeURIComponent(user)}` : pool ? `&o=${pool}` : '') + (paths?.length && !overMax && !queryOnly ? `&paths=${encodeURIComponent(paths.join(','))}` : '') + (filterLabel && filterQs ? filterQs : '') + (split ? '&split=roots' : '') + (group && !prefix ? `&g=${encodeURIComponent(group)}` : '')
   // The subtree's store: its key in the query key (two mounted stores may
   // share a prefix spelling), its `store=` on the request.
   const store = useStore()
@@ -291,6 +272,9 @@ export function SizeOverTime({ scans, times, fmt = fmtScan, prefix, user, pool, 
     // what the page asked for.
     enabled: scopeReady && scans.length > 1 && !(filterLabel && !paths?.length && !((queryOnly || overMax) && filterQs)) && !(overMax && !filterQs),
     staleTime: 5 * 60_000,
+    // A drill keeps the last path's chart on screen, dimmed under a spinner, until this one's lands: the page doesn't
+    // collapse and reflow under the reader
+    placeholderData: keepPreviousData,
     queryFn: async () => {
       const pf = perf.start('series', `${prefix || '/'}${scope}|n${scans.length}`)
       const r = await pf.track(sfetch(`/api/series?path=${encodeURIComponent(prefix)}${scope}`, { credentials: 'include' }))
@@ -315,9 +299,14 @@ export function SizeOverTime({ scans, times, fmt = fmtScan, prefix, user, pool, 
   // null = all). The cut applies to every trace, so the stack, the total, the y-fit, the callouts and the notes
   // all follow the visible window.
   const fullTotal = useMemo(() => (seriesQ.data?.points ?? []).map(p => ({ x: xOfScan(p.date, times), y: val(p) })).sort((a, b) => a.x - b.x), [seriesQ.data, times, metric])
-  const xRange = useMemo(() => resolveXDomain(xDomain, fullTotal.map(p => p.x), id => xOfScan(id, times)), [xDomain, fullTotal, times])
   // The diff window in x (shaded on the chart and the strip; callouts mark its ends).
   const winX = useMemo(() => (win ? [xOfScan(win[0], times), xOfScan(win[1], times)] as [number, number] : undefined), [win, times])
+  const [sectionRef, sectionW] = useWidth<HTMLElement>()
+  const autoN = autoScans(sectionW - TS_PAD.left - TS_PAD.right)
+  const xRange = useMemo(
+    () => resolveXDomain(xDomain, fullTotal.map(p => p.x), id => xOfScan(id, times), { n: autoN, win: winX }),
+    [xDomain, fullTotal, times, autoN, winX],
+  )
   const toPts = (points: { date: string; bytes: number; objects: number }[]): Pt[] => points.map(p => ({ x: xOfScan(p.date, times), y: val(p) })).filter(p => inXDomain(xRange, p.x)).sort((a, b) => a.x - b.x)
   const total = useMemo(() => toPts(seriesQ.data?.points ?? []), [seriesQ.data, xRange, times, metric])
   // Scans the answer doesn't cover (a filter's static index): gaps in the line, with a muted note — never zeros.
@@ -331,14 +320,25 @@ export function SizeOverTime({ scans, times, fmt = fmtScan, prefix, user, pool, 
     const m = new Map((seriesQ.data?.points ?? []).map(p => [xOfScan(p.date, times), p.date]))
     return (x: number) => m.get(x) ?? dateOfX(x)
   }, [seriesQ.data, times])
+  // The points the page can show (`?d=` resolves to them among `scans`, as a pick or a brush does): the root series
+  // also charts scans from their `meta.json` total alone (one not indexed yet, or from before the index), which a
+  // click or a dragged edge passes over (`pickXs`) rather than naming a scan the page can't open.
+  const { pickXs, newestPick } = useMemo(() => {
+    const pts = seriesQ.data?.points ?? []
+    const xs = pts.filter(p => latestScan(p.date, scans, times)).map(p => xOfScan(p.date, times))
+    return { pickXs: xs.length === pts.length ? undefined : xs, newestPick: Math.max(-Infinity, ...xs) }
+  }, [seriesQ.data, scans, times])
+  const pickSet = useMemo(() => (pickXs ? new Set(pickXs) : null), [pickXs])
+  const unpicked = (x: number) => (!pickSet || pickSet.has(x) ? '' : x > newestPick ? ' · not indexed yet' : ' · total only')
   const runsQ = useScanRuns(store)
   const manual = useMemo(() => manualScans(runsQ.data?.runs ?? []), [runsQ.data])
   const manualXs = useMemo(
     () => (seriesQ.data?.points ?? []).filter(p => manual.has(p.date)).map(p => xOfScan(p.date, times)),
     [seriesQ.data, manual, times],
   )
-  // the legend names the mark while one is drawn in view
+  // the legend names the mark while one is drawn in view; hovering or focusing it picks the manual scans out
   const manualLegend = manualMark !== 'off' && manualXs.some(x => inXDomain(xRange, x))
+  const [manualLit, setManualLit] = useState(false)
   // The roots' traces (split mode), keyed by bucket, in the map's colours: slot by size at the latest scan (largest =
   // slot 0; a root that scan doesn't hold ranks last), each slot's `slotColor`, as the map colours the root's children.
   const roots = useMemo(() => {
@@ -473,7 +473,7 @@ export function SizeOverTime({ scans, times, fmt = fmtScan, prefix, user, pool, 
   const firstX = total[0]?.x
   if (scans.length < 2) return null
   return (
-    <section id="over-time">
+    <section id="over-time" ref={sectionRef}>
       <h2>
         <SectionAnchor id="over-time">Size over time</SectionAnchor>
         <Tooltip content={<>
@@ -491,11 +491,11 @@ export function SizeOverTime({ scans, times, fmt = fmtScan, prefix, user, pool, 
                     ? <>{metric === 'objects' ? 'Objects' : 'Stored bytes'} per scan, one {stacked ? 'band' : 'line'} per bucket{genesis != null && <> — the total is dashed before every bucket was in the scan</>}.</>
                     : <>Total {metric === 'objects' ? 'objects' : 'stored bytes'} per scan ({scopeLabel}).</>}
           {relative && <> Shown as {values === 'pct' ? 'growth' : `${noun} gained`} since each trace’s first shown scan.</>}
-          {' '}Each point is that scan’s own index row — exact, at any depth. Click a point to view that scan; drag to set the diff window. Drag across the strip under the chart to zoom (double-click it for every scan).
+          {' '}Each point is that scan’s own index row — exact, at any depth. Click a point to view that scan; drag to set the diff window. It opens on the newest scans that fit its width (with the diff window in view); drag across the strip under the chart to zoom, or double-click it (or press “all”) for every scan.
         </>}>
           <span className="info" aria-label="about this chart" tabIndex={0}>ⓘ</span>
         </Tooltip>
-        <XRangeControls domain={xDomain} set={setXDomain} fit={fitTarget ? {
+        <XRangeControls domain={xDomain} set={setXDomain} shown={{ n: total.length, of: fullTotal.length, unit: 'scans' }} fit={fitTarget ? {
           onClick: fitWin, label: 'zoom to the diff window',
           description: 'Zoom to the diff window (with a scan of context each side); the strip under the chart shows where it sits',
         } : undefined} />
@@ -568,7 +568,7 @@ export function SizeOverTime({ scans, times, fmt = fmtScan, prefix, user, pool, 
               : <>nothing{prefix ? <> under <code>{prefix}</code></> : ''} in any scan</>}
         </p>
       ) : series.length > 0 ? (
-        <div onPointerDownCapture={e => { altRef.current = e.altKey }}>
+        <div className={seriesQ.isPlaceholderData ? 'busy-host stale' : 'busy-host'} onPointerDownCapture={e => { altRef.current = e.altKey }}>
         <TimeSeries<Pt>
           series={series}
           getX={p => p.x}
@@ -576,9 +576,11 @@ export function SizeOverTime({ scans, times, fmt = fmtScan, prefix, user, pool, 
           getY0={stacked ? p => p.y0 ?? 0 : undefined}
           formatY={fmtY}
           formatX={total.length > 1 && total[total.length - 1].x - total[0].x < 2 * DAY ? fmtXTime : fmtX}
-          formatTipX={x => fmt(idOfX(x)) + (manual.has(idOfX(x)) ? ' · manual' : '')}
+          formatTipX={x => fmt(idOfX(x)) + (manual.has(idOfX(x)) ? ' · manual' : '') + unpicked(x)}
+          pickXs={pickXs}
           hollowXs={manualMark === 'hollow' ? manualXs : undefined}
           tickXs={manualMark === 'tick' ? manualXs : undefined}
+          highlightXs={manualLegend && manualLit ? manualXs : undefined}
           yTickValues={yTickValues}
           yFrom={relative ? 'zero' : yFrom}
           yLabel={values === 'pct' ? 'growth' : relative ? `${noun} since start` : metric === 'objects' ? 'objects' : 'stored bytes'}
@@ -603,9 +605,12 @@ export function SizeOverTime({ scans, times, fmt = fmtScan, prefix, user, pool, 
             />
           </Explain>
         )}
+        {seriesQ.isPlaceholderData && <Busy label="loading series…" />}
         </div>
       ) : (
-        <SeriesEmpty err={refused ?? (seriesQ.isError ? seriesQ.error : undefined)} loading={seriesQ.isLoading} onRetry={() => void seriesQ.refetch()} />
+        // Loading too while the last path's series stands in for this one's (`keepPreviousData`): a drill from a path
+        // with one scan would otherwise say this path has fewer than two until its own series lands
+        <SeriesEmpty err={refused ?? (seriesQ.isError ? seriesQ.error : undefined)} loading={seriesQ.isLoading || seriesQ.isPlaceholderData} onRetry={() => void seriesQ.refetch()} />
       )}
       {gaps.note && !tooMany && <p className="gap-note">{gaps.note}</p>}
       {/* A union's points before some member's first scan: partial totals, named — never a zero for it. */}
@@ -620,8 +625,15 @@ export function SizeOverTime({ scans, times, fmt = fmtScan, prefix, user, pool, 
             </span>
           ))}
           {manualLegend && (
-            <Explain text="Started by hand, not by the schedule (⚙ changes the mark)">
-              <span className="li manual">
+            <Explain text="Started by hand, not by the schedule: hover to pick them out on the chart (⚙ changes the mark)">
+              <span
+                className={`li manual${manualLit ? ' lit' : ''}`}
+                tabIndex={0}
+                onMouseEnter={() => setManualLit(true)}
+                onMouseLeave={() => setManualLit(false)}
+                onFocus={() => setManualLit(true)}
+                onBlur={() => setManualLit(false)}
+              >
                 <svg width="10" height="10" aria-hidden="true">
                   {manualMark === 'tick'
                     ? <path d="M5,2l4,7h-8z" fill="var(--dt-ts-tick, rgba(139,148,158,0.9))" />

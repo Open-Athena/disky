@@ -4,17 +4,15 @@
  * outcome (overlaps, long runs and gaps show); `costSvg`, each deployment's scan cost this month, cumulative, against
  * last month's. The card's frame, fonts and palette (`card.ts`), `CARD_W` wide; pure and DOM-free.
  */
-import { interWidth } from '@disk-tree/pages-kit/og/text'
+import { OUTCOME_COLOR } from '@disk-tree/pages-kit/og/frame'
+import { textWidth } from '@disk-tree/pages-kit/og/text'
 import { CARD_W, DAY, fmtUsd, labelColor, md, PAD, r1, stamp, text, type Theme, THEMES, WINDOW_DAYS } from './card.js'
 import type { FleetDeployment, FleetDoc, FleetRun } from './fleetTypes.js'
 import { type Outcome, runOutcome } from './runOutcome.js'
 
-/** Each outcome's colour, per theme: the page's `--ok` / `--warn` / `--bad` / `--accent`, and a grey for a cancel. */
-export const OUTCOME_COLOR: Record<Theme, Record<Outcome, string>> = {
-  dark: { ok: '#4ade80', issues: '#e3b341', failed: '#f26b6b', running: '#6ea2f5', cancelled: '#8b8a80' },
-  light: { ok: '#1f8a4c', issues: '#a86200', failed: '#c62828', running: '#2f6fd6', cancelled: '#8b8a80' },
-}
-const OUTCOME_LABEL: [Outcome, string][] = [['ok', 'ok'], ['issues', 'open issue'], ['failed', 'failed'], ['running', 'running'], ['cancelled', 'cancelled']]
+/** Each outcome's colour, per theme (`@disk-tree/pages-kit/og/frame`, shared with the deployment status card). */
+export { OUTCOME_COLOR }
+const OUTCOME_LABEL: [Outcome, string][] = [['ok', 'ok'], ['known', 'known issue'], ['issues', 'open issue'], ['failed', 'failed'], ['running', 'running'], ['cancelled', 'cancelled']]
 
 const frame = (theme: Theme, h: number, body: string[]): string => {
   const P = THEMES[theme]
@@ -35,7 +33,8 @@ const header = (theme: Theme, title: string, now: number): string[] => {
 const runEnd = (r: FleetRun, now: number): number => (runOutcome(r) === 'running' ? now : r.started! + (r.secs ?? 0))
 
 /** Each deployment's runs in the card's week (`WINDOW_DAYS`) as bars from start to end, one row per deployment, a run
- *  that overlaps an earlier one on a lane of its own; coloured by outcome (`runOutcome`: a cancel is grey, never red). */
+ *  that overlaps an earlier one on a lane of its own; coloured by outcome (`runOutcome`: a cancel is grey, never red; a
+ *  run with only known issues a muted green, never the issues colour). */
 export function timelineSvg(doc: FleetDoc, theme: Theme): string {
   const P = THEMES[theme]
   const C = OUTCOME_COLOR[theme]
@@ -53,7 +52,7 @@ export function timelineSvg(doc: FleetDoc, theme: Theme): string {
   for (const [o, label] of OUTCOME_LABEL) {
     out.push(`<rect x="${r1(kx)}" y="${r1(PAD + 29)}" width="12" height="${BAR}" rx="2" fill="${C[o]}"/>`)
     out.push(text(kx + 16, PAD + 37, label, 11, { fill: P.ink3 }))
-    kx += 16 + interWidth(label, 11) + 14
+    kx += 16 + textWidth(label, 11) + 14
   }
   const top = PAD + 50
   const rows: { d: FleetDeployment; lanes: { r: FleetRun; x0: number; x1: number; lane: number }[]; n: number }[] = []
@@ -127,7 +126,7 @@ export function costSvg(doc: FleetDoc, theme: Theme): string {
   const ky = PAD + 33
   out.push(`<line x1="${PAD}" x2="${PAD + 18}" y1="${ky}" y2="${ky}" stroke="${P.ink2}" stroke-width="2.2"/>`)
   out.push(text(PAD + 23, ky + 4, `${cur} (to date)`, 11, { fill: P.ink3 }))
-  const k2 = PAD + 23 + interWidth(`${cur} (to date)`, 11) + 16
+  const k2 = PAD + 23 + textWidth(`${cur} (to date)`, 11) + 16
   out.push(`<line x1="${k2}" x2="${k2 + 18}" y1="${ky}" y2="${ky}" stroke="${P.ink2}" stroke-width="1.6" stroke-dasharray="4 3"/>`)
   out.push(text(k2 + 23, ky + 4, prev, 11, { fill: P.ink3 }))
   let top = PAD + 50
@@ -138,7 +137,7 @@ export function costSvg(doc: FleetDoc, theme: Theme): string {
     const color = labelColor(d.color, theme)
     out.push(text(PAD, top + 12, d.name, 12.5, { fill: color, weight: 600 }))
     if (!costs.length) {
-      out.push(text(PAD + 8 + interWidth(d.name, 12.5, 600), top + 12, d.errors.runs ? 'runs n/a' : 'no cost recorded', 11, { fill: P.ink3 }))
+      out.push(text(PAD + 8 + textWidth(d.name, 12.5, 600), top + 12, d.errors.runs ? 'runs n/a' : 'no cost recorded', 11, { fill: P.ink3 }))
       top += 22
       continue
     }
@@ -153,7 +152,7 @@ export function costSvg(doc: FleetDoc, theme: Theme): string {
     const prevNote = from === null ? `${prev} n/a`
       : from > 1 ? `${prev} from the ${from}${ordinal(from)} ${fmtUsd(prevTotal)}`
       : `${prev} to the ${today}${ordinal(today)} ${fmtUsd(lastMonth[Math.min(today, lastMonth.length - 1)][1])} · all ${prev} ${fmtUsd(prevTotal)}`
-    out.push(text(PAD + 8 + interWidth(d.name, 12.5, 600), top + 12, `${cur} so far ${fmtUsd(soFar)} · ${prevNote}`, 11, { fill: P.ink3 }))
+    out.push(text(PAD + 8 + textWidth(d.name, 12.5, 600), top + 12, `${cur} so far ${fmtUsd(soFar)} · ${prevNote}`, 11, { fill: P.ink3 }))
     const y0 = top + 20
     out.push(`<rect x="${r1(left)}" y="${r1(y0)}" width="${r1(right - left)}" height="${H}" fill="${P.panel}"/>`)
     for (const k of [0, 7, 14, 21, 28]) out.push(`<line x1="${r1(X(k))}" x2="${r1(X(k))}" y1="${r1(y0)}" y2="${r1(y0 + H)}" stroke="${P.grid}"/>`)

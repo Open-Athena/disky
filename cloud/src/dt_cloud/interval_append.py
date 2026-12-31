@@ -84,6 +84,7 @@ from .append_runner import (  # noqa: F401 — NOT_NEXT, StateIncomplete: as thi
 from .blobstore import Store, gs_bucket, run_store, serves, store_url
 from .image_sha import log_job_stamp
 from .maint_runs import NULL, from_env
+from .merge_stats import describe
 from .interval_churn import CHURN, CHURN_END, FIX, with_churn
 from .static_names import OPEN, U64, err, q, write_sorted
 from .interval_verify import marker_key
@@ -616,11 +617,13 @@ def cut_run(con, root: str, out: Path, *, rg_rows: int = ist.SERVED_RG, sliced: 
     return docs
 
 
-def merge_range(inputs: list[str], name: str, out: Path, sliced: bool = True, generation: ist.Identity = False, churn: bool = False) -> dict:
+def merge_range(inputs: list[str], name: str, out: Path, sliced: bool = True, generation: ist.Identity = False, churn: bool = False,
+                stats: dict[str, list] | None = None) -> dict:
     """One key range of runs (`inputs`: their roots, oldest first) merged per table (`tables(sliced)`, and the attribution
     table over the inputs holding it: none before the table opened, nor a run of uncovered scans): rows of one version
-    are one (`IDENT`), the smallest `vt` (a close record over the row it closes), `op` 1 if any input opened it."""
-    from pyrmts.runs import merge_parquets
+    are one (`IDENT`), the smallest `vt` (a close record over the row it closes), `op` 1 if any input opened it.
+    `stats`: each table's merge's `pyrmts.runs.MergeStats` appended under the table's name."""
+    from pyrmts.runs import MergeStats, merge_parquets
 
     doc = {}
     for t in tables(sliced, True):
@@ -630,9 +633,12 @@ def merge_range(inputs: list[str], name: str, out: Path, sliced: bool = True, ge
         schema = delta_schema(t, generation, churn and t == "pvl")
         # `churn_end`: only a close record has one (`max` skips NULLs), as `vt` takes the close record's.
         ends = {CHURN_END: "max"} if churn and t == "pvl" else {}
-        stream = merge_parquets(files, [*IDENT[t], "op"], identity=IDENT[t], reduce={"vt": "min", "op": "max", **ends})
+        st = MergeStats()
+        stream = merge_parquets(files, [*IDENT[t], "op"], identity=IDENT[t], reduce={"vt": "min", "op": "max", **ends}, stats=st)
         doc[t] = write_sorted(stream, out / t / f"{name}.parquet", schema, ist.RANGE_RG,
                               dictionary=[c for c in ("kind", "us", "usr", "user", "source") if c in schema.names])
+        if stats is not None:
+            stats.setdefault(t, []).append(st)
     return doc
 
 
@@ -832,9 +838,12 @@ def build_merged_run(dirs: list[Path], run: dict, outp: Path, *, gen: str, k: in
     limit planned under it. Returns `{rows, bytes, s}`."""
     shutil.rmtree(outp, ignore_errors=True)
     t0 = monotonic()
+    stats: dict[str, list] = {}
     for i in range(k):
-        merge_range([str(d) for d in dirs], f"r{i:04d}", outp, sliced, generation, churn)
+        merge_range([str(d) for d in dirs], f"r{i:04d}", outp, sliced, generation, churn, stats)
     merge_s = round(monotonic() - t0, 1)
+    for t, sts in stats.items():
+        log(f"merge {run['key']}: {t}: {describe(sts)}")
     t1 = monotonic()
     tree = tm.Budget.measure(sn.mem_bytes(mem))
     docs = cut_run(sn.connect(threads, tm.stage_mem(tree, f"merge {run['key']}"), tmp), str(outp), outp / "served", rg_rows=rg_rows, sliced=sliced,
@@ -1040,6 +1049,9 @@ class Runner(ar.Runner):
         return self.job("merge", scan, 1, "interval_append", ["carry", "-L", level_arg(self.p.policy.carry_level), *self.read_args(), *duckdb_args(self.p.machine)],
                         r2=self.merge_r2(), long=long)
 
+    def alerting(self, spec: dict) -> dict:
+        return with_events(spec, self.p.events_topic, ar.ALERT, None) if self.p.events_topic else spec
+
     def compact_jobs(self, scan: str) -> list[tuple[str, dict]]:
         r2 = self.merge_r2()
         out = [self.job("compact", scan, 1, "interval_append", ["compact", "-C", str(self.p.policy), *(["-K"] if self.compact_now else []), *self.read_args(),
@@ -1048,9 +1060,10 @@ class Runner(ar.Runner):
                                                               *duckdb_args(self.p.machine_for("compact"))], r2=r2)]
         if not r2:
             out.append(self.job("compact-r2", scan, 1, "interval_append", ["compact-r2", *(["-N"] if self.candidate else [])], r2=True, mount=False))
-        if self.p.events_topic and not self.candidate:
-            # the last job publishes the new generation's pointer: its success is the catch-up's cue
-            out = [(n, with_events(s, self.p.events_topic, ar.CATCH_UP if i == len(out) - 1 else ar.ALERT, self.profile_ref))
+        if self.p.events_topic:
+            # the last job publishes the new generation's pointer: its success is the catch-up's cue. A candidate's publishes
+            # no pointer (its promote, by hand, does): each of its jobs only alerts on a failure
+            out = [(n, with_events(s, self.p.events_topic, ar.CATCH_UP if i == len(out) - 1 and not self.candidate else ar.ALERT, self.profile_ref))
                    for i, (n, s) in enumerate(out)]
         return out
 
@@ -1147,9 +1160,14 @@ def with_events(spec: dict, topic: str, event: str, profile: str | None) -> dict
 
 
 def store_runner(cfg: Config, *, dry_run: bool = False, merge: bool = True, merge_wait: float | None = 0) -> Runner:
-    """`Runner` over the profile's store (`blobstore.Store`), Batch, and this module's `prepare` / `prune`."""
+    """`Runner` over the profile's store (`blobstore.Store`), Batch, and this module's `prepare` / `prune`. Its image is
+    resolved to a digest first (`image_pin`): every job this run submits runs one code version."""
     from google.cloud import storage
 
+    from .image_pin import pin_profile
+
+    if not dry_run:
+        cfg = replace(cfg, p=pin_profile(cfg.p, log=err))
     p = cfg.p
     store = Store(store_url(p.bucket))
     client = storage.Client(project=p.project)
@@ -1182,6 +1200,7 @@ def store_runner(cfg: Config, *, dry_run: bool = False, merge: bool = True, merg
         count=lambda prefix, suffix: sum(1 for k in store.keys(prefix) if k.endswith(suffix)),
         read_json=store.read_json,
         list_keys=store.keys,
+        list_sizes=lambda prefix: store.listing(prefix),
         published=published,
         run_job=ar.BatchRunner(p, err),
         prepare=prepare,
@@ -1574,7 +1593,8 @@ def compact_cmd(bucket, gen, ranges_gen, scratch, policy, read_from, grace_s, jo
     then `compaction.json`, `successor.json`, `interval-store/CURRENT.json`), then with `--r2` on R2 (its pointer last);
     predecessors past the grace leave GCS. Holds the compaction lease (the scratch bucket's `interval-store/compacting.lease.json`)
     throughout: appends to the generation wait; exit 4 (`BUSY`) while another compaction holds it. `-N`: a candidate (no
-    lease, no pointer; `promote` points at it). Prints a JSON summary."""
+    pointer; `promote` points at it), its lease marked `candidate`: appends go on, another compaction is still refused.
+    Prints a JSON summary."""
     from . import interval_compact as ic
 
     if (b := gs_bucket(bucket)) is None:
@@ -1582,7 +1602,7 @@ def compact_cmd(bucket, gen, ranges_gen, scratch, policy, read_from, grace_s, jo
     try:
         with tm.watch(mem, f"compact {gen}"):
             doc = ar.run_compaction(Store(f"gs://{b}"), ic.compactor(rg_rows), gen, Path(mount), Path(tmp),
-                                    lease=ar.gcs_compaction_lease_file(gs_bucket(scratch), PREFIX) if promote else None, policy=policy, force=force,
+                                    lease=ar.gcs_compaction_lease_file(gs_bucket(scratch), PREFIX), policy=policy, force=force,
                                     r2_bucket=b if to_r2 else None, grace_s=grace_s, threads=threads, mem=mem, jobs=jobs, read_from=read_from,
                                     promote=promote, rec=from_env("compact"), carry=OwnerCarry() if owner_carry else None)
     except ar.Busy as e:
@@ -1713,7 +1733,8 @@ def append_cmd(catch_up: bool, compact_now: bool, latest: bool, no_merge: bool, 
     runner.compact_wait = compact_wait
     runner.candidate = candidate
     t0 = monotonic()
-    done = exit_on(f"interval-store append {scan_id}", lambda: runner.run(scan_id, catch_up=catch_up), lambda m: err(m), compacting=True)
+    done = exit_on(f"interval-store append {scan_id}", lambda: runner.run(scan_id, catch_up=catch_up), lambda m: err(m), compacting=True,
+                   facts={"region": runner.p.region, "project": runner.p.project})
     print(json.dumps({"gen": runner.p.gen, "scan": scan_id, "appended": done, "dry_run": dry_run, "s": round(monotonic() - t0, 1),
                       "stages": runner.timings, "compaction": runner.compaction}))
 
@@ -1742,7 +1763,7 @@ def deferral_cmd(profile: str | None, scan_id: str) -> None:
     doc = ar.deferral(have, runner.published(layouts, have[-1]), scan_id)
     scratch = gs_bucket(cfg.p.scratch)
     client = storage.Client(project=cfg.p.project)
-    held = ar.compaction_holds(ar.gcs_compaction_lease_file(scratch, PREFIX, client), runner.p.gen, runner.now()) if scratch else None
+    held = ar.compaction_holds(ar.gcs_compaction_lease_file(scratch, PREFIX, client), runner.p.gen, runner.now(), appends=True) if scratch else None
     blob = client.bucket(scratch).blob(DEFER_MARKER) if scratch else None
     marked = json.loads(blob.download_as_bytes()).get("stuck") if blob is not None and blob.exists() else None
     episode = ar.deferral_episode(doc["stuck"] if held else [], marked)
@@ -1750,7 +1771,7 @@ def deferral_cmd(profile: str | None, scan_id: str) -> None:
         blob.upload_from_string(json.dumps({"scan": scan_id, "stuck": doc["stuck"][0], "gen": runner.p.gen, "holder": held["holder"]}) + "\n")
     elif blob is not None and episode == "end":
         blob.delete()
-    print(json.dumps({"gen": runner.p.gen, "scan": scan_id, "compacting": {"holder": held["holder"], "since": held["at"]} if held else None,
+    print(json.dumps({"gen": runner.p.gen, "scan": scan_id, "compacting": {"holder": held["holder"], "since": held.get("since") or held["at"]} if held else None,
                       **doc, "episode": episode}))
 
 

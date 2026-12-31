@@ -29,6 +29,19 @@ def _files(d: Path) -> list[str]:
     return sorted(str(f) for f in d.glob("*.parquet"))
 
 
+class _Names(sc.Steps):
+    """`sc.Steps`, keeping each sub-step's name in order."""
+
+    def __init__(self):
+        super().__init__("test")
+        self.names: list[str] = []
+
+    def __call__(self, name: str | None) -> None:
+        if name is not None:
+            self.names.append(name)
+        super().__call__(name)
+
+
 def _bytes(d: Path) -> dict[str, bytes]:
     return {f: (d / f).read_bytes() for f in ("cells.parquet", "index.parquet")}
 
@@ -42,6 +55,8 @@ def chain(request, fixture, tmp_path_factory):  # noqa: F811
     base = _gen(root, {"bucket": "b", "scans": scans["scans"][:BASE]}, tmp / "base", V)
     con = base["con"]
     shards = sc.BaseShards(str(base["out"]), base["side"])
+    exact, calls = shards.exact, []
+    shards.exact = lambda k: (calls.append(k), exact(k))[1]  # which keys each append reads from the base
     ranges = base["ranges"]["ranges"]
     prev = {r["i"]: f"SELECT * FROM read_parquet({sn.q(str(base['build'] / 'cintervals' / f'r{r['i']:04d}.parquet'))})" for r in ranges}
     runs: list[dict] = []  # the live runs, as a manifest lists them (`key` relative to `tmp`)
@@ -63,14 +78,21 @@ def chain(request, fixture, tmp_path_factory):  # noqa: F811
             sa.delta_shards(con, deltas[-1], run, target_rows=7)
             tiers = [base["final"], *(tmp / r["key"] / "catalog" for r in runs)]
             # the refold, always; its `xcount` is the oracle
+            calls.clear()
             refold = sa.catalog_delta(con, tiers, shards, deltas, V, run / "catalog-refold", tmp / "work" / f"{j}r",
                                       state_out=run / "state-refold", scan=scan["id"])
-            step = {"scan": scan["id"], "run": run, "refold": refold, "state": tmp / "state" / scan["id"] / "catalog"}
+            step = {"scan": scan["id"], "run": run, "refold": refold, "state": tmp / "state" / scan["id"] / "catalog",
+                    "exact": {"refold": set(calls)}}
+            calls.clear()
             # as `runs catalog` does: the previous scan's state when trusted (the first run past the base has none)
             state, history = sa.carried_inputs(con, tmp / "state", tmp, runs)
             assert (state is None, history is None) == (not steps, not steps)
+            names = _Names()
             step["carried"] = sa.catalog_delta(con, tiers, shards, deltas, V, run / "catalog", tmp / "work" / f"{j}c",
-                                               state=state, history=history, state_out=step["state"], scan=scan["id"])
+                                               state=state, history=history, state_out=step["state"], scan=scan["id"], steps=names)
+            names(None)
+            step["names"] = names.names
+            step["exact"]["carried"] = set(calls)
             steps.append(step)
             runs.append({"key": key, "first": scan["id"], "last": scan["id"], "level": 0, "scans": [scan["id"]]})
             if len(runs) == MERGE_AFTER:
@@ -83,7 +105,7 @@ def chain(request, fixture, tmp_path_factory):  # noqa: F811
         sa.SX_RG = rg
         sc.err = err
     fetched = [int(m.group(1)) for line in logged if (m := FETCHED.match(line))]
-    return {"V": V, "con": con, "steps": steps, "tmp": tmp, "fetched": fetched}
+    return {"V": V, "con": con, "steps": steps, "tmp": tmp, "fetched": fetched, "shards": shards, "exact": exact}
 
 
 def test_carried_catalog_equals_refold(chain):
@@ -97,7 +119,35 @@ def test_carried_catalog_equals_refold(chain):
         assert (s["state"] / "xcount.parquet").read_bytes() == (s["run"] / "state-refold" / "xcount.parquet").read_bytes()
         assert json.loads((s["state"] / "xcount.json").read_text()) == json.loads((s["run"] / "state-refold" / "xcount.json").read_text())
         assert {k: v for k, v in s["carried"].items() if k != "append"} == {k: v for k, v in s["refold"].items() if k != "append"}
-        assert {k: v for k, v in s["carried"]["append"].items() if k != "s"} == {k: v for k, v in s["refold"]["append"].items() if k != "s"}
+        assert {k: v for k, v in s["carried"]["append"].items() if k not in ("s", "xcount")} == {k: v for k, v in s["refold"]["append"].items() if k not in ("s", "xcount")}
+    assert [(s["carried"]["append"]["xcount"], s["refold"]["append"]["xcount"]) for s in steps] == [("refold", "refold"), *[("carried", "refold")] * (len(steps) - 1)]
+
+
+def test_each_append_names_its_sub_steps(chain):
+    """`sc.Steps` through `catalog_delta` and `append`: every append names the same sub-steps in order (each the process's
+    stage while it runs; cw 12-27's 33 min catalog named none), the first past the base refolding its counts."""
+    names = ["merge the tiers' catalogs (#)", "previous cells", "candidates (carried)", "xcount write", "members",
+             "the last scan's events (# long members)", "new members' history (#)", "cells", "diff against the tiers"]
+    first = ["candidates (refold)" if n == "candidates (carried)" else n for n in names]
+    assert [[re.sub(r"\d[\d,]*", "#", n) for n in s["names"]] for s in chain["steps"]] == [first, *[names] * (len(chain["steps"]) - 1)]
+
+
+def test_steps_time_each_sub_step(monkeypatch):
+    """`sc.Steps`: each call ends the step running (a stderr line: its seconds, the RSS peak) and names the next as the
+    process's stage, what its liveness line shows; `None` ends the last."""
+    clock = iter([0.0, 2.5, 4.0, 10.5])
+    lines, stages = [], []
+    monkeypatch.setattr(sc, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(sc, "rss_peak_gb", lambda: 1.5)
+    monkeypatch.setattr(sc, "err", lines.append)
+    monkeypatch.setattr(sc.hb, "set_stage", stages.append)
+    steps = sc.Steps("2026-12-27T1134")
+    for name in ("candidates (carried)", "cells", None):
+        steps(name)
+    assert (lines, stages, steps.times) == (
+        ["catalog 2026-12-27T1134: candidates (carried) in 1.5s (RSS peak 1.5 GiB)", "catalog 2026-12-27T1134: cells in 6.5s (RSS peak 1.5 GiB)"],
+        ["catalog: candidates (carried)", "catalog: cells", None],
+        {"candidates (carried)": 1.5, "cells": 6.5})
 
 
 def test_carried_appends_read_history(chain):
@@ -180,3 +230,48 @@ def test_a_rewrite_replaces_the_marker_first(chain, tmp_path):
         sc.write_sorted = real
     assert not (out / "xcount.json").exists()
     assert sc.trusted_xcount(con, out, scan, n) is None
+
+
+def _bexact(d: Path) -> dict[str, int]:
+    return {r["q"]: r["n"] for r in pq.read_table(d / "bexact.parquet").to_pylist()}
+
+
+def test_carried_appends_reuse_base_counts(chain):
+    """`bexact`: each append's state keeps its non-member candidates' base rows (each the base's own count), and a carried
+    append reads from the base exactly the candidates the refold reads, less those the previous state kept; its catalog
+    is still the refold's (`test_carried_catalog_equals_refold`). At V = 12 candidates stay non-members across appends, so
+    the base is read less."""
+    steps, exact = chain["steps"], chain["exact"]
+    for s in steps:
+        kept = _bexact(s["state"])
+        assert kept == {k: exact(k) for k in kept}, s["scan"]
+    assert steps[0]["exact"]["carried"] == steps[0]["exact"]["refold"]  # the first past the base has no state
+    for prev, s in zip(steps, steps[1:]):
+        assert s["exact"]["carried"] == s["exact"]["refold"] - set(_bexact(prev["state"])), s["scan"]
+    if chain["V"] == 12:
+        assert sum(len(s["exact"]["refold"] - s["exact"]["carried"]) for s in steps[1:]) > 0
+
+
+def test_untrusted_bexact_is_ignored(chain, tmp_path):
+    """A `bexact` is read only when its JSON (written last) names the base and the parquet's rows, Σ n and digest match it:
+    a parquet without its JSON, another base's counts and a parquet changed after its JSON each read as `{}` (the base is
+    read again)."""
+    con, shards = chain["con"], chain["shards"]
+    d = chain["steps"][1]["state"]
+    assert sc.read_bexact(con, d, shards) == _bexact(d)
+    partial = tmp_path / "partial"
+    partial.mkdir()
+    (partial / "bexact.parquet").write_bytes((d / "bexact.parquet").read_bytes())
+    other = tmp_path / "other-base"
+    other.mkdir()
+    (other / "bexact.parquet").write_bytes((d / "bexact.parquet").read_bytes())
+    doc = json.loads((d / "bexact.json").read_text())
+    (other / "bexact.json").write_text(json.dumps({**doc, "base_rows": doc["base_rows"] + 1}))
+    tampered = tmp_path / "tampered"
+    tampered.mkdir()
+    (tampered / "bexact.json").write_text((d / "bexact.json").read_text())
+    rows = [{"q": k, "n": n} for k, n in sorted(_bexact(d).items())]
+    rows.append({"q": "zzz-not-a-candidate", "n": 0})  # Σ n unchanged: rows and digest catch it
+    pq.write_table(pa.Table.from_pylist(rows, schema=sc.XCOUNT_SCHEMA), tampered / "bexact.parquet")
+    assert [sc.read_bexact(con, x, shards) for x in (partial, other, tampered, tmp_path / "missing")] == [{}, {}, {}, {}]
+

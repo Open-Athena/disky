@@ -1,3 +1,4 @@
+import { encodingOf } from '@open-athena/thrds'
 import { Memo, reqOf } from './shared.js'
 
 /**
@@ -10,23 +11,37 @@ import { Memo, reqOf } from './shared.js'
 export interface SlackEnv {
   SLACK_BOT_TOKEN?: string
   SLACK_SIGNING_SECRET?: string
-  /** Channel id staged-plan threads post to (e.g. #cw-s3-admin). Unset = no Slack. */
+  /** The admin channel (e.g. #cw-s3-admin): service activity, and staged-plan threads unless `SLACK_STAGED_CHANNEL` names
+   *  another. Unset = no Slack. */
   SLACK_ADMIN_CHANNEL?: string
+  /** Where staged-plan threads go, when not the admin channel (cw: #cw-usage, where the deployment's users read: the
+   *  admin channel is mostly sessions' activity). A plan whose thread is in the other channel continues in a new one here. */
+  SLACK_STAGED_CHANNEL?: string
 }
 
 export const slackReady = (env: SlackEnv): boolean => !!(env.SLACK_BOT_TOKEN && env.SLACK_ADMIN_CHANNEL)
 
+/** The channel staged-plan threads post to: `SLACK_STAGED_CHANNEL`, else the admin channel. */
+export const stagedChannel = (env: SlackEnv): string => env.SLACK_STAGED_CHANNEL || env.SLACK_ADMIN_CHANNEL!
+
 export interface SlackResult { ok: boolean; error?: string; ts?: string; channel?: string; [k: string]: unknown }
 
-/** Call a Web API method with a JSON body. Never throws: `{ ok: false, error }`. */
+/** Call a Web API method, sent as Slack's method reference documents it (thrds' `encodingOf`): a GET method's arguments in
+ *  the query, JSON where the method takes it, else form-encoded. Slack ignores a JSON body's arguments on a method that
+ *  doesn't take JSON (`chat.getPermalink` would get no `channel`). Never throws: `{ ok: false, error }`. */
 export async function slackApi(env: SlackEnv, method: string, body: Record<string, unknown>): Promise<SlackResult> {
   if (!env.SLACK_BOT_TOKEN) return { ok: false, error: 'no SLACK_BOT_TOKEN' }
   try {
-    const r = await fetch(`https://slack.com/api/${method}`, {
-      method: 'POST',
-      headers: { authorization: `Bearer ${env.SLACK_BOT_TOKEN}`, 'content-type': 'application/json; charset=utf-8' },
-      body: JSON.stringify(body),
-    })
+    const url = `https://slack.com/api/${method}`
+    const authorization = `Bearer ${env.SLACK_BOT_TOKEN}`
+    const encoding = encodingOf(method)
+    const args = new URLSearchParams(Object.entries(body).flatMap(([k, v]) => v == null ? [] : [[k, typeof v === 'object' ? JSON.stringify(v) : String(v)]])).toString()
+    const r = await fetch(
+      encoding === 'get' ? (args ? `${url}?${args}` : url) : url,
+      encoding === 'get' ? { headers: { authorization } }
+        : encoding === 'form' ? { method: 'POST', headers: { authorization, 'content-type': 'application/x-www-form-urlencoded' }, body: args }
+        : { method: 'POST', headers: { authorization, 'content-type': 'application/json; charset=utf-8' }, body: JSON.stringify(body) },
+    )
     const j = (await r.json().catch(() => ({ ok: false, error: `http ${r.status}` }))) as SlackResult
     if (!j.ok) console.log(`slack ${method} failed: ${j.error}${j.response_metadata ? ` ${JSON.stringify(j.response_metadata)}` : ''}`)
     return j
@@ -56,17 +71,6 @@ export function slackScopes(env: SlackEnv): Promise<ReadonlySet<string>> {
 
 /** Forget the cached scopes (tests). */
 export const resetSlackScopes = (): void => scopeCache.clear()
-
-/** A Slack user's email (`users.info`, needs `users:read.email`), lowercased, or null. */
-export async function slackUserEmail(env: SlackEnv, userId: string): Promise<string | null> {
-  if (!env.SLACK_BOT_TOKEN) return null
-  const r = await fetch(`https://slack.com/api/users.info?user=${encodeURIComponent(userId)}`, {
-    headers: { authorization: `Bearer ${env.SLACK_BOT_TOKEN}` },
-  })
-  const j = (await r.json().catch(() => null)) as { ok?: boolean; user?: { profile?: { email?: string }; deleted?: boolean; is_bot?: boolean } } | null
-  if (!j?.ok || j.user?.deleted || j.user?.is_bot) return null
-  return j.user?.profile?.email?.toLowerCase() ?? null
-}
 
 const hex = (buf: ArrayBuffer): string => [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('')
 

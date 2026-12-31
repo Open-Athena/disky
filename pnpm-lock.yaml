@@ -17,11 +17,11 @@ importers:
         specifier: ^0.27.20
         version: 0.27.20(react-dom@19.2.8(react@19.2.8))(react@19.2.8)
       '@open-athena/auth':
-        specifier: github:Open-Athena/auth#4ae207935a50cbe93fe3b27b252a2d059cf601f4
-        version: https://codeload.github.com/Open-Athena/auth/tar.gz/4ae207935a50cbe93fe3b27b252a2d059cf601f4(@cloudflare/workers-types@5.20261014.1)(@floating-ui/react@0.27.20(react-dom@19.2.8(react@19.2.8))(react@19.2.8))(@tanstack/react-query@5.101.4(react@19.2.8))(react-dom@19.2.8(react@19.2.8))(react@19.2.8)(vue@3.5.44(typescript@5.9.3))
+        specifier: github:Open-Athena/auth#5fe1ef54636f5a3998015972433588c2681ca870
+        version: https://codeload.github.com/Open-Athena/auth/tar.gz/5fe1ef54636f5a3998015972433588c2681ca870(@cloudflare/workers-types@5.20261014.1)(@floating-ui/react@0.27.20(react-dom@19.2.8(react@19.2.8))(react@19.2.8))(@tanstack/react-query@5.101.4(react@19.2.8))(react-dom@19.2.8(react@19.2.8))(react@19.2.8)(vue@3.5.44(typescript@5.9.3))
       '@open-athena/thrds':
-        specifier: github:Open-Athena/thrds#12f4449
-        version: https://codeload.github.com/Open-Athena/thrds/tar.gz/12f4449
+        specifier: ^0.2.0
+        version: 0.2.0(react@19.2.8)
       '@resvg/resvg-wasm':
         specifier: ^2.6.2
         version: 2.6.2
@@ -37,6 +37,15 @@ importers:
       react-dom:
         specifier: ^19.1.0
         version: 19.2.8(react@19.2.8)
+      tk-og:
+        specifier: github:hudcostreets/tk#274915cdd86124816d30d0292027fd6e3a523b74&path:/js/packages/tk-og
+        version: https://codeload.github.com/hudcostreets/tk/tar.gz/274915cdd86124816d30d0292027fd6e3a523b74#path:/js/packages/tk-og(@resvg/resvg-wasm@2.6.2)
+      tk-toggle:
+        specifier: github:hudcostreets/tk#274915cdd86124816d30d0292027fd6e3a523b74&path:/js/packages/tk-toggle
+        version: https://codeload.github.com/hudcostreets/tk/tar.gz/274915cdd86124816d30d0292027fd6e3a523b74#path:/js/packages/tk-toggle(react-dom@19.2.8(react@19.2.8))(react@19.2.8)
+      tk-tooltip:
+        specifier: github:hudcostreets/tk#274915cdd86124816d30d0292027fd6e3a523b74&path:/js/packages/tk-tooltip
+        version: https://codeload.github.com/hudcostreets/tk/tar.gz/274915cdd86124816d30d0292027fd6e3a523b74#path:/js/packages/tk-tooltip(react-dom@19.2.8(react@19.2.8))(react@19.2.8)
     devDependencies:
       '@cloudflare/workers-types':
         specifier: ^5.20261013.1
@@ -99,11 +108,14 @@ importers:
   packages/pages-kit:
     dependencies:
       '@open-athena/auth':
-        specifier: github:Open-Athena/auth#0b9c44c9e8c9599677122fede9645df5d4c57f79
-        version: https://codeload.github.com/Open-Athena/auth/tar.gz/0b9c44c9e8c9599677122fede9645df5d4c57f79(@cloudflare/workers-types@5.20261014.1)(@floating-ui/react@0.27.20(react-dom@19.2.8(react@19.2.8))(react@19.2.8))(@tanstack/react-query@5.101.4(react@19.2.8))(react-dom@19.2.8(react@19.2.8))(react@19.2.8)(vue@3.5.44(typescript@5.9.3))
+        specifier: github:Open-Athena/auth#5fe1ef54636f5a3998015972433588c2681ca870
+        version: https://codeload.github.com/Open-Athena/auth/tar.gz/5fe1ef54636f5a3998015972433588c2681ca870(@cloudflare/workers-types@5.20261014.1)(@floating-ui/react@0.27.20(react-dom@19.2.8(react@19.2.8))(react@19.2.8))(@tanstack/react-query@5.101.4(react@19.2.8))(react-dom@19.2.8(react@19.2.8))(react@19.2.8)(vue@3.5.44(typescript@5.9.3))
       '@resvg/resvg-wasm':
         specifier: ^2.6.2
         version: 2.6.2
+      tk-og:
+        specifier: github:hudcostreets/tk#274915cdd86124816d30d0292027fd6e3a523b74&path:/js/packages/tk-og
+        version: https://codeload.github.com/hudcostreets/tk/tar.gz/274915cdd86124816d30d0292027fd6e3a523b74#path:/js/packages/tk-og(@resvg/resvg-wasm@2.6.2)
     devDependencies:
       '@cloudflare/workers-types':
         specifier: ^5.20261013.1
@@ -207,11 +219,11 @@ importers:
         specifier: ^0.27.20
         version: 0.27.20(react-dom@19.2.8(react@19.2.8))(react@19.2.8)
       '@open-athena/auth':
-        specifier: github:Open-Athena/auth#0b9c44c9e8c9599677122fede9645df5d4c57f79
-        version: https://codeload.github.com/Open-Athena/auth/tar.gz/0b9c44c9e8c9599677122fede9645df5d4c57f79(@cloudflare/workers-types@5.20261014.1)(@floating-ui/react@0.27.20(react-dom@19.2.8(react@19.2.8))(react@19.2.8))(@tanstack/react-query@5.101.4(react@19.2.8))(react-dom@19.2.8(react@19.2.8))(react@19.2.8)(vue@3.5.44(typescript@5.9.3))
+        specifier: github:Open-Athena/auth#5fe1ef54636f5a3998015972433588c2681ca870
+        version: https://codeload.github.com/Open-Athena/auth/tar.gz/5fe1ef54636f5a3998015972433588c2681ca870(@cloudflare/workers-types@5.20261014.1)(@floating-ui/react@0.27.20(react-dom@19.2.8(react@19.2.8))(react@19.2.8))(@tanstack/react-query@5.101.4(react@19.2.8))(react-dom@19.2.8(react@19.2.8))(react@19.2.8)(vue@3.5.44(typescript@5.9.3))
       '@open-athena/thrds':
-        specifier: github:Open-Athena/thrds#7f542d0a0b31a4dd5e639c910b69d6803dbbd687
-        version: https://codeload.github.com/Open-Athena/thrds/tar.gz/7f542d0a0b31a4dd5e639c910b69d6803dbbd687(react@19.2.8)
+        specifier: ^0.2.0
+        version: 0.2.0(react@19.2.8)
       '@open-athena/treemap':
         specifier: workspace:*
         version: link:../packages/treemap
@@ -257,6 +269,18 @@ importers:
       react-router-dom:
         specifier: ^6.30.6
         version: 6.30.6(react-dom@19.2.8(react@19.2.8))(react@19.2.8)
+      tk-multi-select:
+        specifier: github:hudcostreets/tk#274915cdd86124816d30d0292027fd6e3a523b74&path:/js/packages/tk-multi-select
+        version: https://codeload.github.com/hudcostreets/tk/tar.gz/274915cdd86124816d30d0292027fd6e3a523b74#path:/js/packages/tk-multi-select(react-dom@19.2.8(react@19.2.8))(react@19.2.8)
+      tk-og:
+        specifier: github:hudcostreets/tk#274915cdd86124816d30d0292027fd6e3a523b74&path:/js/packages/tk-og
+        version: https://codeload.github.com/hudcostreets/tk/tar.gz/274915cdd86124816d30d0292027fd6e3a523b74#path:/js/packages/tk-og(@resvg/resvg-wasm@2.6.2)
+      tk-toggle:
+        specifier: github:hudcostreets/tk#274915cdd86124816d30d0292027fd6e3a523b74&path:/js/packages/tk-toggle
+        version: https://codeload.github.com/hudcostreets/tk/tar.gz/274915cdd86124816d30d0292027fd6e3a523b74#path:/js/packages/tk-toggle(react-dom@19.2.8(react@19.2.8))(react@19.2.8)
+      tk-tooltip:
+        specifier: github:hudcostreets/tk#274915cdd86124816d30d0292027fd6e3a523b74&path:/js/packages/tk-tooltip
+        version: https://codeload.github.com/hudcostreets/tk/tar.gz/274915cdd86124816d30d0292027fd6e3a523b74#path:/js/packages/tk-tooltip(react-dom@19.2.8(react@19.2.8))(react@19.2.8)
       use-kbd:
         specifier: https://github.com/runsascoded/use-kbd#01b12cb918f9132793d5dc686b627a333550c9d0
         version: https://codeload.github.com/runsascoded/use-kbd/tar.gz/01b12cb918f9132793d5dc686b627a333550c9d0(cmdk@1.1.1(@types/react-dom@19.2.4(@types/react@19.2.18))(@types/react@19.2.18)(react-dom@19.2.8(react@19.2.8))(react@19.2.8))(react-dom@19.2.8(react@19.2.8))(react@19.2.8)
@@ -1467,9 +1491,9 @@ packages:
     cpu: [x64]
     os: [linux]
 
-  '@open-athena/auth@https://codeload.github.com/Open-Athena/auth/tar.gz/0b9c44c9e8c9599677122fede9645df5d4c57f79':
-    resolution: {tarball: https://codeload.github.com/Open-Athena/auth/tar.gz/0b9c44c9e8c9599677122fede9645df5d4c57f79}
-    version: 0.1.0-dist.a1c7c21
+  '@open-athena/auth@https://codeload.github.com/Open-Athena/auth/tar.gz/5fe1ef54636f5a3998015972433588c2681ca870':
+    resolution: {tarball: https://codeload.github.com/Open-Athena/auth/tar.gz/5fe1ef54636f5a3998015972433588c2681ca870}
+    version: 0.1.0-dist.7c8b520
     peerDependencies:
       '@cloudflare/workers-types': '*'
       '@floating-ui/react': ^0.27.20
@@ -1491,46 +1515,14 @@ packages:
       vue:
         optional: true
 
-  '@open-athena/auth@https://codeload.github.com/Open-Athena/auth/tar.gz/4ae207935a50cbe93fe3b27b252a2d059cf601f4':
-    resolution: {tarball: https://codeload.github.com/Open-Athena/auth/tar.gz/4ae207935a50cbe93fe3b27b252a2d059cf601f4}
-    version: 0.1.0-dist.6cddb00
-    peerDependencies:
-      '@cloudflare/workers-types': '*'
-      '@floating-ui/react': ^0.27.20
-      '@tanstack/react-query': ^5.0.0
-      react: ^18.0.0 || ^19.0.0
-      react-dom: ^18.0.0 || ^19.0.0
-      vue: ^3.5.0
-    peerDependenciesMeta:
-      '@cloudflare/workers-types':
-        optional: true
-      '@floating-ui/react':
-        optional: true
-      '@tanstack/react-query':
-        optional: true
-      react:
-        optional: true
-      react-dom:
-        optional: true
-      vue:
-        optional: true
-
-  '@open-athena/thrds@https://codeload.github.com/Open-Athena/thrds/tar.gz/12f4449':
-    resolution: {tarball: https://codeload.github.com/Open-Athena/thrds/tar.gz/12f4449}
-    version: 0.2.0-dist.c354628
-    engines: {node: '>=18'}
-
-  '@open-athena/thrds@https://codeload.github.com/Open-Athena/thrds/tar.gz/7f542d0a0b31a4dd5e639c910b69d6803dbbd687':
-    resolution: {tarball: https://codeload.github.com/Open-Athena/thrds/tar.gz/7f542d0a0b31a4dd5e639c910b69d6803dbbd687}
-    version: 0.2.0-dist.6de9bd8
-    engines: {node: '>=18'}
+  '@open-athena/thrds@0.2.0':
+    resolution: {integrity: sha512-ZemPwytHRvVwSdB79bS3Y1MB6K1pWg70r0fZtYamDSZc+a41WnKpJNv+7PeRc751CvjNOlLG8SPcO+GX8KZP0g==}
+    engines: {node: '>=22'}
     peerDependencies:
       react: '>=18'
-
-  '@open-athena/thrds@https://codeload.github.com/Open-Athena/thrds/tar.gz/e880960':
-    resolution: {tarball: https://codeload.github.com/Open-Athena/thrds/tar.gz/e880960}
-    version: 0.2.0-dist.9073e29
-    engines: {node: '>=18'}
+    peerDependenciesMeta:
+      react:
+        optional: true
 
   '@parcel/watcher-android-arm64@2.6.0':
     resolution: {integrity: sha512-trgpLSCKRC/huFjXX/Smh+0sWe4+YtKfktIToiMl59ghz7z+qkH6kMvNnUbLyRs9N11t8l4svSCs1+5B3rOAhA==}
@@ -3335,6 +3327,33 @@ packages:
     resolution: {integrity: sha512-n1cw8k1k0x4pgA2+9XrOkFydTerNcJ1zWCO5Nn9scWHTD+5tp8dghT2x1uduQePZTZgd3Tupf+x9BxJjeJi77Q==}
     engines: {node: '>=14.0.0'}
 
+  tk-multi-select@https://codeload.github.com/hudcostreets/tk/tar.gz/274915cdd86124816d30d0292027fd6e3a523b74#path:/js/packages/tk-multi-select:
+    resolution: {path: /js/packages/tk-multi-select, tarball: https://codeload.github.com/hudcostreets/tk/tar.gz/274915cdd86124816d30d0292027fd6e3a523b74}
+    version: 0.0.0
+    peerDependencies:
+      react: ^18.2.0 || ^19.0.0
+      react-dom: ^18.2.0 || ^19.0.0
+
+  tk-og@https://codeload.github.com/hudcostreets/tk/tar.gz/274915cdd86124816d30d0292027fd6e3a523b74#path:/js/packages/tk-og:
+    resolution: {path: /js/packages/tk-og, tarball: https://codeload.github.com/hudcostreets/tk/tar.gz/274915cdd86124816d30d0292027fd6e3a523b74}
+    version: 0.0.0
+    peerDependencies:
+      '@resvg/resvg-wasm': ^2.6.2
+
+  tk-toggle@https://codeload.github.com/hudcostreets/tk/tar.gz/274915cdd86124816d30d0292027fd6e3a523b74#path:/js/packages/tk-toggle:
+    resolution: {path: /js/packages/tk-toggle, tarball: https://codeload.github.com/hudcostreets/tk/tar.gz/274915cdd86124816d30d0292027fd6e3a523b74}
+    version: 0.0.0
+    peerDependencies:
+      react: ^18.2.0 || ^19.0.0
+      react-dom: ^18.2.0 || ^19.0.0
+
+  tk-tooltip@https://codeload.github.com/hudcostreets/tk/tar.gz/274915cdd86124816d30d0292027fd6e3a523b74#path:/js/packages/tk-tooltip:
+    resolution: {path: /js/packages/tk-tooltip, tarball: https://codeload.github.com/hudcostreets/tk/tar.gz/274915cdd86124816d30d0292027fd6e3a523b74}
+    version: 0.0.0
+    peerDependencies:
+      react: ^18.2.0 || ^19.0.0
+      react-dom: ^18.2.0 || ^19.0.0
+
   tldts-core@6.1.86:
     resolution: {integrity: sha512-Je6p7pkk+KMzMv2XXKmAE3McmolOQFdxkKw0R8EYNr7sELW46JqnNeTX8ybPiQgvg1ymCoF8LXs5fzFaZvJPTA==}
 
@@ -4548,9 +4567,9 @@ snapshots:
   '@napi-rs/lzma-linux-x64-gnu@1.5.1':
     optional: true
 
-  '@open-athena/auth@https://codeload.github.com/Open-Athena/auth/tar.gz/0b9c44c9e8c9599677122fede9645df5d4c57f79(@cloudflare/workers-types@5.20261014.1)(@floating-ui/react@0.27.20(react-dom@19.2.8(react@19.2.8))(react@19.2.8))(@tanstack/react-query@5.101.4(react@19.2.8))(react-dom@19.2.8(react@19.2.8))(react@19.2.8)(vue@3.5.44(typescript@5.9.3))':
+  '@open-athena/auth@https://codeload.github.com/Open-Athena/auth/tar.gz/5fe1ef54636f5a3998015972433588c2681ca870(@cloudflare/workers-types@5.20261014.1)(@floating-ui/react@0.27.20(react-dom@19.2.8(react@19.2.8))(react@19.2.8))(@tanstack/react-query@5.101.4(react@19.2.8))(react-dom@19.2.8(react@19.2.8))(react@19.2.8)(vue@3.5.44(typescript@5.9.3))':
     dependencies:
-      '@open-athena/thrds': https://codeload.github.com/Open-Athena/thrds/tar.gz/e880960
+      '@open-athena/thrds': 0.2.0(react@19.2.8)
     optionalDependencies:
       '@cloudflare/workers-types': 5.20261014.1
       '@floating-ui/react': 0.27.20(react-dom@19.2.8(react@19.2.8))(react@19.2.8)
@@ -4559,22 +4578,11 @@ snapshots:
       react-dom: 19.2.8(react@19.2.8)
       vue: 3.5.44(typescript@5.9.3)
 
-  '@open-athena/auth@https://codeload.github.com/Open-Athena/auth/tar.gz/4ae207935a50cbe93fe3b27b252a2d059cf601f4(@cloudflare/workers-types@5.20261014.1)(@floating-ui/react@0.27.20(react-dom@19.2.8(react@19.2.8))(react@19.2.8))(@tanstack/react-query@5.101.4(react@19.2.8))(react-dom@19.2.8(react@19.2.8))(react@19.2.8)(vue@3.5.44(typescript@5.9.3))':
-    optionalDependencies:
-      '@cloudflare/workers-types': 5.20261014.1
-      '@floating-ui/react': 0.27.20(react-dom@19.2.8(react@19.2.8))(react@19.2.8)
-      '@tanstack/react-query': 5.101.4(react@19.2.8)
-      react: 19.2.8
-      react-dom: 19.2.8(react@19.2.8)
-      vue: 3.5.44(typescript@5.9.3)
-
-  '@open-athena/thrds@https://codeload.github.com/Open-Athena/thrds/tar.gz/12f4449': {}
-
-  '@open-athena/thrds@https://codeload.github.com/Open-Athena/thrds/tar.gz/7f542d0a0b31a4dd5e639c910b69d6803dbbd687(react@19.2.8)':
+  '@open-athena/thrds@0.2.0(react@19.2.8)':
     dependencies:
+      yaml: 2.9.1
+    optionalDependencies:
       react: 19.2.8
-
-  '@open-athena/thrds@https://codeload.github.com/Open-Athena/thrds/tar.gz/e880960': {}
 
   '@parcel/watcher-android-arm64@2.6.0':
     optional: true
@@ -6658,6 +6666,27 @@ snapshots:
   tinyrainbow@3.1.1: {}
 
   tinyspy@3.0.2: {}
+
+  tk-multi-select@https://codeload.github.com/hudcostreets/tk/tar.gz/274915cdd86124816d30d0292027fd6e3a523b74#path:/js/packages/tk-multi-select(react-dom@19.2.8(react@19.2.8))(react@19.2.8):
+    dependencies:
+      '@floating-ui/react': 0.27.20(react-dom@19.2.8(react@19.2.8))(react@19.2.8)
+      react: 19.2.8
+      react-dom: 19.2.8(react@19.2.8)
+
+  tk-og@https://codeload.github.com/hudcostreets/tk/tar.gz/274915cdd86124816d30d0292027fd6e3a523b74#path:/js/packages/tk-og(@resvg/resvg-wasm@2.6.2):
+    dependencies:
+      '@resvg/resvg-wasm': 2.6.2
+
+  tk-toggle@https://codeload.github.com/hudcostreets/tk/tar.gz/274915cdd86124816d30d0292027fd6e3a523b74#path:/js/packages/tk-toggle(react-dom@19.2.8(react@19.2.8))(react@19.2.8):
+    dependencies:
+      react: 19.2.8
+      react-dom: 19.2.8(react@19.2.8)
+
+  tk-tooltip@https://codeload.github.com/hudcostreets/tk/tar.gz/274915cdd86124816d30d0292027fd6e3a523b74#path:/js/packages/tk-tooltip(react-dom@19.2.8(react@19.2.8))(react@19.2.8):
+    dependencies:
+      '@floating-ui/react': 0.27.20(react-dom@19.2.8(react@19.2.8))(react@19.2.8)
+      react: 19.2.8
+      react-dom: 19.2.8(react@19.2.8)
 
   tldts-core@6.1.86: {}
 

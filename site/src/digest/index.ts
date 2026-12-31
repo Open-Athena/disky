@@ -9,7 +9,7 @@ import * as cost from './cost'
 export * from './common'
 export * from './templates'
 export type { QuotaRows, QuotaScan } from './quota'
-export { replies } from './quotaReply'
+export { alertBody, provisionalReply, replies, resolvedNote, stampDay } from './quotaReply'
 export type { RenderedReply, ReplyCell, ReplyCfg, ReplyMarks } from './quotaReply'
 export type { CostRow, CostRows } from './cost'
 
@@ -39,6 +39,8 @@ export interface PreviewBundle {
   permalink: string | null
   plot_url: string | null
   prev_url: string | null
+  /** The next month's thread, once its OP was posted (absent in bundles before 2026-11-24). */
+  next_url?: string | null
   cfg: DigestCfg
   rows: DigestRows
   op: string

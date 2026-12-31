@@ -4,10 +4,9 @@ instead of one point read per scan generation (specs/done/obs-axis-indexing.md
 Phase 1).
 
 The SCD-2 interval consolidation is **pyrmts' gaps-and-islands kernel**
-(`pyrmts.intervals.islands_sql`, the SQL `pyrmts_engine`'s multiscan backend
-runs), copied straight from DuckDB to the parquet, out-of-core: no per-scan
-`scan_digest` (a pure-Python hash, ~3 min a 19M-row shard, that nothing here
-reads) and no Arrow round trip. cw supplies only the glue:
+(`pyrmts.intervals.islands_sql`), copied straight from DuckDB to the parquet,
+out-of-core: no per-scan `scan_digest` (a pure-Python hash, ~3 min a 19M-row
+shard, that nothing here reads) and no Arrow round trip. cw supplies only the glue:
 roll each scan's `path` sort to `(depth, path)` totals of its dir rows (owner
 slices summed away — over-time is `(path)`-granular; object rows, present since
 the path store, are not series) plus a depth-0 fleet-root row, and hand
@@ -114,26 +113,38 @@ def _roll_sql(con: "duckdb.DuckDBPyConnection", src: str) -> str:
     )
 
 
-def group_source(
-    scan: str,
-    path_index: str,
+def group_sources(
+    scans: list[tuple[str, str]],
     work: Path,
     *,
     interval_store: str | None,
     mem: str,
     threads: int,
-) -> str:
-    """A group's live per-scan sort, or a narrow directory reconstruction after retirement.
+) -> list[tuple[str, str]]:
+    """A group's `(scan, source)` pairs, in order: each scan's live per-scan sort, or for the retired ones, their
+    directory totals reconstructed from the interval store (`_reconstruct`: one read for all of them).
 
     Per-scan D1 pointers deliberately survive retirement. Their files can be gone while the interval store still
-    holds their exact rows. Reconstruct only directory totals, sharing the downloaded IS sorts across the group.
+    holds their exact rows.
     """
     from disk_tree.blobfs import exists
 
-    if exists(path_index):
-        return path_index
-    if interval_store is None:
-        raise FileNotFoundError(f"{path_index}: per-scan index is unavailable and no interval-store source is configured")
+    live = {scan: path for scan, path in scans if exists(path)}
+    retired = [(scan, path) for scan, path in scans if scan not in live]
+    if retired and interval_store is None:
+        raise FileNotFoundError(f"{retired[0][1]}: per-scan index is unavailable and no interval-store source is configured")
+    built = _reconstruct([scan for scan, _ in retired], work, interval_store, mem=mem, threads=threads) if retired else {}
+    return [(scan, live.get(scan) or built[scan]) for scan, _ in scans]
+
+
+def _reconstruct(scans: list[str], work: Path, interval_store: str, *, mem: str, threads: int) -> dict[str, str]:
+    """Each of ``scans``' directory totals `(depth, path, b, o)` as its own parquet under ``work``, from the interval
+    store's current generation: its directory versions read once (base and runs: a version's rows across them are one,
+    the smallest `vt`, as `interval_export.live_sql` reads them), then cut at each scan's time.
+
+    Every row of a version shares its `kind`, `depth` and `vf`, so the directory and time filters go before the window,
+    which then sees only the directory versions opened by the group's last scan and still open at its first, not the
+    store's every object version once per scan."""
     from . import interval_export as ie
     from .blobstore import Store
     from .static_names import connect, q
@@ -141,16 +152,33 @@ def group_source(
     store = Store(interval_store)
     gen = ie.store_gen(store, None)
     prefix = f"interval-store/{gen}"
-    entry, runs = ie.scan_entry(store, prefix, scan)
+    stamps: dict[str, int] = {}
+    runs: list[dict] = []
+    for scan in scans:
+        entry, runs = ie.scan_entry(store, prefix, scan)
+        stamps[scan] = int(entry["ts"])
+    first, last = min(stamps.values()), max(stamps.values())
     keys = [f"{prefix}/served/path.parquet", *(f"{prefix}/{r['key']}/served/path.parquet" for r in runs)]
     files = ie.local_files(store, keys, work / "interval-source")
-    live = ie.live_sql(files, False, int(entry["ts"]))
-    out = work / "reconstructed" / scan / "path-index.parquet"
-    out.parent.mkdir(parents=True, exist_ok=True)
+    union = " UNION ALL ".join(
+        f"SELECT depth, path, vf, vt, size, n_files FROM read_parquet({q(f)}) WHERE kind = 'dir' AND depth > 0 AND vf <= {last}"
+        for f in files
+    )
+    out: dict[str, str] = {}
     with connect(threads, mem, work / "interval-spill") as con:
-        con.execute(f"COPY (SELECT depth::INTEGER AS depth, path, size AS b, n_files AS o FROM ({live}) WHERE kind = 'dir' AND depth > 0 ORDER BY depth, path) TO {q(str(out))} (FORMAT PARQUET, COMPRESSION ZSTD)")
-    err(f"over-time-groups: {scan}: per-scan index retired; reconstructed directory totals from interval-store/{gen}")
-    return str(out)
+        con.execute(f"""CREATE TEMP TABLE __dirs AS SELECT * FROM (SELECT * FROM ({union})
+            QUALIFY row_number() OVER (PARTITION BY depth, path, vf ORDER BY vt) = 1) WHERE vt > {first}""")
+        versions = con.execute("SELECT count(*) FROM __dirs").fetchone()[0]
+        for scan in scans:
+            ts = stamps[scan]
+            dst = work / "reconstructed" / scan / "path-index.parquet"
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            con.execute(f"COPY (SELECT depth::INTEGER AS depth, path, size AS b, n_files AS o FROM __dirs "
+                        f"WHERE vf <= {ts} AND {ts} < vt ORDER BY depth, path) TO {q(str(dst))} (FORMAT PARQUET, COMPRESSION ZSTD)")
+            out[scan] = str(dst)
+    err(f"over-time-groups: {len(scans)} retired scans' directory totals reconstructed from interval-store/{gen} "
+        f"({versions:,} directory versions, one read)")
+    return out
 
 
 def _intervals_sql(scan_files: list[tuple[str, str]]) -> str:
@@ -293,7 +321,7 @@ def write_over_time_groups(
 # rows for dataset `over-time` and, per row, opens `(key, 'over-time')` from
 # `index_schema` — so a group's manifest `key` is the same scan id its footer
 # was synced under (`index-sync -v over-time … <gid>`): the group's LAST scan.
-# pyrmts owns the table's DDL + row shape (`pyrmts_engine.multiscan_index`);
+# pyrmts owns the table's DDL + row shape (`pyrmts.multiscan_index`);
 # the consumer writes rows over its own D1 HTTP path (`index_footer`).
 MULTISCAN_DATASET = OVER_TIME_VARIANT
 MULTISCAN_TIER = "over-time"
@@ -333,7 +361,7 @@ def sealed_groups(dates: list[str], group_size: int = OVER_TIME_GROUP_SIZE) -> l
 
 def multiscan_row(scans: list[str], *, written_at_ms: int, store: str | None = None) -> dict:
     """The `pyramid_multiscans` row for one sealed group (mirrors
-    `pyrmts_engine.multiscan_index.multiscan_d1_row`): `key` = the group's last
+    `pyrmts.multiscan_index.multiscan_d1_row`): `key` = the group's last
     scan id, `shard_dur` = the group size, period = first..last scan."""
     if not scans:
         raise ValueError("multiscan_row: no scans")
@@ -375,7 +403,7 @@ def sync_manifest(row: dict, db_id: str | None = None) -> None:
     """Write one group's manifest row (the table is pyrmts' DDL, created if
     absent). Called AFTER the group's footer is in `index_schema`: the row is
     what makes the reader open the group, so it is the last thing to land."""
-    from pyrmts_engine.multiscan_index import multiscan_d1_ddl
+    from pyrmts.multiscan_index import multiscan_d1_ddl
 
     from .index_footer import _creds, _d1_query
 

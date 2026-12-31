@@ -392,6 +392,14 @@ class Profile:
     #: On-demand $/h by machine type; `spot_factor` scales it for SPOT VMs. A machine not here has no cost estimate.
     prices: Mapping[str, float] = field(default_factory=dict)
     spot_factor: float | None = None
+    #: List $/GB-month by Batch disk type (`pd-balanced`, `local-ssd`, …): the run-cost report prices each job's boot and
+    #: attached disks over its observed VM time (`scan_cost.HOURS_PER_MONTH`); a Spot job's at `<type>-spot` where given
+    #: (`local-ssd-spot`: GCP's Spot local-SSD SKU). Empty: disks unpriced (an exclusion).
+    disk_prices: Mapping[str, float] = field(default_factory=dict)
+    #: $/GiB by egress destination (`r2`): the run-cost report prices the bytes each job sent there, from its task log's
+    #: egress events (`publish.log_egress`, one per copy to R2), at what the deployment's cloud bills that route (e.g. a
+    #: GCE VM's transfer to R2, GCP's carrier-peering egress). Empty: egress unpriced (an exclusion), no task logs read.
+    egress_prices: Mapping[str, float] = field(default_factory=dict)
     #: How far back the backfill reads (Cloud Logging keeps 30 d by default; Batch keeps its jobs).
     log_days: int = 30
     #: The env vars `record` reads the run id from when `-r` isn't given; the first one set wins (the job's own id
@@ -789,9 +797,13 @@ def record(
         status = "succeeded" if exit_code == 0 else "failed"
     elif start or (phase and not phase_start):
         status = "running" if status != "nop" else status
+    # A run's first write starts it, whichever it is: a step's phase record can come first when its head never
+    # recorded (the box's first r2 attempt, 2026-11-28: the head lacked its profile's env), and a row with no start
+    # breaks every reader that orders runs (`nominal.ordered`). The phase's own begin when it states one.
+    first = row is None and not start
     run = Run(run_id=run_id, scan=scan, kind=kind, status=status, store=profile.store, parent=parent,
-              started_ts=now if start and not started else None, gen=gen, source="job", trigger=trigger,
-              trigger_by=trigger_by)
+              started_ts=(began if first and began is not None else now) if (start or first) and not started else None,
+              gen=gen, source="job", trigger=trigger, trigger_by=trigger_by)
     if exit_code is not None or nop:
         run = replace(run, finished_ts=now)
         if exit_code:
@@ -977,6 +989,11 @@ def batch_lookup(project: str, name: str, region: str) -> Mapping | None:
         raise
 
 
+def no_batch(name: str, region: str) -> Mapping | None:
+    """`reconcile`'s Batch lookup for a profile that names no project: a Batch row can't be looked up (logged, left)."""
+    raise LookupError("the profile names no project (its runs' Batch jobs can't be looked up)")
+
+
 def lost_reason(job: Mapping | None) -> tuple[str, int | None] | None:
     """Why a `running` row's run is over, and when it ended, from its Batch job (None: not found); None while the job
     still runs. The reason names the state and the job's last status event, on one line; a cancelled job is just
@@ -998,6 +1015,34 @@ def lost_reason(job: Mapping | None) -> tuple[str, int | None] | None:
     return clip_error(f"lost: {what}" + (f"; last event: {last}" if last else "")), ended
 
 
+def aws_batch_lookup(job_id: str, region: str) -> Mapping | None:
+    """AWS Batch retains ended jobs for a limited time; an empty response is unknown history."""
+    import boto3
+
+    jobs = boto3.client("batch", region_name=region).describe_jobs(jobs=[job_id])["jobs"]
+    return jobs[0] if jobs else None
+
+
+def aws_lost_reason(job: Mapping | None) -> tuple[str, int | None] | None:
+    if job is None:
+        return "lost: AWS Batch job not found (outside retention or deleted)", None
+    state = job.get("status")
+    if state not in ("SUCCEEDED", "FAILED"):
+        return None
+    what = f"lost: AWS Batch job {state}"
+    if state == "SUCCEEDED":
+        what += ", but the run never recorded its end"
+    reason = " ".join((job.get("statusReason") or "").split())
+    ended = job.get("stoppedAt")
+    return clip_error(what + (f"; {reason}" if reason else "")), int(ended // 1000) if ended else None
+
+
+def aws_run_job(row: Mapping) -> str | None:
+    """A recorded AWS run uses its Batch UUID, optionally followed by the secondary meta run's suffix."""
+    rid = row["run_id"].removesuffix("-meta")
+    return rid if re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", rid) else None
+
+
 def reconcile(
     sink: Sink,
     profile: Profile,
@@ -1007,6 +1052,9 @@ def reconcile(
     out: Sink | None = None,
     skip: str | None = None,
     log: Callable[[str], None] | None = None,
+    job_key: Callable[[Mapping], str | None] | None = None,
+    reason: Callable[[Mapping | None], tuple[str, int | None] | None] = lost_reason,
+    iris: Callable[[str, str], tuple[str, int | None] | None] | None = None,
 ) -> list[Lost]:
     """Mark failed the profile store's `running` rows quiet for over `after_s` whose Batch job (`lookup(job_name,
     region)`) has ended: FAILED, deleted or not found, and SUCCEEDED too (its own trap never recorded the success); a
@@ -1014,7 +1062,11 @@ def reconcile(
     cancel (`failed_before`): that run stays `failed`, error `cancelled`. `finished_ts` is the job's end when Batch has
     one, else the row's last write; its running phases close failed then (`cancelled` in their note for a cancel). A job
     still running, or a row naming no job, is left alone; a failed lookup is logged and skipped.
+    A row whose head was an Iris job (`region` `iris:<cluster>`, `iris_cluster`) is looked up with `iris(cluster,
+    job_name)` instead, which says why and when as `lost_reason` does; without `iris` it is left alone.
     Writes go to `out` (default `sink`; `PrintSink` for a dry run); `skip` is the caller's own run. Never alerts."""
+    from .iris_cluster import cluster_of
+
     out, log = out or sink, log or err
     rows = sink.query(f"SELECT run_id, scan, job_name, region, finished_ts, updated_ts FROM scan_runs WHERE store = {lit(profile.store)} "
                       f"AND status = 'running' AND updated_ts < {now - after_s} ORDER BY updated_ts")
@@ -1023,13 +1075,18 @@ def reconcile(
         rid = row["run_id"]
         if rid == skip:
             continue
-        if not row["job_name"] or not row["region"]:
+        key = job_key(row) if job_key else row["job_name"]
+        if not key or not row["region"]:
             log(f"scan-run reconcile: {rid} ({row['scan']}): no Batch job recorded; left running")
             continue
+        cluster = cluster_of(row["region"])
+        if cluster is not None and iris is None:
+            log(f"scan-run reconcile: {rid} ({row['scan']}): an Iris job ({cluster}) and no Iris lookup; left running")
+            continue
         try:
-            why = lost_reason(lookup(row["job_name"], row["region"]))
+            why = iris(cluster, row["job_name"]) if cluster is not None else reason(lookup(key, row["region"]))
         except Exception as e:  # noqa: BLE001 — one row's lookup never stops the others'
-            log(f"scan-run reconcile: {rid} ({row['scan']}): Batch lookup failed: {type(e).__name__}: {e}")
+            log(f"scan-run reconcile: {rid} ({row['scan']}): {'Iris' if cluster else 'Batch'} lookup failed: {type(e).__name__}: {e}")
             continue
         if why is None:
             continue
@@ -1256,23 +1313,29 @@ def recovery_cmd(
 
 @cli.command("reconcile")
 @option("-a", "--after", default="30m", help="Reconcile `running` rows with no write (phase, heartbeat) for this long (N[s|m|h|d]; default 30m: 30 missed heartbeats)")
+@option("-b", "--backend", type=Choice(["gcp", "aws"]), default="gcp", help="The Batch provider whose job state settles the runs (default gcp)")
 @option("-c", "--profile", "profile_path", default=None, help=f"The deployment's profile JSON (default ${PROFILE_ENV})")
 @option("-d", "--d1", default=None, help="D1 database id (default $D1_DB_ID)")
 @option("-K", "--store", "store_key", default=None, help="The store whose runs to reconcile (default the profile's `store`)")
 @option("-n", "--dry-run", is_flag=True, help="Read the record and Batch, print the SQL instead of writing it")
 @option("-s", "--sqlite", default=None, help="Use a local scan-run SQLite database instead of D1")
-def reconcile_cmd(after, profile_path, d1, store_key, dry_run, sqlite) -> None:
+def reconcile_cmd(after, backend, profile_path, d1, store_key, dry_run, sqlite) -> None:
     """Mark failed the `running` runs whose Batch job ended without recording it (maxRunDuration, a lost VM, a delete):
     the error names the job's state and last status event; a cancelled job's run is marked cancelled, unless a step had
-    failed on its own before the cancel. Runs whose job still runs are left alone; no alerts."""
+    failed on its own before the cancel. Runs whose job still runs are left alone; no alerts. A run whose head was an
+    Iris job is looked up on its cluster (`iris_cluster.lookup`); a Batch run, only when the profile names a project."""
+    from . import iris_cluster
+
     profile = load_profile(profile_path)
     if store_key:
         profile = replace(profile, store=store_key)
-    if not profile.project:
-        raise SystemExit("scan-run reconcile: the profile names no project (its runs' Batch jobs can't be looked up)")
     sink = sink_for(False, sqlite, d1)
-    lost = reconcile(sink, profile, _now(), partial(batch_lookup, profile.project), int(duration(after)),
-                     out=PrintSink() if dry_run else None)
+    if backend == "aws":
+        lookup, opts = aws_batch_lookup, {"job_key": aws_run_job, "reason": aws_lost_reason}
+    else:
+        lookup, opts = (partial(batch_lookup, profile.project) if profile.project else no_batch), {}
+    lost = reconcile(sink, profile, _now(), lookup, int(duration(after)), out=PrintSink() if dry_run else None,
+                     iris=iris_cluster.lookup(), **opts)
     err(f"scan-run reconcile: {len(lost)} lost run{'' if len(lost) == 1 else 's'}{' (dry run)' if dry_run else ''}")
 
 
@@ -1443,6 +1506,22 @@ def scan_alert_links(
     scans = base + '/scans'
     links = (("scan", scans + '/' + quote(run_id, safe='')),) if run_id else ()
     return (*links, ("all scans", scans))
+
+
+def batch_job_url(project: str, region: str, job: str) -> str:
+    """A Batch job's console page (the site's `scanRunsModel.batchHref`)."""
+    from urllib.parse import quote
+
+    return f"https://console.cloud.google.com/batch/jobsDetail/regions/{region}/jobs/{job}/details?project={quote(project, safe='')}"
+
+
+def job_scans_url(site_url: str, job: str, region: str | None = None) -> str:
+    """A Batch job's run on the site, by its name: `/scans?job=<name>[&region=<region>]`, which opens the run that job
+    recorded (a compaction's, a merge's: `maint_runs`) once it has, else its Batch console page (`region` and the
+    site's project). The primary store's list: maintenance runs are recorded there."""
+    from urllib.parse import quote
+
+    return f"{site_url.strip().rstrip('/')}/scans?job={quote(job, safe='')}" + (f"&region={quote(region, safe='')}" if region else "")
 
 
 class JobRun:
@@ -1649,42 +1728,50 @@ class JobRun:
         except (KeyError, IndexError, ValueError):
             return None
 
-    def alert(self, level: str, message: str) -> None:
-        """Post a `fail` / `warn` alert through `disk-tree notify`'s channels (or print it, under `DT_ALERTS=stderr`).
+    def alert(self, level: str, message: str, links: Sequence[tuple[str, str]] = (), phase: str | None = None) -> None:
+        """Post a `fail` / `warn` alert through `disk-tree notify`'s channels (or print it, under `DT_ALERTS=stderr`),
+        `links` (`(label, url)`) beside its message: what it names (a skip's lease holder, `scan_steps.busy_links`).
         A `fail` waits for the run's scan-health thread when it groups failures (`nominal.defers_failures`): the report
-        posts it then, unless the run became a reply in a failure thread. Never raises: alerting must never mask the
-        failure it reports."""
+        posts it then, unless the run became a reply in a failure thread. A `warn` about `phase` (a failed soft phase's,
+        from `end`) isn't posted when that phase's channel issue is open and already says it (`nominal.defers_warning`):
+        the run's report counts the run on that message. Never raises: alerting must never mask the failure it reports."""
         try:
-            from .nominal import defers_failures
+            from .nominal import defers_failures, defers_warning
 
             if level == "fail" and defers_failures(self):
                 self.save(deferred_alerts=[*(self.state().get("deferred_alerts") or []), message])
                 err(self.redact(f"alert deferred to the scan-health thread: {message}"))
                 return
+            if level == "warn" and phase and defers_warning(self, phase, self.redact(message)):
+                err(self.redact(f"alert held: the open {phase} issue's message already says it: {message}"))
+                return
         except Exception as e:  # noqa: BLE001 — a broken nominal config posts the alert now
             err(self.redact(f"alert deferral failed (posting now): {type(e).__name__}: {e}"))
-        self.post_alert(level, message)
+        self.post_alert(level, message, links)
 
-    def post_alert(self, level: str, message: str) -> None:
+    def post_alert(self, level: str, message: str, links: Sequence[tuple[str, str]] = ()) -> None:
         """`alert`'s post, now."""
         try:
             from disk_tree.notify import push
 
             label = self.profile.alerts.get("label") or "scan"
-            title = self.redact(f"{'❌' if level == 'fail' else '⚠️'} {label} {self.scan or ''}".rstrip())
+            name = self.redact(f"{label} {self.scan or ''}".rstrip())
+            title = f"{'❌' if level == 'fail' else '⚠️'} {name}"
             message = self.redact(message)
             if (self.env.get(ALERTS_ENV) or "").strip() == "stderr":
-                err(f"alert (suppressed): {title}: {message}")
+                err(f"alert (suppressed): {title}: {message}" + "".join(f" · {label}: {u}" for label, u in links))
                 return
             chans = push.configured(self.env)
             if not chans:
                 err(f"alert (no channel configured): {title}: {message}")
                 return
             url = self.logs_url()
-            links = scan_alert_links(self.env.get("SITE_URL"), self.run_id, self.facts().get("store", "primary"))
-            # The icon says its kind (specs/done/scan-thread-senders.md); the title keeps its emoji for the other channels
-            notice = push.Notice(title, message, url, "task logs" if url else None, 1 if level == "fail" else 0, links, group=self.run_id,
-                                 icon=":x:" if level == "fail" else ":warning:")
+            site = scan_alert_links(self.env.get("SITE_URL"), self.run_id, self.facts().get("store", "primary"))
+            # In Slack its sender says the title, its icon the kind (specs/done/scan-thread-senders.md); the other
+            # channels show the title whole. A bot that can't post as a sender (`nominal.senders: false`) keeps it too.
+            senders = (self.profile.nominal or {}).get("senders", True)
+            notice = push.Notice(title, message, url, "task logs" if url else None, 1 if level == "fail" else 0, site, group=self.run_id,
+                                 icon=":x:" if level == "fail" else ":warning:", sender=name if senders else None, line_links=tuple(links))
             for c, e in push.send(notice, chans, env=self.env, post=push.http_post):
                 err(self.redact(f"alert: {c}: {e or 'sent'}"))
         except Exception as e:  # noqa: BLE001
@@ -1791,7 +1878,7 @@ class JobRun:
         if resume:
             text += f"\nResume: `{resume}`"
         if warn:
-            self.alert("warn", text)
+            self.alert("warn", text, phase=name)
             return 0
         self.save(failed_phase=name)
         self.mark_alerted()  # first: a `finish` racing this post must not send a second
@@ -1983,11 +2070,16 @@ def start_cmd(from_batch, gen, image, job_name, batch_job_name, kind, store_key,
     rec = j.write(at, start=True, job=job, facts=facts, trigger=trigger, trigger_by=trigger_by)
     if rec is not None:
         j.save(region=rec.run.region, job_name=rec.run.job_name)
-        if project := j.profile.project:
-            # earlier runs Batch ended without their exit trap: best-effort, never the run's failure
+        from . import iris_cluster
+
+        project = j.profile.project
+        if project or iris_cluster.cluster_of(rec.run.region):
+            # earlier runs Batch (or Iris, for a head that is an Iris job) ended without their exit trap: best-effort,
+            # never the run's failure
             try:
                 profile = replace(j.profile, store=store_key) if store_key else j.profile
-                reconcile(sink_for(j.dry_run, j.sqlite, j.d1), profile, _now(), partial(batch_lookup, project), skip=j.run_id)
+                reconcile(sink_for(j.dry_run, j.sqlite, j.d1), profile, _now(),
+                          partial(batch_lookup, project) if project else no_batch, skip=j.run_id, iris=iris_cluster.lookup())
             except (Exception, SystemExit) as e:  # noqa: BLE001
                 err(f"scan-run reconcile failed (the run continues): {type(e).__name__}: {e}")
         from .nominal import report_start
@@ -2091,7 +2183,11 @@ def finish_cmd(dag_path, dag_engine, error, cost_labels, rc, profile_path, d1, d
 
         try:
             labels = dict(l.split("=", 1) for l in cost_labels)
-            extra = labelled_cost(j.profile, bf.fetch_jobs(j.profile.project or "", j.profile.regions), labels, _now())
+            # the run's own job is priced as the run's (`own`): never again as one of its labelled jobs; carries and folds it
+            # submitted (`upkeep`) are the generation's, not the run's (specs/scan-cost-by-stage.md)
+            jobs = [x for x in bf.fetch_jobs(j.profile.project or "", j.profile.regions)
+                    if (not run_id or x.get("uid") != run_id) and not (x.get("labels") or {}).get("upkeep")]
+            extra = labelled_cost(j.profile, jobs, labels, _now())
         except Exception as e:  # noqa: BLE001 — the cost is an estimate; the record must still finish
             report_failure(e)
     dag = None
@@ -2179,10 +2275,11 @@ def supervised_finish(ptr: Path, ran: Ran, grace: float) -> None:
 @cli.command('nominal')
 @option('-a', '--adopt-check', is_flag=True, help='Read/verify the configured existing Slack parent and render only missing replies; writes nothing')
 @option('-c', '--profile', 'profile_path', default=None, help=f'The deployment scan-run profile (default ${PROFILE_ENV}); reads its nominal configuration')
+@option('-n', '--dry-run', is_flag=True, help="Converge against the stored state and the channel, reads real (the deployment's own SLACK_BOT_TOKEN): list each write the report would make (deletes, edits as changed lines, posts); none made, no state written")
 @option('-o', '--out', default=None, help='Write the rendered review copy or execution summary to this file')
 @option('-r', '--run-id', default=None, help='Require this authoritative terminal run record to be visible')
 @option('-x', '--execute', is_flag=True, help='Update Slack and persist state (default: render only; no Slack calls or state writes)')
-def nominal_cmd(adopt_check: bool, profile_path: str | None, out: str | None, run_id: str | None, execute: bool) -> None:
+def nominal_cmd(adopt_check: bool, profile_path: str | None, dry_run: bool, out: str | None, run_id: str | None, execute: bool) -> None:
     """Render or converge the deployment's nominal run thread (specs/done/nominal-run-threads.md)."""
     from click import echo
 
@@ -2193,7 +2290,7 @@ def nominal_cmd(adopt_check: bool, profile_path: str | None, out: str | None, ru
         raise ValueError('scan-run nominal: profile has no nominal configuration')
     # An executed report records each reply's link on its run (`scan_runs.thread_url`) where the profile names a D1
     db = (os.environ.get("D1_DB_ID") or "").strip() if execute else ""
-    text = run(p.nominal, os.environ, p.project, run_id, execute, adopt_check, sink=D1Sink(db) if db else None)
+    text = run(p.nominal, os.environ, p.project, run_id, execute, adopt_check, sink=D1Sink(db) if db else None, dry_run=dry_run)
     if out:
         Path(out).write_text(text.rstrip() + '\n')
     else:

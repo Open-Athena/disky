@@ -11,12 +11,14 @@ import { OwnerBar, ownerShares } from './OwnerBar'
 import { useStore } from './store'
 import { listingTime } from './listingTime'
 import { Tooltip } from './Tooltip'
+import { Toggle } from './Toggle'
 import { Loading } from './Busy'
 import { elideMid } from './CopyName'
 import { AssignSelect } from './AssignSelect'
 import { OwnerFactChip } from './OwnerFactChip'
 import { useRowSelection, useRowSelectionKeys } from './rowSelection'
 import { PrefixStageAction, tableCoverItem, useStagedIndex } from './StageAction'
+import { stageRefusal } from './stageRefuse'
 import { actionItem, rowTarget } from './objects'
 import { idleLabel, idleness, readThrough } from './readLens'
 import type { Meta, TreeNode } from './types'
@@ -191,10 +193,13 @@ export function ChildrenTable({ node, segs, scheme, bucketSchemes, scan, flatOk 
   // Rows select (click / shift / ⌘, checkboxes, j/k) into one set keyed by
   // uri; the bar above the table stages or assigns the whole selection at once.
   // Under a filter a row stands for its matches (resolved on the click), never its whole prefix.
-  const acts = (k: TreeNode) => !k.name.startsWith('(')
+  // A path the deployment never stages (`STAGE_REFUSE`: hf's whole repos, `@history/@unlisted`) offers no trash;
+  // on a store without assignment it doesn't select either.
+  const refusal = (k: TreeNode) => (canTrash ? stageRefusal(segsOf(k), k.kind !== 'file') : null)
+  const acts = (k: TreeNode) => !k.name.startsWith('(') && (assigning || !refusal(k))
   const selectable = useMemo(() => shown.filter(acts), [shown])
   const sel = useRowSelection(selectable, uriOfKid)
-  useRowSelectionKeys(sel, 'tbl', 'Children table')
+  const tblFocus = useRowSelectionKeys(sel, 'tbl', 'Children table')
   // Selection survives paging and sort by key, but not a drill: the rows
   // picked under one path (or mode) aren't candidates for a bulk action under another.
   const clearSel = sel.clear
@@ -243,7 +248,7 @@ export function ChildrenTable({ node, segs, scheme, bucketSchemes, scan, flatOk 
     const label = lab?.label ?? k.name
     const fullSegs = lab ? [...segs, ...lab.segs] : kidSegs
     const mark = staged && !synthetic ? staged.markOf(uri, k.kind !== 'file') : null
-    return { k, synthetic, kidSegs, fullSegs, label, count: lab?.count, atLeast: !!lab?.atLeast, uri, to, shares: ownerShares(k), cl, si: selectable.indexOf(k), mark }
+    return { k, synthetic, kidSegs, fullSegs, label, count: lab?.count, atLeast: !!lab?.atLeast, uri, to, shares: ownerShares(k), cl, si: selectable.indexOf(k), mark, refused: synthetic ? null : refusal(k) }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }), [shown, path, scheme, bucketSchemes, ownerIdx, selectable, filter, rowMatches, staged, flat])
   // Every hook above runs on every render: an empty page (a drill can leave
@@ -300,19 +305,15 @@ export function ChildrenTable({ node, segs, scheme, bucketSchemes, scan, flatOk 
   const what = mode === 'folders' ? 'folders' : 'files'
   const where = <code>{pathText(schemeOf(segs), segs, true)}</code>
   const modes = (
-    <span className="gran tbl-modes" role="radiogroup" aria-label="Table rows">
-      {MODES.map(([m, label]) => {
-        const tip = m === 'children' ? <>The rows directly in {where}: its folders and files, as the map draws them.</>
+    <Toggle className="gran tbl-modes" look="pills" aria-label="Table rows" value={mode} onChange={setMode}
+      options={MODES.map(([m, label]) => ({
+        value: m,
+        label,
+        disabled: m !== 'children' && !flatOk,
+        tip: m === 'children' ? <>The rows directly in {where}: its folders and files, as the map draws them.</>
           : !flatOk ? <>The largest {m} anywhere below, however deep: not for this view — {scan ? 'a scoped view (lens, owner, class or name filter) lists only what the scope holds' : 'no scan'}, or a scan indexed before objects were listed.</>
-          : <>The largest {m} anywhere below {where}, however deep, biggest first (up to {LARGEST_MAX.toLocaleString('en-US')}).{m === 'folders' ? ' A folder’s bytes include the folders listed inside it.' : ' Sizes are per path: a cloned or hard-linked file is charged in full, so deleting it can free less.'} Other columns sort the rows listed so far.</>
-        return (
-          <Tooltip key={m} content={tip}>
-            <button type="button" role="radio" aria-checked={mode === m} className={mode === m ? 'on' : ''} disabled={m !== 'children' && !flatOk}
-              onClick={() => setMode(m)}>{label}</button>
-          </Tooltip>
-        )
-      })}
-    </span>
+          : <>The largest {m} anywhere below {where}, however deep, biggest first (up to {LARGEST_MAX.toLocaleString('en-US')}).{m === 'folders' ? ' A folder’s bytes include the folders listed inside it.' : ' Sizes are per path: a cloned or hard-linked file is charged in full, so deleting it can free less.'} Other columns sort the rows listed so far.</>,
+      }))} />
   )
   // A flat mode's state with no rows to show yet (or none at all).
   const flatNote = flat && !shown.length && (
@@ -324,7 +325,7 @@ export function ChildrenTable({ node, segs, scheme, bucketSchemes, scan, flatOk 
   // Folders nest (one listed inside another), so their bytes don't add up: no total there.
   const showTotal = mode !== 'folders'
   return (
-    <section className="children-tbl" onClick={clearOnDeadClick}>
+    <section className="children-tbl" onClick={clearOnDeadClick} {...tblFocus}>
       <div className="pager top">{modes}{pager}</div>
       {flatNote || <StickyTable className="worklist selectable">
         <thead>
@@ -360,7 +361,7 @@ export function ChildrenTable({ node, segs, scheme, bucketSchemes, scan, flatOk 
           </tr>
         </thead>
         <tbody>
-          {rowData.map(({ k, synthetic, kidSegs, fullSegs, label, count, atLeast, uri, to, shares, cl, si, mark }) => {
+          {rowData.map(({ k, synthetic, kidSegs, fullSegs, label, count, atLeast, uri, to, shares, cl, si, mark, refused }) => {
             const rowItem = actionItem(uri, k.kind)
             // A row's hover is intent to act on it (under a filter: its matches are fetched after a short dwell).
             // A flat row brushes the node's child it sits in.
@@ -460,8 +461,9 @@ export function ChildrenTable({ node, segs, scheme, bucketSchemes, scan, flatOk 
                     )}
                     {!synthetic && !filter && (
                       <>
-                        {canTrash && (
-                          <PrefixStageAction item={tableCoverItem(k, kidSegs.join('/'))} scheme={scheme} fmtBytes={fmtBytes} mark={mark} />
+                        {canTrash && (refused
+                          ? <Tooltip placement="right" content={<>Can’t be staged here: {refused}</>}><span className="no-stage">not stageable</span></Tooltip>
+                          : <PrefixStageAction item={tableCoverItem(k, kidSegs.join('/'))} scheme={scheme} fmtBytes={fmtBytes} mark={mark} />
                         )}
                         {assigning && <AssignSelect items={rowItem} assigned={cl?.who ?? null} compact />}
                       </>

@@ -39,7 +39,7 @@ beforeEach(async () => {
     VALUES (?, 1, 'm', 'scan', 0, 0, 'actor', 'real', 100, 200, 'logs', 300, 'pending')`).run(CW_RUN)
   env = {
     DB: db, SESSION_SECRET: 's'.repeat(32), BASE_SCOPE: 'cw', GCP_SA_KEY: 'key', JOB_SA: 'job@example.test', GCP_PROJECT: 'p', BATCH_REGION: 'r', DATA_BUCKET: 'data',
-    SWEEP_IMAGE: 'image', SWEEP_SITE_TOKEN_SECRET: 'site-token', SWEEP_S3_ENDPOINT: 'https://s3.example.test', STORE_SCHEME: 's3://', STORE_BUCKETS: 'b', DIGEST_REAPPLY, STATIC_GEN: 'g',
+    SWEEP_IMAGE: 'image', SWEEP_SITE_TOKEN_SECRET: 'site-token', SWEEP_S3_ENDPOINT: 'https://s3.example.test', SWEEP_S3_SECRETS: '{"AWS_ACCESS_KEY_ID":"cw-s3-access-key-id","AWS_SECRET_ACCESS_KEY":"cw-s3-secret-access-key"}', STORE: 'cw', STORE_SCHEME: 's3://', STORE_BUCKETS: 'b', DIGEST_REAPPLY, STATIC_GEN: 'g',
   }
   token = (await gateFor(env as never)!.mint({ email: 'ops@example.test', scopes: ['cw', 'admin'], name: 'ops', createdBy: 'test', expiresAt: null, maxRedeems: null })).token
 })
@@ -115,6 +115,7 @@ const LIST = 'https://batch.googleapis.com/v1/projects/p/locations/r/jobs?pageSi
 const CW_DRY = 'cw-sweep-dry-20261106-000000z'
 const GCS_DRY = 'gcs-sweep-dry-20261106-000000z'
 const CW_SUMMARY = `https://storage.googleapis.com/storage/v1/b/data/o/${encodeURIComponent(`sweep/cw/runs/${CW_DRY}/would-delete-summary.json`)}?alt=media`
+const CW_PROGRESS = `https://storage.googleapis.com/storage/v1/b/data/o/${encodeURIComponent(`sweep/cw/runs/${CW_DRY}/progress/b.json`)}?alt=media`
 
 /** A dry run still open in D1 whose Batch job has failed: what a jobs read records (closes it) and announces. */
 function openRun(runId: string, logDir: string): void {
@@ -161,7 +162,7 @@ describe('the job lists', () => {
     ])
   })
   it('unset: the run is closed in D1 and announced', async () => {
-    expect(await planSweep()).toEqual([200, [[CW_DRY, 'FAILED']], [LIST, CW_SUMMARY], [[1, '']], [[{ run_id: CW_DRY, ok: false }]]])
+    expect(await planSweep()).toEqual([200, [[CW_DRY, 'FAILED']], [LIST, CW_PROGRESS, CW_SUMMARY], [[1, '']], [[{ run_id: CW_DRY, ok: false }]]])
   })
   it('unset (gcs): the run is closed in D1 and announced', async () => {
     expect(await sweep()).toEqual([200, [[GCS_DRY, 'FAILED']], [LIST], [[1, '']], [[{ run_id: GCS_DRY, ok: false }]]])

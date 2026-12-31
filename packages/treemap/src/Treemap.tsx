@@ -3,6 +3,7 @@ import type { CSSProperties, ReactNode } from 'react'
 import { candidates, type CellText, fitCandidate, inlineRoom } from './cellText'
 import { CONTAINER_BG, contrastEdge, DEFAULT_PALETTE, slotColor } from './colors'
 import { DustHatch } from './DustHatch'
+import { cellDustCount } from './dust'
 import { bandRects, stripeBackground } from './cellPaint'
 import type { FoldedNode, LayoutConfig } from './layout'
 import { cellStroke, flattenPlaced, isFolded, layoutCells, layoutChildren } from './layout'
@@ -167,6 +168,13 @@ export interface TreemapProps<T> {
    * clear of the bar, the rollup and the footer at every width, and goes fullscreen with the map.
    */
   mapOverlay?: ReactNode
+  /**
+   * The top-level cell in the spotlight (e.g. a linked table's hovered row): its ring drawn above every cell, so a
+   * branch whose children cover it, or a cell at the map's edge, still shows it, and the rest of the map dimmed toward
+   * the backdrop. The first top-level cell it accepts is lit. Theme: `--dt-treemap-spotlight-ring` (default
+   * `currentColor`), `--dt-treemap-spotlight-dim` (default `rgba(0, 0, 0, 0.35)`). DOM and canvas renderers alike.
+   */
+  spotlight?: (n: T) => boolean
   /**
    * Right side of the cell size line — e.g. "$1.2/mo". Rendered inline with
    * the size when the cell is big enough to fit a subtitle; `dims` is the
@@ -392,7 +400,11 @@ export interface TreemapProps<T> {
    * per cell, for the 1e3–1e6-cell maps the DOM renderer bogs down on — and
    * hit-tests the retained layout, routing hits into the *same* drill/tooltip
    * handlers. Every surrounding affordance (crumbs, fold slider, drill, pinned
-   * tips, lazy-load) is shared. Canvas parity is still filling in: segments
+   * tips, lazy-load) is shared. The cells under the pointer are ringed as a DOM
+   * consumer's `:hover` rules would: the innermost 2px
+   * (`--dt-treemap-hover-ring`, default `currentColor`; `--dt-treemap-hover-filter`,
+   * default `brightness(1.07)`), each ancestor 1px (`--dt-treemap-hover-trail`,
+   * default 45% `currentColor`). Canvas parity is still filling in: segments
    * (makeup stripes), chain-label text, `cellHref` anchors (its modified and
    * middle clicks still open the link: `cellHref`), and the in-map
    * loading/error overlay are DOM-only for now (the overlay still renders atop
@@ -536,6 +548,7 @@ export function Treemap<T>({
   renderCrumbSuffix,
   renderFooter,
   mapOverlay,
+  spotlight,
   renderCellSubtitle,
   onCellClick,
   cellHref,
@@ -969,6 +982,7 @@ export function Treemap<T>({
     depth: number,
     mode: Tiling,
     parentBw: number,
+    alone: boolean,
   ): ReactNode => {
     const folded = isFolded(kid0)
     // Single-child wrapper chains render as ONE cell labeled `a/…/z`: each
@@ -1076,6 +1090,9 @@ export function Treemap<T>({
     // folded item. Guarded by item count so a very long tail doesn't re-lay on
     // every render; larger tails stay drawn but non-interrogable.
     const foldedNode = folded ? (kid as FoldedNode<T>) : null
+    // The hatch's count, or none: an aggregate that is all its parent shows (its only drawn child, or a collapsed
+    // chain's end) is the parent's whole content and draws plain (`cellDustCount`, as `layoutCells`' `onlyChild`).
+    const dustCount = cellDustCount(foldedNode?.count, style.dustCount, alone || chainLabels !== null)
     const dustHits = foldedNode && dustTexture && foldedNode.children.length > 1
       && Math.min(r.w, r.h) >= 10 && foldedNode.children.length <= 4000
       ? squarify<T>(foldedNode.children, 0, 0, boxW, boxH, getSize)
@@ -1265,7 +1282,7 @@ export function Treemap<T>({
             cells. Its own layer over the paint (fill, bands, makeup stripes), outside the depth fade (only the
             cell's `opacity` dims it), inked black or white against that paint so it reads at any depth.
             Hit-detection (above) maps a hover back to a specific folded item. */}
-        {(foldedNode || style.dustCount !== undefined) && dustTexture && Math.min(r.w, r.h) >= 6 && (
+        {dustCount !== undefined && dustTexture && Math.min(r.w, r.h) >= 6 && (
           <div
             className="dt-treemap-dust"
             style={{ position: 'absolute', inset: paintInset, opacity: style.opacity ?? 1, pointerEvents: 'none' }}
@@ -1273,7 +1290,7 @@ export function Treemap<T>({
             <DustHatch
               w={Math.max(0, boxW - 2 * paintInset)}
               h={Math.max(0, boxH - 2 * paintInset)}
-              count={foldedNode?.count ?? style.dustCount!}
+              count={dustCount}
               ground={style.segments && style.segments.length > 1 && kids.length === 0 && !dust && Math.min(r.w, r.h) >= 18 ? style : { ...style, segments: undefined }}
               alpha={fadeAt(depth) * (style.opacity ?? 1)}
               frame={!!foldedNode && Math.min(r.w, r.h) >= 8}
@@ -1360,7 +1377,7 @@ export function Treemap<T>({
           >
             {kids
               .filter(s => s.w >= 3 && s.h >= 3)
-              .map(s => cell(s.it, isFolded(s.it) ? kidPath : [...kidPath, s.it as T], s, depth + 1, kidsMode, shared ? bw : Infinity))}
+              .map((s, _i, drawn) => cell(s.it, isFolded(s.it) ? kidPath : [...kidPath, s.it as T], s, depth + 1, kidsMode, shared ? bw : Infinity, drawn.length === 1))}
           </div>
         )}
       </CellTag>
@@ -1636,10 +1653,22 @@ export function Treemap<T>({
                 }}
               />
             ))
-          : rects.filter(r => r.w >= 3 && r.h >= 3).map(r => cell(r.it, isFolded(r.it) ? path : [...path, r.it as T], r, 0, rootMode, Infinity))}
+          : rects.filter(r => r.w >= 3 && r.h >= 3).map((r, _i, drawn) => cell(r.it, isFolded(r.it) ? path : [...path, r.it as T], r, 0, rootMode, Infinity, drawn.length === 1))}
         {outlineGroups && size.w > 0 && size.h > 0 && (
           <OutlineOverlay<T> cells={placedCells} width={size.w} height={size.h} groups={outlineGroups} />
         )}
+        {spotlight && (() => {
+          const lit = rects.find(r => !isFolded(r.it) && spotlight(r.it as T))
+          return lit ? (
+            <div className="dt-treemap-spotlight" aria-hidden style={{ position: 'absolute', inset: 0, overflow: 'hidden', pointerEvents: 'none', zIndex: 3 }}>
+              <div style={{
+                position: 'absolute', left: lit.x, top: lit.y, width: lit.w, height: lit.h, boxSizing: 'border-box',
+                border: '2px solid var(--dt-treemap-spotlight-ring, currentColor)',
+                boxShadow: '0 0 0 9999px var(--dt-treemap-spotlight-dim, rgba(0, 0, 0, 0.35))',
+              }} />
+            </div>
+          ) : null
+        })()}
         {branchOutline && <svg className="dt-treemap-branch-frames" width={size.w} height={size.h} aria-hidden style={{ position: 'absolute', inset: 0, pointerEvents: 'none', zIndex: 1 }}>
           {flattenPlaced(placedCells).filter(c => c.hasKids).map((c, i) => <rect key={i} x={c.x + 0.5} y={c.y + 0.5} width={Math.max(0, c.boxW - 1)} height={Math.max(0, c.boxH - 1)} fill="none" stroke={branchOutline} strokeWidth={1} />)}
         </svg>}

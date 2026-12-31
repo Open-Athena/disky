@@ -63,6 +63,11 @@ export const URL_PARAMS: Record<string, UrlParamDoc> = {
     examples: ['none', 'objects', 'bytes', 'byteRate'],
     pages: ['/staged', '/runs'],
   },
+  be: {
+    label: 'Backend',
+    description: 'Pins this session to a backend where VM mode is on: `vm` answers the map from `vmd` (an in-memory server over every scan), `idx` from the indexes. It re-pins the session (a cookie), stays in the URL while pinned `vm` so the links the page builds keep it, and rides on the page\'s `/api/` requests. The top bar\'s badge says which backend answered. Ignored where VM mode is off. When absent, the session keeps its pin (new sessions: `idx`, unless the deployment moves a share to `vm`).',
+    examples: ['vm', 'idx'],
+  },
   before: {
     hidden: true,
     label: 'Fixture compare from',
@@ -183,6 +188,11 @@ export const URL_PARAMS: Record<string, UrlParamDoc> = {
     hidden: true,
     label: 'Diff start (legacy)',
     description: 'Legacy spelling of a pinned diff start (a scan id, as once used on `/names`). It is folded into `d` and rewritten on load.',
+  },
+  g: {
+    label: 'Bucket group',
+    description: 'Shows one of the store\'s named bucket groups (its `groups` config) as the map\'s root: the group\'s buckets alone, its size, objects, diff and size over time their sums. Drilling into a bucket keeps it in the crumbs (root › group › bucket); it acts at the root only. When absent, the root shows every bucket.',
+    examples: ['pool-a'],
   },
   iec: {
     label: 'Binary units',
@@ -455,7 +465,7 @@ export const URL_PARAMS: Record<string, UrlParamDoc> = {
   },
   st: {
     label: 'Run status',
-    description: 'Lists only the scan runs with this outcome, and charts only those: `attention` (failed, or published with its data or serving short), `succeeded`, `partial` (only a side step failed), `passing` (a check failed, and the same check has passed in a later run), `incomplete`, `behind` (search behind), `recovered`, `failed`, `running` or `nop`. When absent (or for any other value), every run is listed.',
+    description: 'Lists only the scan runs with this outcome, and charts only those: `attention` (failed, or published with its data or serving short), `succeeded`, `partial` (only a side step failed), `passing` (a check failed, and the same check has passed in a later run), `known` (its only open issues are accepted, known gaps), `incomplete`, `behind` (search behind), `recovered`, `failed`, `running` or `nop`. When absent (or for any other value), every run is listed.',
     examples: ['attention', 'partial', 'passing', 'recovered'],
     pages: ['/scans'],
   },
@@ -506,6 +516,11 @@ export const URL_PARAMS: Record<string, UrlParamDoc> = {
     label: 'Section in view',
     description: 'The section the page is scrolled to, written as the reader scrolls (unless the scroll-spy is turned off) and scrolled to on load. On the map: `map`, `table`, `time` (size over time), `diff`, `mtime` (bytes by modification date). On `/staged`: a batch (`batch-12`) or `runs`; an older `#batch-12` link is rewritten to it, and also opens that batch. The one-letter codes briefly written on 2026-11-11 (`v=o`, `v=b12`) are read too. When absent, the page opens at its top.',
     examples: ['d', 'o', 'b12', 'r'],
+  },
+  via: {
+    label: 'Agent tab',
+    description: '`agent` marks this tab as an agent\'s (an agent checking the site in someone\'s browser): the tab keeps the mark until it closes, and its visits are logged and posted to the admin channel as the agent\'s, apart from the person\'s own. Any other value clears the mark. It is removed from the address bar on load.',
+    examples: ['agent'],
   },
   w: {
     label: 'Run window',

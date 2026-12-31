@@ -266,6 +266,19 @@ def test_record_start_phases_exit():
 
 
 
+def test_a_runs_first_write_starts_it_even_a_phase():
+    """A step's phase record that comes before any start (its head never recorded) creates the run started: at the
+    phase's stated begin, else now; a later start doesn't move it."""
+    s = sink()
+    t0 = ts("2026-11-28T15:56:32")
+    record(s, PROFILE, "2026-11-28", "box-1", t0 + 40, store=STORE, phase="listing", began=t0 + 5)
+    record(s, PROFILE, "2026-11-28", "box-1", t0 + 60, store=STORE, start=True)
+    record(s, PROFILE, "2026-11-28", "box-2", t0 + 40, store=STORE, phase="listing")
+    assert rows(s, "SELECT run_id, status, started_ts - %d FROM scan_runs ORDER BY run_id" % t0) == [
+        ("box-1", "running", 5),
+        ("box-2", "running", 40),
+    ]
+
 def test_record_trigger():
     """What started the run: set at start, kept by the later writes (which don't state it)."""
     s = sink()
@@ -359,9 +372,10 @@ def test_record_start_with_a_job_not_yet_running_keeps_the_start():
 
 
 def test_record_nop_and_first_call_without_start():
+    """A first call that isn't a start still starts the run (`nominal` orders runs by their start)."""
     s = sink()
     record(s, PROFILE, "2026-10-08", "uid-3", 500, nop=True)
-    assert rows(s, "SELECT status, started_ts, finished_ts FROM scan_runs") == [("nop", None, 500)]
+    assert rows(s, "SELECT status, started_ts, finished_ts FROM scan_runs") == [("nop", 500, 500)]
 
 
 def test_record_dry_run_prints_the_sql(capsys):
@@ -942,6 +956,32 @@ def test_reconcile_marks_runs_whose_batch_job_ended_failed():
     assert calls == [("j-live", "r1"), ("j-broken", "r1")]
 
 
+def test_reconcile_looks_an_iris_heads_job_up_on_its_cluster():
+    """A run whose head was an Iris job (`region` `iris:<cluster>`) goes to the Iris lookup, never Batch's; without one
+    it's left running."""
+    s = sink()
+    t0 = ts("2026-10-18T07:01:00")
+    now, old = t0 + 86400, t0 + 86400 - 7200
+    for rid, job, region in (("killed", "/disky/k", "iris:cw-x"), ("live", "/disky/l", "iris:cw-x"), ("batch", "j-live", "r1")):
+        s.execute([scan_runs.run_sql(Run(rid, "2026-10-18T0701", "scan", "running", started_ts=t0, job_name=job, region=region), old)])
+    batch: list[tuple[str, str]] = []
+    iris: list[tuple[str, str]] = []
+
+    def iris_lookup(cluster: str, job: str):
+        iris.append((cluster, job))
+        return {"/disky/k": ("cancelled", t0 + 600), "/disky/l": None}[job]
+
+    said: list[str] = []
+    lost = scan_runs.reconcile(s, PROFILE, now, fake_batch(batch), log=said.append, iris=iris_lookup)
+    assert (batch, iris) == ([("j-live", "r1")], [("cw-x", "/disky/k"), ("cw-x", "/disky/l")])
+    assert lost == [scan_runs.Lost("killed", "2026-10-18T0701", "cancelled", t0 + 600, None, "cancelled")]
+    assert rows(s, "SELECT run_id, status, error, finished_ts FROM scan_runs ORDER BY run_id") == [
+        ("batch", "running", None, None), ("killed", "cancelled", "cancelled", t0 + 600), ("live", "running", None, None)]
+    said.clear()
+    assert scan_runs.reconcile(s, PROFILE, now, fake_batch(batch), log=said.append) == []
+    assert said == ["scan-run reconcile: live (2026-10-18T0701): an Iris job (cw-x) and no Iris lookup; left running"]
+
+
 def test_reconcile_threshold_skip_and_dry_run(capsys):
     s, now = reconcile_fixture()
     before = rows(s, "SELECT * FROM scan_runs ORDER BY run_id")
@@ -1070,9 +1110,77 @@ def test_reconcile_cli_store_and_threshold(tmp_path, monkeypatch):
         ("m1", "failed", 1000, 2800),
         ("p1", "running", None, 1000),
     ]
+    # no project: a Batch run can't be looked up (logged, left running); an Iris run's head still could be
     profile.write_text(json.dumps({"store": "primary"}))
-    r = CliRunner().invoke(cli, base)
-    assert (r.exit_code, str(r.exception)) == (1, "scan-run reconcile: the profile names no project (its runs' Batch jobs can't be looked up)")
+    said: list[str] = []
+    monkeypatch.setattr(scan_runs, "err", said.append)
+    r = CliRunner().invoke(cli, [*base, "-a", "20m"])
+    assert (r.exit_code, r.exception, said) == (0, None, [
+        "scan-run reconcile: p1 (2026-10-18T0701): Batch lookup failed: LookupError: the profile names no project (its runs' Batch jobs can't be looked up)",
+        "scan-run reconcile: 0 lost runs",
+    ])
+
+
+@pytest.mark.parametrize("state", ["SUBMITTED", "PENDING", "RUNNABLE", "STARTING", "RUNNING"])
+def test_aws_reconcile_keeps_live_jobs(state):
+    assert scan_runs.aws_lost_reason({"status": state}) is None
+
+
+def test_aws_reconcile_terminal_facts_and_unknown_retention():
+    assert scan_runs.aws_lost_reason({
+        "status": "FAILED", "statusReason": "Job attempt duration\nexceeded timeout", "stoppedAt": 1234567,
+    }) == ("lost: AWS Batch job FAILED; Job attempt duration exceeded timeout", 1234)
+    assert scan_runs.aws_lost_reason({"status": "SUCCEEDED", "stoppedAt": 2345678}) == (
+        "lost: AWS Batch job SUCCEEDED, but the run never recorded its end", 2345,
+    )
+    assert scan_runs.aws_lost_reason(None) == (
+        "lost: AWS Batch job not found (outside retention or deleted)", None,
+    )
+
+
+def test_aws_reconcile_cli_uses_batch_id_for_meta_and_preserves_other_store(tmp_path, monkeypatch):
+    rid = "12345678-1234-1234-1234-123456789abc"
+    profile = tmp_path / "scan-runs.json"
+    profile.write_text(json.dumps({"store": "primary"}))
+    db = tmp_path / "runs.sqlite"
+    s = SqliteSink(db, ddl=DDL)
+    for run_id, store in [(rid, "primary"), (f"{rid}-meta", "meta")]:
+        s.execute([scan_runs.run_sql(Run(run_id, "2026-10-18T0701", "scan", "running", store=store,
+                                         region="us-east-1", started_ts=900), 1000)])
+        s.execute([scan_runs.phase_sql(run_id, Phase("index", 0, 950, None, "running"))])
+    lookups = []
+
+    def lookup(job_id, region):
+        lookups.append((job_id, region))
+        return {"status": "FAILED", "statusReason": "Job attempt duration exceeded timeout", "stoppedAt": 1200000}
+
+    monkeypatch.setattr(scan_runs, "aws_batch_lookup", lookup)
+    monkeypatch.setattr(scan_runs, "_now", lambda: 3000)
+    args = ["reconcile", "-b", "aws", "-c", str(profile), "-s", str(db), "-K", "meta"]
+    before = rows(s, "SELECT * FROM scan_runs ORDER BY run_id")
+    dry = CliRunner().invoke(cli, [*args, "-n"])
+    assert (dry.exit_code, dry.exception) == (0, None)
+    assert rows(s, "SELECT * FROM scan_runs ORDER BY run_id") == before
+    result = CliRunner().invoke(cli, args)
+    assert (result.exit_code, result.exception, result.stdout) == (0, None, "")
+    assert lookups == [(rid, "us-east-1"), (rid, "us-east-1")]
+    assert rows(s, "SELECT run_id, status, finished_ts, failed_phase FROM scan_runs ORDER BY run_id") == [
+        (rid, "running", None, None), (f"{rid}-meta", "failed", 1200, "index"),
+    ]
+    assert rows(s, "SELECT run_id, status, finished_ts FROM scan_run_phases ORDER BY run_id") == [
+        (rid, "running", None), (f"{rid}-meta", "failed", 1200),
+    ]
+    again = CliRunner().invoke(cli, args)
+    assert (again.exit_code, again.exception, again.stdout) == (0, None, "")
+    assert lookups == [(rid, "us-east-1"), (rid, "us-east-1")]
+
+
+def test_aws_job_id_rejects_non_batch_runs():
+    assert [scan_runs.aws_run_job({"run_id": rid}) for rid in [
+        "12345678-1234-1234-1234-123456789abc", "12345678-1234-1234-1234-123456789abc-meta", "local-run", "task-id-meta",
+    ]] == ["12345678-1234-1234-1234-123456789abc", "12345678-1234-1234-1234-123456789abc", None, None]
+
+
 def test_one_verified_repair_can_link_multiple_scans_without_rewriting_failures():
     s, job = recovery_fixture()
     record(s, PROFILE, '2026-10-09', 'second', 100, start=True)

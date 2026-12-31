@@ -428,6 +428,51 @@ def test_success_requires_live_build_and_exact_entry_asset(tmp_path, monkeypatch
         })]
 
 
+@pytest.mark.parametrize('last, seen', [
+    (f'{"b" * 40} 2026-12-02T04:20:00Z', 'b' * 12),
+    ('', 'no x-disky-build header'),
+    (502, 'HTTP 502'),
+])
+def test_finish_waits_minutes_for_the_live_build_and_names_what_it_last_read(tmp_path, monkeypatch, last, seen):
+    """A prod alias can lag Cloudflare's readback by over a minute (cw's prod release 46811173902): `finish` reads the
+    host's build header every 5 s for 5 minutes, through a stale build or a host not answering yet, and a refusal
+    names what it last read."""
+    from io import BytesIO
+    receipt = {'repository': REPO, 'id': 73, 'run_url': f'https://github.com/{REPO}/actions/runs/123',
+               'mode': 'prod', 'sha': SHA, 'project': 'oa-hf-usage', 'host': 'hf.oa.dev', 'entry_assets': {}}
+    path = tmp_path / 'receipt.json'
+    path.write_text(dumps(receipt))
+    monkeypatch.setattr(release, 'pages', lambda path: {'canonical_deployment': readback(SHA)})
+    monkeypatch.setattr(release, 'api', lambda path, body=None: None)
+    slept, urls, served = [], [], []
+    monkeypatch.setattr(release, 'sleep', slept.append)
+
+    def urlopen(request, timeout):
+        urls.append(request.full_url)
+        build = served.pop(0)
+        if isinstance(build, int):
+            raise release.HTTPError(request.full_url, build, 'Bad Gateway', {}, None)
+        response = BytesIO(b'')
+        response.headers = {'x-disky-build': build} if build else {}
+        return response
+
+    monkeypatch.setattr(release, 'urlopen', urlopen)
+    stale = f'{"b" * 40} 2026-12-02T04:20:00Z'
+    served[:] = [stale] * 13 + [502, f'{SHA} 2026-12-02T04:38:29Z']
+    result = CliRunner().invoke(release.main, ['finish', str(path)], env={'GITHUB_RUN_ID': '123'})
+    assert (result.exit_code, slept) == (0, [5] * 14)
+    assert urls == [f'https://hf.oa.dev/api/health?release-check=123-{i}' for i in range(15)]
+    assert loads(path.read_text())['cloudflare_deployment'] == 'cf73'
+
+    path.write_text(dumps(receipt))
+    served[:], slept[:], urls[:] = [stale] * 60 + [last], [], []
+    result = CliRunner().invoke(release.main, ['finish', str(path)], env={'GITHUB_RUN_ID': '123'})
+    assert (result.exit_code, result.output, len(urls), slept) == (
+        1, f'Error: Live host did not return the requested build {SHA[:12]} (last read: {seen})\n', 61, [5] * 60,
+    )
+    assert loads(path.read_text()) == receipt
+
+
 def test_wrong_cloudflare_account_refused_before_any_request(monkeypatch):
     monkeypatch.setenv('CLOUDFLARE_ACCOUNT_ID', 'different-account')
     with pytest.raises(ClickException) as error:
@@ -726,7 +771,7 @@ def test_setup_plan_is_scoped_and_disabled_without_extra_approval_clicks(tmp_pat
     assert loads(result.output) == loads(output.read_text()) == expected
 
 
-def test_live_get_retries_a_transient_404_5xx_or_reset_but_not_another_4xx(monkeypatch):
+def test_live_get_retries_a_transient_404_5xx_or_reset_but_not_another_4xx(monkeypatch, capsys):
     from io import BytesIO
     from urllib.error import HTTPError
     answers = {'https://h/a.js': [404, 500, 'reset', 502, b'42'], 'https://h/b.js': [403, b'never']}
@@ -750,9 +795,39 @@ def test_live_get_retries_a_transient_404_5xx_or_reset_but_not_another_4xx(monke
     with pytest.raises(HTTPError) as error:
         release.live_get('https://h/b.js')
     assert (error.value.code, asked) == (403, ['https://h/a.js'] * 5 + ['https://h/b.js'])
+    assert capsys.readouterr().err.splitlines() == [
+        'https://h/a.js: HTTP 404; again in 10 s (1/30)',
+        'https://h/a.js: HTTP 500; again in 10 s (2/30)',
+        'https://h/a.js: ConnectionResetError; again in 10 s (3/30)',
+        'https://h/a.js: HTTP 502; again in 10 s (4/30)',
+    ]
 
 
-def test_build_header_poll_waits_out_a_5xx_and_a_reset(tmp_path, monkeypatch):
+def test_live_get_waits_five_minutes_for_a_new_asset_then_raises(monkeypatch):
+    """A new entry asset 404'd for over 60 s after the build header matched (gcs's dev release 51829502724): `live_get`
+    reads it every 10 s for 5 minutes, as `finish` waits for the build header, then raises the last answer."""
+    from io import BytesIO
+    from urllib.error import HTTPError
+    answers, slept = [], []
+
+    def urlopen(request, timeout):
+        answer = answers.pop(0)
+        if isinstance(answer, int):
+            raise HTTPError(request.full_url, answer, 'status', {}, None)
+        return BytesIO(answer)
+
+    monkeypatch.setattr(release, 'urlopen', urlopen)
+    monkeypatch.setattr(release, 'sleep', slept.append)
+    answers[:] = [404] * 30 + [b'42']
+    assert (release.live_get('https://h/a.js'), slept) == (b'42', [10] * 30)
+    answers[:], slept[:] = [404] * 31 + [b'never'], []
+    with pytest.raises(HTTPError) as error:
+        release.live_get('https://h/a.js')
+    assert (error.value.code, slept, answers) == (404, [10] * 30, [b'never'])
+
+
+def test_build_header_poll_waits_out_a_5xx_a_404_and_a_reset(tmp_path, monkeypatch):
+    """A dev alias can 404 `/api/health` just after the upload (cw's dev release 48104572204): read again, as `live_get` does."""
     from io import BytesIO
     from urllib.error import HTTPError
     receipt = {'repository': REPO, 'id': 73, 'run_url': f'https://github.com/{REPO}/actions/runs/123',
@@ -766,7 +841,7 @@ def test_build_header_poll_waits_out_a_5xx_and_a_reset(tmp_path, monkeypatch):
     }})
     monkeypatch.setattr(release, 'api', lambda path, body=None: None)
     monkeypatch.setattr(release, 'sleep', lambda s: None)
-    health = [503, 'reset']
+    health = [503, 404, 'reset']
     asked = []
 
     def urlopen(request, timeout):
@@ -783,4 +858,4 @@ def test_build_header_poll_waits_out_a_5xx_and_a_reset(tmp_path, monkeypatch):
 
     monkeypatch.setattr(release, 'urlopen', urlopen)
     result = CliRunner().invoke(release.main, ['finish', str(path)], env={'GITHUB_RUN_ID': '123'})
-    assert (result.exit_code, asked) == (0, ['https://hf.oa.dev/api/health'] * 3 + ['https://hf.oa.dev/assets/app.js'])
+    assert (result.exit_code, asked) == (0, ['https://hf.oa.dev/api/health'] * 4 + ['https://hf.oa.dev/assets/app.js'])

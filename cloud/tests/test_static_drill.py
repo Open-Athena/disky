@@ -10,6 +10,7 @@ import re
 import shutil
 from itertools import groupby
 from pathlib import Path
+from types import SimpleNamespace
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -573,6 +574,66 @@ def test_history_table_equals_rows(world, tmp_path):
     assert sorted(got.to_pylist(), key=key) == sorted(want.to_pylist(), key=key)
 
 
+def _history_tiers(root: Path, tiers: int, files: int) -> list[str]:
+    """`tiers` suffix tier dirs of `files` one-group files each (`sx/sNNNN.parquet` + `sidecar.parquet`). Every file holds
+    a row under `ant`, `bee` and `beehive` and one outside them (`zzz`), so every file's span meets every term; the second
+    tier repeats the first tier's first `ant` row with an earlier `vt`."""
+    dirs = []
+    for k in range(tiers):
+        d = root / f"tier{k}"
+        (d / "sx").mkdir(parents=True)
+        side = []
+        for i in range(files):
+            vf = 1_700_000_000_000 + (k * files + i) * 1000
+            rows = [(f"{s}{k}{i:04d}", f"p/{s}/{i}", f"u{i % 3}", vf, vf + 86_400_000) for s in ("ant", "bee", "beehive", "zzz")]
+            if k == 1 and i == 0:
+                rows.append(("ant00000", "p/ant/0", "u0", 1_700_000_000_000, 1_700_000_000_000 + 3_600_000))
+            rows.sort()
+            f = f"sx/s{i:04d}.parquet"
+            pq.write_table(pa.table({
+                "s": [r[0] for r in rows], "depth": pa.array([3] * len(rows), pa.uint8()), "path": [r[1] for r in rows],
+                "usr": [r[2] for r in rows], "vf": pa.array([r[3] for r in rows], pa.timestamp("ms", tz="UTC")),
+                "vt": pa.array([r[4] for r in rows], pa.timestamp("ms", tz="UTC")), "size": [len(r[1]) for r in rows],
+                "n_files": [1] * len(rows),
+            }, schema=sn.SX_SCHEMA), d / f)
+            side.append({"file": f, "s_min": rows[0][0], "s_max": rows[-1][0]})
+        pq.write_table(pa.Table.from_pylist(side), d / "sidecar.parquet")
+        dirs.append(str(d))
+    return dirs
+
+
+def test_history_table_bounded_open_files(tmp_path):
+    """New member history over many suffix files stays within a low open-file limit, and still reads exactly each top
+    term's rows (`beehive` within `bee`; `zzz` outside), the smallest `vt` of a row two tiers hold. cw's drill ran out of
+    descriptors with one scan per (file, term) pair, each holding its file open to the statement's end (2026-12-27)."""
+    import subprocess
+    import sys
+
+    dirs = _history_tiers(tmp_path, tiers=2, files=100)
+    out = tmp_path / "history.parquet"
+    code = f"""
+import resource
+import duckdb
+import pyarrow.parquet as pq
+from dt_cloud import static_drill as sd
+resource.setrlimit(resource.RLIMIT_NOFILE, (128, resource.getrlimit(resource.RLIMIT_NOFILE)[1]))
+sd.HISTORY_SCANS = 3
+con = duckdb.connect(config={{"threads": 4}})
+pq.write_table(sd.history_table(con, {dirs!r}, ["ant", "bee", "beehive"]), {str(out)!r})
+"""
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr[-1500:]
+    want = []
+    for k in range(2):
+        for i in range(100):
+            vf = 1_700_000_000 + (k * 100 + i)
+            for s in ("ant", "bee", "beehive"):
+                vt = 1_700_000_000 + 3_600 if (k, i, s) == (0, 0, "ant") else vf + 86_400
+                want.append({"s": f"{s}{k}{i:04d}", "depth": 3, "path": f"p/{s}/{i}", "usr": f"u{i % 3}", "vf": vf, "vt": vt,
+                             "size": len(f"p/{s}/{i}"), "n_files": 1})
+    assert pq.read_table(out).to_pylist() == sorted(want, key=lambda r: (r["s"], r["path"], r["usr"], r["vf"]))
+
+
 def _tree(d: Path, drop: set[str] = frozenset({"s"})) -> dict[str, object]:
     """A drill dir's files: bytes, but `meta*.json` parsed, its build times (`s`) dropped."""
     def strip(x):
@@ -851,6 +912,56 @@ def test_span_cache_is_bounded(world, run_rg, tmp_path, monkeypatch, i):
     rebuild(tmp_path / "capped")
     assert _tree(tmp_path / "capped", drop={"s", "reads"}) == _tree(tmp_path / "unbounded", drop={"s", "reads"})
     assert (len(held) > 0, max(held, default=0) <= 2) == (True, True)
+
+
+@pytest.mark.parametrize("threads", [0, 8])
+@pytest.mark.parametrize("i", range(len(DAYS) - BASE), ids=lambda i: f"run{i + 1}")
+def test_footer_and_index_caches_are_bounded(world, run_rg, tmp_path, monkeypatch, i, threads):
+    """A run's drill is the same files, byte for byte, with the data files' footers held to a few hundred bytes (each read
+    evicting the last: fetched and parsed again) and one index row group per group file, as unbounded; after each probe pass
+    the footers' charged bytes are within the cap (or one file's alone), and the refetches are counted."""
+    rebuild = world["rebuilds"][i]
+    rebuild(tmp_path / "unbounded", threads=threads)
+    seen: list[tuple] = []
+    probe = sd._probe
+
+    def spy(con, probes, reads, kind, log=sd.err):
+        probe(con, probes, reads, kind, log)
+        f = reads.footers
+        seen.append((f.size <= f.cap or len(f) == 1, f.cap, max((len(gf._entries) + len(gf._peeked) for _, gf in reads.items if gf is not None), default=0)))
+
+    monkeypatch.setattr(sd, "FOOTER_CACHE_BYTES", 300)
+    monkeypatch.setattr(sd, "INDEX_CACHE", 1)
+    monkeypatch.setattr(sd, "_probe", spy)
+    refetches = []
+    close = sd.TierReads.close
+
+    def counted(self):
+        refetches.append(self.footers.stats["footer_refetches"] + self.footers.stats["meta_reparses"])
+        close(self)
+
+    monkeypatch.setattr(sd.TierReads, "close", counted)
+    rebuild(tmp_path / "capped", threads=threads)
+    assert _tree(tmp_path / "capped", drop={"s", "reads"}) == _tree(tmp_path / "unbounded", drop={"s", "reads"})
+    assert [(ok, cap, n <= 1) for ok, cap, n in seen] == [(True, 300, True)] * len(seen)
+    assert (len(seen) > 0, sum(refetches) > 0) == (True, True)
+
+
+def test_footer_cache_evicts_least_recently_used_by_charged_bytes():
+    """Footers are charged their bytes, a parsed one `META_PARSE_FACTOR` × its serialized size more; past the cap the least
+    recently used go (never the newest), and reading one again is a counted refetch."""
+    c = sd.FooterCache(100)
+    for k in "abc":
+        c.put(k, (0, b"x" * 40))
+    assert (list(c._d), c.size, c.stats["footer_evictions"]) == (["b", "c"], 80, 1)
+    assert c.footer("b", lambda: (0, b"")) == (0, b"x" * 40)
+    assert c.footer("a", lambda: (0, b"y" * 40)) == (0, b"y" * 40)
+    assert (list(c._d), c.size, dict(c.stats)) == (["b", "a"], 80, {"footer_evictions": 2, "footer_refetches": 1, "footer_refetch_bytes": 40})
+    md = SimpleNamespace(serialized_size=2)
+    assert c.meta("b", lambda: (0, b""), lambda foot: md) is md
+    assert (list(c._d), c.size) == (["a", "b"], 80 + 2 * sd.META_PARSE_FACTOR)
+    c.put("d", (0, b"z" * 200))
+    assert (list(c._d), c.size) == (["d"], 200)
 
 
 def test_settle_chunks():

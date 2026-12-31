@@ -6,12 +6,14 @@ import datetime as dt
 import json
 import os
 import signal
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from click.testing import CliRunner
 
+from dt_cloud import heartbeat
 from dt_cloud import scan_head as H
 from dt_cloud.cli import main
 from dt_cloud.scan_backend import Backend
@@ -316,6 +318,37 @@ def test_head_takes_cost_labels_from_the_profiles_env(tmp_path):
         {"app": "disky", "deployment": "fix", "component": "scan", "scan_id": "2026-10-16t1200"}, "app=disky,deployment=fix")
 
 
+def test_a_batch_heads_tasks_carry_its_run(tmp_path):
+    """A head running as a Batch job labels its tasks `scan_run` (its job's uid, lowercased) and exports `SCAN_RUN_ID` into
+    their env, so the jobs a step submits (static names' append, drill, …: `cost_labels.label_batch_spec`) carry it too
+    and the run's cost sums them (specs/scan-cost-by-stage.md)."""
+    prof = tmp_path / "p.yml"
+    prof.write_text(f"deployment: fix\nexecutor: {{kind: local}}\nwork: {tmp_path}/nf\ndata: {tmp_path}/data\n"
+                    "layout: {layer2: 'l2/{scan}/', snapshots: ''}\nsources: [s3://a]\n"
+                    "skip: [static-names, digest, interval-store, warm-cache, probe]\n"
+                    "options: {list: {import: true}}\nenv: {DISKY_LABELS: 'app=disky,deployment=fix'}\n")
+    launch = tmp_path / "launch"
+    env = {"SNAP_ID": "2026-10-16T1200", "GEN": "G1", "DT_JOB_START": "100", "DT_RECORD": "off",
+           "BATCH_JOB_UID": "fix-usage-snapshot-2-5f3a1c9e-0b1d-4e7a0"}
+    assert H.head(prof, NF, launch, dry_run=True, env=env) == 0
+    params = json.loads((launch / "params.json").read_text())
+    assert params["labels"] == {"app": "disky", "deployment": "fix", "component": "scan", "scan_id": "2026-10-16t1200",
+                                "scan_run": "fix-usage-snapshot-2-5f3a1c9e-0b1d-4e7a0"}
+    assert (launch / "run.config").read_text().split("\n")[1:3] == [
+        "    DT_RUN_ID = 'fix-usage-snapshot-2-5f3a1c9e-0b1d-4e7a0'", "    SCAN_RUN_ID = 'fix-usage-snapshot-2-5f3a1c9e-0b1d-4e7a0'"]
+
+
+def test_a_runs_jobs_are_priced_by_its_scan_run():
+    """`finish -l`: a recorded google-batch run prices the jobs labelled with its run (its tasks and what they submitted);
+    an unrecorded one its session's tasks; a local executor none."""
+    from types import SimpleNamespace as NS
+
+    backend = H.NextflowBackend(NF)
+    run = lambda kind, run_id: NS(profile=NS(executor=NS(kind=kind)), run_id=run_id, session="s1")  # noqa: E731
+    assert [backend.cost(run("google-batch", "Fix-Usage-1")), backend.cost(run("google-batch", "")), backend.cost(run("local", "r"))] == [
+        ["-l", "scan_run=fix-usage-1"], ["-l", "nf-session=s1"], []]
+
+
 def test_a_tasks_labels_are_the_heads_on_its_job_and_its_allocation():
     """Nextflow builds each task's Batch job, so no spec of ours is asserted: `base.config` hands nf-google the head's
     `params.labels` (above) + the session + the step as `process.resourceLabels`, which the pinned plugin puts on the
@@ -365,7 +398,7 @@ def test_head_records_into_the_profiles_database_and_store(tmp_path, monkeypatch
         return record_sql(rec, now)
 
     monkeypatch.setattr(scan_runs, "record_sql", spy)
-    monkeypatch.setattr(H.subprocess, "Popen", lambda argv, **kw: SimpleNamespace(pid=0, wait=lambda timeout=None: 0))
+    monkeypatch.setattr(H.subprocess, "Popen", lambda argv, **kw: SimpleNamespace(pid=0, stdout=BytesIO(), wait=lambda timeout=None: 0))
     assert H.head(prof, NF, tmp_path / "launch") == 0
     assert (runs_written[0], runs_written[-1][:2], set(dbs)) == (
         ("2026-10-16T1200", "meta", "running", "schedule"), ("2026-10-16T1200", "meta"), {"db-from-profile"})
@@ -418,7 +451,7 @@ def test_head_stores_the_dag_before_the_run(tmp_path, monkeypatch):
         return SimpleNamespace(returncode=0)
 
     monkeypatch.setattr(H.subprocess, "run", preview)
-    monkeypatch.setattr(H.subprocess, "Popen", lambda argv, **kw: events.append("nextflow run") or SimpleNamespace(pid=0, wait=lambda timeout=None: 0))
+    monkeypatch.setattr(H.subprocess, "Popen", lambda argv, **kw: events.append("nextflow run") or SimpleNamespace(pid=0, stdout=BytesIO(), wait=lambda timeout=None: 0))
     assert H.head(prof, nf_dir, launch) == 0
     assert previews == [H.preview_argv(nf_dir, launch)]
     assert previews[0][-3:] == ["-preview", "-with-dag", str(launch / "dag-preview.mmd")]
@@ -466,7 +499,7 @@ def test_head_publishes_cache_hits_while_nextflow_is_running(tmp_path, monkeypat
                 raise H.subprocess.TimeoutExpired(argv, timeout)
             return 0
 
-        return SimpleNamespace(pid=0, wait=wait)
+        return SimpleNamespace(pid=0, stdout=BytesIO(), wait=wait)
 
     monkeypatch.setattr(H, '_record', record)
     monkeypatch.setattr(H, 'publish_reports', lambda *args: [])
@@ -502,7 +535,7 @@ def test_head_publishes_independent_failed_and_resumed_ownership_receipts(tmp_pa
         code = next(codes)
         (launch / 'trace.tsv').write_text('task_id\thash\tnative_id\tname\tstatus\texit\tworkdir\n'
                                           f'1\tab/cccccc\t-\tindex\t{"FAILED" if code else "CACHED"}\t{code}\t{task_dir}\n')
-        return SimpleNamespace(pid=0, wait=lambda timeout: code)
+        return SimpleNamespace(pid=0, stdout=BytesIO(), wait=lambda timeout: code)
 
     monkeypatch.setattr(H.subprocess, 'Popen', popen)
     for store, run in [('primary', 'run-1'), ('meta', 'run-1'), ('primary', 'run-2')]:
@@ -561,6 +594,7 @@ def test_run_config_is_a_groovy_env_scope():
     assert H.run_config("oa-r2-scan-manual-c51e504f-ecbc-495200", profile_json) == (
         "env {\n"
         "    DT_RUN_ID = 'oa-r2-scan-manual-c51e504f-ecbc-495200'\n"
+        "    SCAN_RUN_ID = 'oa-r2-scan-manual-c51e504f-ecbc-495200'\n"
         f"    DT_SCAN_PROFILE_JSON = 'base64:{base64.b64encode(profile_json.encode()).decode()}'\n"
         "}\n"
     )
@@ -655,6 +689,20 @@ class FakeBackend(Backend):
         return run.launch / "fake.dag"
 
 
+def _drive(tmp_path, monkeypatch, fake: FakeBackend, extra_env: dict | None = None, **kw) -> tuple[int, list[tuple[str, list[str]]]]:
+    """`scan head` over `fake` on a one-source profile (its env plus ``extra_env``): its exit code and what it recorded."""
+    prof = tmp_path / "p.yml"
+    prof.write_text(f"deployment: fix\nexecutor: {{kind: local}}\nwork: {tmp_path}/nf\ndata: {tmp_path}/data\n"
+                    "layout: {layer2: 'l2/{scan}/', snapshots: ''}\nsources: [s3://a]\noptions: {list: {import: true}}\n"
+                    "skip: [static-names, digest, interval-store, warm-cache, probe]\n")
+    monkeypatch.setattr(H, "backend_for", lambda profile, nf_dir: fake)
+    records: list[tuple[str, list[str]]] = []
+    monkeypatch.setattr(H, "_record", lambda cmd, args: records.append((cmd.name, args)))
+    env = {**LABELS, "DT_RUN_ID": "run-1", "SNAP_ID": "2026-10-16T1200", "GEN": "G1", "DT_JOB_START": "1",
+           "SCAN_RUNS_PROFILE": str(tmp_path / "scan-runs.json"), "DT_SUPERVISE": "1", **(extra_env or {})}
+    return H.head(prof, NF, tmp_path / "launch", env=env, **kw), records
+
+
 @pytest.mark.parametrize("rc, term, calls, finish", [
     (0, False, [("finish", 0, None)], ["-r", "run-1", "-x", "0", "-l", "fake=1"]),
     (3, False, [("finish", 3, None)], ["-r", "run-1", "-x", "3", "-e", "fake exit 3", "-l", "fake=1"]),
@@ -664,17 +712,262 @@ class FakeBackend(Backend):
 def test_head_drives_its_backend(tmp_path, monkeypatch, rc, term, calls, finish):
     """specs/orchestrator-abstraction.md §3: the head prepares, stores the preview, starts and waits on its backend; a
     TERM interrupts the run, then cancels what it left; the backend's error, cost and DAG file go on the finish record."""
-    prof = tmp_path / "p.yml"
-    prof.write_text(f"deployment: fix\nexecutor: {{kind: local}}\nwork: {tmp_path}/nf\ndata: {tmp_path}/data\n"
-                    "layout: {layer2: 'l2/{scan}/', snapshots: ''}\nsources: [s3://a]\noptions: {list: {import: true}}\n"
-                    "skip: [static-names, digest, interval-store, warm-cache, probe]\n")
     fake = FakeBackend(rc, term)
-    monkeypatch.setattr(H, "backend_for", lambda profile, nf_dir: fake)
-    records: list[tuple[str, list[str]]] = []
-    monkeypatch.setattr(H, "_record", lambda cmd, args: records.append((cmd.name, args)))
-    env = {**LABELS, "DT_RUN_ID": "run-1", "SNAP_ID": "2026-10-16T1200", "GEN": "G1", "DT_JOB_START": "1",
-           "SCAN_RUNS_PROFILE": str(tmp_path / "scan-runs.json"), "DT_SUPERVISE": "1"}
-    assert H.head(prof, NF, tmp_path / "launch", env=env) == (143 if term else rc)
+    got, records = _drive(tmp_path, monkeypatch, fake)
+    assert got == (143 if term else rc)
     session = H.session_id("fix", "2026-10-16T1200")
     assert fake.calls == [("prepare", "2026-10-16T1200", session, "list_source"), ("store_preview",), ("start",), *calls]
     assert [(n, a) for n, a in records if n != "start"] == [("finish", finish)]
+
+
+class CapturingBackend(FakeBackend):
+    """`FakeBackend` keeping the run it prepares."""
+
+    def prepare(self, run):
+        self.run = run
+        return super().prepare(run)
+
+
+def test_only_runs_the_cut_dag_unrecorded(tmp_path, monkeypatch):
+    """`scan head --only index-rows` (specs/scan-step-rerun.md): the backend gets the DAG cut to that step's call
+    (`scan_dag.only`), and the run's env records nothing (`$DT_RECORD=off`, as `--reproc`'s)."""
+    fake = CapturingBackend(0)
+    assert _drive(tmp_path, monkeypatch, fake, only=("index-rows",))[0] == 0
+    assert ([(n.name, n.deps, [str(c) for c in n.calls]) for n in fake.run.dag.nodes], fake.run.env["DT_RECORD"]) == (
+        [("index_rows", (), ["index-rows"])], "off")
+
+
+def test_a_rerun_records_a_phase_recovery_child(tmp_path, monkeypatch):
+    """`--only` with `$DT_RECOVERS` (`scan-run rerun`'s job): the head records itself, its own run, as that run's
+    `phase-recovery` child (`-k phase-recovery -p`), recording on; the steps record their phases into it."""
+    fake = CapturingBackend(0)
+    got, records = _drive(tmp_path, monkeypatch, fake, extra_env={"DT_RECOVERS": "head-0"}, only=("index-rows",))
+    assert (got, records[0], fake.run.env.get("DT_RECORD")) == (
+        0, ("start", ["-r", "run-1", "-g", "G1", "-k", "phase-recovery", "-p", "head-0", "2026-10-16T1200"]), None)
+
+
+@pytest.mark.parametrize("extra, kw, calls", [
+    ({}, {"only": ("index-rows",)}, ["prepare", "start", "finish"]),
+    ({}, {"reproc": True}, ["prepare", "start", "finish"]),
+    ({"DT_RECOVERS": "head-0"}, {"only": ("index-rows",)}, ["prepare", "store_preview", "start", "finish"]),
+], ids=["only", "reproc", "rerun"])
+def test_only_a_recorded_run_stores_its_dag_preview(tmp_path, monkeypatch, extra, kw, calls):
+    """The head's `-preview` DAG goes under the run's `scan_runs` row (`scan-run dag`), so only a run that records one
+    stores it: an unrecorded `--only` or `--reproc` (`$DT_RECORD=off`) has no row, and D1's foreign key refused its DAG
+    (cw's 12-04 interval-store re-run); `scan-run rerun`'s (`$DT_RECOVERS`) records itself, its preview too."""
+    fake = FakeBackend(0)
+    assert _drive(tmp_path, monkeypatch, fake, extra_env=extra, **kw)[0] == 0
+    assert [c[0] for c in fake.calls] == calls
+
+
+@pytest.mark.parametrize("extra, kw, why", [
+    ({"DT_RECOVERS": "head-0"}, {}, "scan head: $DT_RECOVERS (head-0) re-runs steps of that run: name them (--only)"),
+    ({"DT_RECOVERS": "run-1"}, {"only": ("index-rows",)}, "scan head: a re-run is a run of its own, not run-1 (unset $DT_RUN_ID)"),
+])
+def test_a_rerun_needs_its_steps_and_a_run_of_its_own(tmp_path, monkeypatch, extra, kw, why):
+    with pytest.raises(SystemExit) as e:
+        _drive(tmp_path, monkeypatch, FakeBackend(0), extra_env=extra, **kw)
+    assert str(e.value) == why
+
+
+class CountingBackend(FakeBackend):
+    """`FakeBackend` whose status counts the waits: a task ends with each, the last as the run exits."""
+
+    def status(self, run):
+        return f"{self.waits} done"
+
+
+def test_the_finish_stage_counts_the_tasks_that_ended_as_the_run_exited(tmp_path, monkeypatch):
+    """The run's last task ends, and the engine exits, within one `wait`: the liveness line read the status before that
+    wait ("1 done"), so the finish stage reads it again and carries the final count (gcs's 11-28 head: 12 of 13)."""
+    details: list[str | None] = []
+    monkeypatch.setattr(H, "set_detail", lambda d: details.append(d) or heartbeat.set_detail(d))
+    assert _drive(tmp_path, monkeypatch, CountingBackend(0))[0] == 0
+    assert (details, heartbeat.current_stage()[:2]) == (["0 done", "1 done", "2 done"], ("fake: finish", "2 done"))
+
+
+class Tick:
+    def __init__(self, t: float = 0.0):
+        self.t = t
+
+    def __call__(self) -> float:
+        return self.t
+
+
+def test_the_heads_liveness_detail_names_the_tasks_running():
+    """The head's view of its Nextflow run (`NfTasks`): each task submitted (Nextflow's stdout) more times than the trace
+    has ended it is running, oldest first (then by name), with the time since its latest submission; a retry runs again; cached and
+    failed rows are counted; past three running, `+N more`."""
+    clock = Tick()
+    nf = H.NfTasks(clock)
+    for t, line in [
+        (0, "[ab/123456] Submitted process > list_source (s3://a)"),
+        (0, "[ab/123457] Submitted process > list_source (s3://b)"),
+        (300, "[cd/000001] Submitted process > index"),
+        (300, "executor >  google-batch (3)"),
+        (900, "[ef/000002] Submitted process > static_names"),
+        (900, "[ef/000003] Submitted process > interval_store"),
+        (960, "[aa/000004] Re-submitted process > index"),
+        (1000, "[bb/000005] Submitted process > probe"),
+    ]:
+        clock.t = t
+        nf.feed(line)
+    clock.t = 3600
+    trace = ("task_id\tname\tstatus\n1\tlist_source (s3://a)\tCOMPLETED\n2\tlist_source (s3://b)\tCOMPLETED\n"
+             "3\tindex\tFAILED\n4\twarm_cache\tCACHED\n5\tdigest\tCACHED\n6\tprob")
+    assert nf.status(trace) == "4 done (2 cached), 1 failed, running interval_store 45m, static_names 45m, index 44m, +1 more"
+    assert H.NfTasks(clock).status("") == "0 done"
+
+
+def test_boot_image_executor_config():
+    """`executor.boot_image`: the task VMs' image as Nextflow's `google.batch.bootDiskImage` (gcs pins `batch-debian`
+    since Batch's default COS build 18867.757.30 left a multi-SSD task's `/tmp` a RAM tmpfs, 2026-12-18)."""
+    from dt_cloud.scan_profile import parse
+
+    p = parse({"deployment": "fix", "executor": {"kind": "google-batch", "project": "p", "region": "r", "image": "img",
+                                                 "boot_disk": 50, "boot_image": "batch-debian"},
+               "work": "gs://w/nf", "data": "gs://w", "layout": {"layer2": "l2/{scan}/", "snapshots": ""}, "sources": ["gs://a"],
+               "skip": ["digest", "static-names"], "options": {"list": {"import": True}}})
+    lines = H.executor_config(p).split("\n")
+    assert lines[lines.index("google {"):lines.index("}", lines.index("google {")) + 1] == [
+        "google {",
+        "    project = 'p'",
+        "    location = 'r'",
+        "    batch.bootDiskSize = 50.GB",
+        "    batch.bootDiskImage = 'batch-debian'",
+        "}",
+    ]
+
+
+NOT_FOUND = ('io.grpc.StatusRuntimeException: NOT_FOUND: Resource "projects/123/locations/us-east1/jobs/'
+             'nf-4a2a8771-1798619276372/taskGroups/group0/tasks/0" was not found')
+
+
+def test_lost_job_reads_nf_googles_not_found_on_a_task(tmp_path):
+    """`NF_TASK_NOT_FOUND`: nf-google reading task 0 of a Batch job that failed before its task existed (gcs's
+    12-30T0703 scan). Another NOT_FOUND, or none, is not it."""
+    log = tmp_path / ".nextflow.log"
+    log.write_text("Dec-30 08:28:33.101 [Task monitor] DEBUG n.processor.TaskProcessor - Handling unexpected condition for\n"
+                   "  task: name=index_rows; work-dir=gs://w/work/ab/cd\n"
+                   f"  error [com.google.api.gax.rpc.NotFoundException]: {NOT_FOUND}\n")
+    assert H.lost_job(log) == "nf-4a2a8771-1798619276372"
+    log.write_text('NOT_FOUND: Resource "projects/123/buckets/b/objects/x" was not found\n')
+    assert (H.lost_job(log), H.lost_job(tmp_path / "missing.log")) == (None, None)
+
+
+def test_nf_jobs_keeps_a_failed_jobs_last_event_before_nextflow_deletes_it(tmp_path):
+    """`NfJobs`: the jobs nf-google's log says it created, each read until it ends (or is gone); a FAILED one's latest
+    status event kept and noted once; a read that fails is tried again next poll; a rotated log is read from its start."""
+    log = tmp_path / ".nextflow.log"
+    sub = "Dec-30 08:27:58.095 [Task submitter] DEBUG n.c.g.batch.GoogleBatchTaskHandler - [GOOGLE BATCH] Process `{}` submitted > job={}; uid=u; work-dir=gs://w\n"
+    log.write_text(sub.format("index_rows", "nf-a-1") + sub.format("static_names", "nf-b-2") + sub.format("index", "nf-c-3")[:40])
+    answers = {
+        "nf-a-1": [{"status": {"state": "QUEUED"}},
+                   {"status": {"state": "FAILED", "statusEvents": [
+                       {"eventTime": "2026-12-30T08:28:20Z", "description": "Job state is set from QUEUED to SCHEDULED"},
+                       {"eventTime": "2026-12-30T08:28:25Z", "description": "Job state is set from SCHEDULED to FAILED: no VM"},
+                       {"eventTime": "2026-12-30T08:28:21Z", "description": "an earlier event, listed later"},
+                   ]}}],
+        "nf-b-2": [RuntimeError("HTTP 503"), {"status": {"state": "RUNNING"}}, None],
+    }
+
+    def get(job):
+        a = answers[job].pop(0)
+        if isinstance(a, Exception):
+            raise a
+        return a
+
+    notes: list[str] = []
+    jobs = H.NfJobs(log, get, notes.append)
+    jobs.poll()
+    assert (jobs.live, jobs.failed, jobs.errors) == ({"nf-a-1": "index_rows", "nf-b-2": "static_names"}, {}, 1)
+    jobs.poll()
+    assert (jobs.live, jobs.failed) == ({"nf-b-2": "static_names"}, {"nf-a-1": ("index_rows", "Job state is set from SCHEDULED to FAILED: no VM")})
+    jobs.poll()
+    assert (jobs.live, notes) == ({}, ["scan head: Batch job nf-a-1 (index_rows) FAILED: Job state is set from SCHEDULED to FAILED: no VM"])
+    log.rename(tmp_path / ".nextflow.log.1")
+    log.write_text(sub.format("index", "nf-d-4"))
+    answers["nf-d-4"] = [{"status": {"state": "SUCCEEDED"}}]
+    jobs.poll()
+    assert (jobs.live, list(jobs.failed)) == ({}, ["nf-a-1"])
+
+
+class RelaunchingBackend(FakeBackend):
+    """`FakeBackend` whose run exits each of `codes` in turn, and that asks for one relaunch after a failure."""
+
+    def __init__(self, codes: list[int], term: bool = False):
+        super().__init__(codes[-1], term)
+        self.codes = list(codes)
+
+    def wait(self, timeout):
+        self.waits += 1
+        if self.term and self.waits == 1:
+            os.kill(os.getpid(), signal.SIGTERM)
+            return None
+        if self.waits % 2:
+            return None
+        return self.codes.pop(0) if not self.term else 0
+
+    def relaunch(self, run, rc):
+        self.calls.append(("relaunch", rc))
+        return "nf-google lost Batch job nf-x"
+
+
+@pytest.mark.parametrize("codes, term, rc, calls", [
+    ([1, 0], False, 0, [("start",), ("relaunch", 1), ("start",), ("finish", 0, None)]),
+    ([1, 1], False, 1, [("start",), ("relaunch", 1), ("start",), ("finish", 1, None)]),
+    ([0], False, 0, [("start",), ("finish", 0, None)]),
+    ([0], True, 143, [("start",), ("interrupt",), ("cancel",), ("finish", 143, signal.SIGTERM)]),
+], ids=["resumed", "failed-again", "ok", "terminated"])
+def test_head_resumes_once_when_its_backend_says_so(tmp_path, monkeypatch, codes, term, rc, calls):
+    """A failed run whose backend gives a reason (`relaunch`: nf-google lost a job) is started once more, resuming; a
+    second failure finishes the run, and an interrupted or clean one is never relaunched."""
+    fake = RelaunchingBackend(codes, term)
+    assert _drive(tmp_path, monkeypatch, fake)[0] == rc
+    assert [c for c in fake.calls if c[0] not in ("prepare", "store_preview")] == calls
+
+
+def test_nextflow_backend_resumes_after_nf_google_loses_a_job(tmp_path, monkeypatch):
+    """`NextflowBackend.relaunch` end to end: the first attempt's Nextflow log has `NF_TASK_NOT_FOUND`, so the head
+    publishes that attempt's receipt, keeps its trace as `trace.attempt-1.tsv` (Nextflow won't overwrite a report), and
+    runs the same command again; the second attempt's receipt is its own. A run that fails that way twice says both."""
+    from uuid import UUID
+
+    prof, launch, work = tmp_path / 'profile.yml', tmp_path / 'launch', tmp_path / 'nf'
+    attempts = iter(UUID(int=i) for i in range(1, 9))
+    monkeypatch.setattr(H.uuid, 'uuid4', lambda: next(attempts))
+    argvs: list[list[str]] = []
+
+    def run_with(codes):
+        codes = iter(codes)
+
+        def popen(argv, **kwargs):
+            code = next(codes)
+            argvs.append(argv)
+            (launch / 'trace.tsv').write_text('task_id\thash\tnative_id\tname\tstatus\texit\tworkdir\n'
+                                              f'1\tab/cccccc\t-\tindex\t{"ABORTED" if code else "CACHED"}\t-\t{work}/work/ab/cc\n')
+            (launch / '.nextflow.log').write_text(f"  error [com.google.api.gax.rpc.NotFoundException]: {NOT_FOUND}\n" if code else "ok\n")
+            return SimpleNamespace(pid=0, stdout=BytesIO(), wait=lambda timeout: code)
+
+        monkeypatch.setattr(H.subprocess, 'Popen', popen)
+
+    prof.write_text(f'deployment: fix\nexecutor: {{kind: local}}\nwork: {work}\ndata: {tmp_path}/data\n'
+                    "layout: {layer2: 'l2/{scan}/', snapshots: ''}\nsources: [s3://a]\n"
+                    'skip: [static-names, digest, interval-store, warm-cache, probe]\noptions: {list: {import: true}}\n')
+    env = {**LABELS, 'DT_RUN_ID': 'run-1', 'SNAP_ID': '2026-12-30T0703', 'GEN': 'g1', 'DT_RECORD': 'off'}
+    run_with([1, 0])
+    assert H.head(prof, NF, launch, env=dict(env)) == 0
+    assert (len(argvs), argvs[0] == argvs[1], sorted(p.name for p in launch.glob('trace*.tsv'))) == (
+        2, True, ['trace.attempt-1.tsv', 'trace.tsv'])
+    receipts = [json.loads(p.read_text()) for p in sorted((work / 'ownership').rglob('receipt.json'))]
+    assert [(d['identity']['head_attempt'][-1], d['outcome']['status'], d['trace']['tasks'][0]['cached']) for d in receipts] == [
+        ('1', 'failed', False), ('2', 'succeeded', True)]
+
+    backend = H.NextflowBackend(NF)
+    run = SimpleNamespace(launch=launch, session='s1')
+    (launch / '.nextflow.log').write_text(f"  error [com.google.api.gax.rpc.NotFoundException]: {NOT_FOUND}\n")
+    backend.lost = backend._lost("nf-4a2a8771-1798619276372")
+    assert backend.error(run, 1) == (
+        "nextflow exit 1; nf-google lost Batch job nf-4a2a8771-1798619276372: it failed before its task existed (its status gone "
+        "with it); resumed once after: nf-google lost Batch job nf-4a2a8771-1798619276372: it failed before its task existed "
+        "(its status gone with it) (session s1)")

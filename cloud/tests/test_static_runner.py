@@ -266,6 +266,30 @@ def test_catch_up_appends_each_pending_scan_in_order():
          "scans": ["2026-10-09T0001", "2026-10-09T0601"]}]
 
 
+def test_a_backlog_past_hand_off_is_listed_not_appended():
+    """`-H 1` (a scan's step with `catchup_cmd`): two pending scans are a backlog for a coordinator of the caller's own, so
+    the run submits and writes nothing, runs no merge stage and lists both (`handoff`), deciding under the lease (a
+    catch-up holding it is `Busy` first). One pending scan appends as without `-H`."""
+    from contextlib import contextmanager
+
+    scans = ["2026-10-09T0001", "2026-10-09T0601"]
+    f = Fake({}, scans)
+    before, events = dict(f.keys), []
+
+    @contextmanager
+    def lease():
+        events.append("take")
+        try:
+            yield lambda: None
+        finally:
+            events.append("release")
+
+    r = f.daily(coordination=lease, hand_off=1)
+    assert (r.run(scans[1], catch_up=True), r.handoff, f.calls, f.keys, events) == ([], scans, [], before, ["take", "release"])
+    r = f.daily(hand_off=1)
+    assert (r.run(scans[0], catch_up=True), r.handoff, f.calls) == ([scans[0]], None, _chain(scans[0], [scans[0]]))
+
+
 def test_a_rerun_resumes_at_the_first_missing_output():
     d = "2026-10-09T0001"
     done = {f"{ROOT}/deltas/{d}/scans.json": None, **{f"{ROOT}/deltas/{d}/dhist/r{i:04d}.parquet": None for i in range(8)},
@@ -561,6 +585,46 @@ def test_the_cli_exits_1_on_a_drill_or_anchors_failure(monkeypatch):
     assert errs == [f"static-names runs add {d}: Batch job sn-anchors-2026-10-09-0001-123456: FAILED"]
 
 
+def test_a_scheduled_catch_up_runs_through_the_newest_published_scan(monkeypatch):
+    """`runs add -c -l -B`, the catch-up a deployment schedules: through the newest published scan, every pending one in
+    order. The lease held is exit 0 with `-B` (whoever holds it appends them), 4 without; nothing pending is exit 0 at
+    once. SCAN_ID or `-l`, one of them."""
+    import json
+    from contextlib import contextmanager
+
+    from click.testing import CliRunner
+
+    scans = ["2026-10-09T0001", "2026-10-09T0601"]
+    f = Fake({}, scans)
+    held = [True]
+
+    @contextmanager
+    def coordination():
+        if held[0]:
+            raise sd.ar.Busy("cw-sn-catchup-1 holds the coordinator lease", lease="coordinator")
+        yield lambda: None
+
+    monkeypatch.setattr(sd, "ready", lambda p, gen: CFG)
+    monkeypatch.setattr(sd, "profile", lambda: CFG)
+    monkeypatch.setattr(sd, "gcs_runner", lambda cfg, **kw: f.daily(cfg, coordination=coordination))
+    errs = []
+    monkeypatch.setattr(sd, "err", errs.append)
+    out = {"gen": GEN, "scan": scans[1], "appended": [], "dry_run": False, "compaction": None, "deferred": None, "handoff": None}
+
+    def add(*args: str) -> tuple:
+        r = CliRunner().invoke(sd.add_cmd, list(args))
+        return r.exit_code, json.loads(r.stdout) if r.exit_code == 0 else None, f.calls, errs[-1:]
+
+    busy = [f"static-names runs add {scans[1]}: cw-sn-catchup-1 holds the coordinator lease"]
+    assert add("-c", "-l", "-B") == (0, {**out, "busy": True}, [], busy)
+    assert add("-c", "-l")[:3] == (4, None, [])
+    held[0] = False
+    assert add("-c", "-l", "-B") == (0, {**out, "appended": scans}, [*_chain(scans[0], [scans[0]]), *_chain(scans[1], scans), _merge()], busy)
+    f.calls = []
+    assert add("-c", "-l", "-B") == (0, {**out, "scan": None}, [], [f"static-names runs add -l: nothing pending past {scans[1]} ({GEN})"])
+    assert [add(*a)[0] for a in ((), ("-l", scans[1]))] == [2, 2]
+
+
 # ── The merge stage (deferred carries, `static_merge`) ─────────────────────
 
 
@@ -677,7 +741,7 @@ def test_batch_runner_stops_watching_after_its_wait(monkeypatch):
     from dt_cloud import batch, gcp
 
     submitted, polls = [], []
-    monkeypatch.setattr(batch, "submit_job", lambda spec, name, region: submitted.append(name))
+    monkeypatch.setattr(batch, "submit_job", lambda spec, name, region, project, **kw: submitted.append(name))
     states = iter(["RUNNING", "RUNNING", "SUCCEEDED"])
     monkeypatch.setattr(gcp, "batch_job", lambda name, project, region: polls.append(name) or {"status": {"state": next(states)}})
     run = sd.BatchRunner(CFG, lambda m: None, delay=0, max_delay=0)
@@ -877,6 +941,34 @@ def test_per_stage_machines():
     drill = next(c for c in f.calls if c[0] == "drill")
     assert drill == ("drill", 2, _py("static_drill", "build", f"-g {GEN} -d {d}", "-k", "task",
                                      *sd.drill_duckdb_args("n2-highmem-32")))
+
+
+def test_a_drill_short_machine_splits_the_drill_into_two_jobs_at_once():
+    """With a `drill-short` machine (and SSD) in the profile, the drill's kinds run as two one-task jobs, in flight at once
+    (each waits at a barrier for the other): the long kind on the drill's machine, the short on its own, each DuckDB
+    sized to its machine. Without it (the test above), one job of two tasks."""
+    from dataclasses import replace
+
+    d = "2026-10-09T0001"
+    f = Fake({}, [d], barrier=("drill", "drill-short"))
+    sized: dict[str, tuple[str, str, str]] = {}
+    run_job = f.run_job
+
+    def spy(name: str, spec: dict, wait: float | None = None) -> None:
+        pol = spec["allocationPolicy"]["instances"][0]["policy"]
+        sized[spec["labels"]["stage"]] = (pol["machineType"], pol["disks"][0]["newDisk"]["sizeGb"], spec["labels"]["component"])
+        run_job(name, spec, wait)
+
+    f.run_job = spy
+    cfg = replace(DRILL, machines={"drill": "n2-highmem-32", "drill-short": "n2-highmem-8"}, ssd_gbs={"drill": 1500, "drill-short": 375})
+    assert f.daily(cfg).run(d) == [d]
+    assert {k: v for k, v in sized.items() if k.startswith("drill")} == {
+        "drill": ("n2-highmem-32", "1500", "drill"), "drill-short": ("n2-highmem-8", "375", "drill"),
+    }
+    assert sorted(c for c in f.calls if c[0].startswith("drill")) == [
+        ("drill", 1, _py("static_drill", "build", f"-g {GEN} -d {d}", "-k", "long", *sd.drill_duckdb_args("n2-highmem-32"))),
+        ("drill-short", 1, _py("static_drill", "build", f"-g {GEN} -d {d}", "-k", "short", *sd.drill_duckdb_args("n2-highmem-8"))),
+    ]
 
 
 class _SafeKeys(dict):

@@ -9,6 +9,7 @@ from dataclasses import replace
 
 import pytest
 
+from conftest import tree_mem
 from dt_cloud import append_runner as ar
 from dt_cloud import interval_compact as ic
 from dt_cloud import interval_store as ist
@@ -71,15 +72,16 @@ def _norm(note: str | None, store_dir) -> str | None:
 
 def test_compaction_record_due(interval_store, tmp_path, monkeypatch):
     """Due: started on the generation's newest scan, then `read`, `due`, `fold` → `sorts` (the interval fold's hook moves
-    it on), `upload`, `pointer`, `prune`; finished `succeeded`, its gen naming the new generation."""
+    it on), `verify` (the content check), `upload`, `pointer`, `prune`; finished `succeeded`, its gen naming the new
+    generation."""
     monkeypatch.setattr(ar, "NOTE_S", 1e12)  # no throttled progress notes: a deterministic call list
     rec = FakeRecorder()
     doc = ar.run_compaction(Store(str(interval_store)), ic.compactor(RG), "g", interval_store, tmp_path / "w",
-                            policy=ar.parse_policy("x", "every:2s"), threads=2, mem="1GB", log=lambda m: None, rec=rec)
+                            policy=ar.parse_policy("x", "every:2s"), threads=2, mem=tree_mem(), log=lambda m: None, rec=rec)
     assert doc["compact"]["gen"] == "g.c001"
     assert rec.calls == [
         ("start", DATES[3], "interval-store/g"),
-        *_phases("read", "due", "fold", "sorts", "upload", "pointer", "prune"),
+        *_phases("read", "due", "fold", "sorts", "verify", "upload", "pointer", "prune"),
         ("finish", "succeeded", None, "interval-store/g → g.c001"),
     ]
     assert {k: _norm(v, interval_store) for k, v in rec.notes.items()} == {
@@ -87,6 +89,7 @@ def test_compaction_record_due(interval_store, tmp_path, monkeypatch):
         "due": "every 2s: 2 scans past the base (1 runs: L1)",
         "fold": "3 ranges, <n> rows in <s>; work disk peak <GiB>, RSS peak <GiB>",
         "sorts": "4 scans; <n> rows; <n> versions; 3 sorts; work disk peak <GiB>, RSS peak <GiB>",
+        "verify": "pass: 3 ranges, 1 tables, 3 answer digests, 4 scans in <s>",
         "upload": "<n> files, <GiB> to <store>/interval-store/g.c001/ in <s>",
         "pointer": "g/successor.json → g.c001; CURRENT.json → g.c001",
         "prune": "g: <n> objects, <GiB> kept (0h old)",
@@ -108,12 +111,12 @@ def test_compaction_record_superseded(interval_store, tmp_path, monkeypatch):
 
     rec = FakeRecorder()
     doc = ar.run_compaction(Store(str(interval_store)), replace(c, fold=fold), "g", interval_store, tmp_path / "w",
-                            policy=ar.parse_policy("x", "every:2s"), threads=2, mem="1GB", log=lambda m: None, rec=rec)
+                            policy=ar.parse_policy("x", "every:2s"), threads=2, mem=tree_mem(), log=lambda m: None, rec=rec)
     sup = doc["compact"]["superseded"]
     assert (sup.startswith(f"manifests/{DATES[4]}"), doc["predecessors"]) == (True, [])
     assert rec.calls == [
         ("start", DATES[3], "interval-store/g"),
-        *_phases("read", "due", "fold", "sorts", "upload", "pointer"),
+        *_phases("read", "due", "fold", "sorts", "verify", "upload", "pointer"),
         ("finish", "nop", None, f"interval-store/g (superseded: {sup}, not published)"),
     ]
     assert rec.notes["pointer"] == f"superseded: {sup} landed on g during the fold; g.c001 deleted, not published"
@@ -123,7 +126,7 @@ def test_compaction_record_not_due(interval_store, tmp_path):
     """Not due: `read` and `due` (its note says under what), then `nop`."""
     rec = FakeRecorder()
     doc = ar.run_compaction(Store(str(interval_store)), ic.compactor(RG), "g", interval_store, tmp_path / "w",
-                            policy=ar.parse_policy("x", "every:3s"), threads=2, mem="1GB", log=lambda m: None, now=0.0, rec=rec)
+                            policy=ar.parse_policy("x", "every:3s"), threads=2, mem=tree_mem(), log=lambda m: None, now=0.0, rec=rec)
     assert doc == {"gen": "g", "why": None, "compact": None, "predecessors": []}
     assert rec.calls == [("start", DATES[3], "interval-store/g"), *_phases("read", "due"), ("finish", "nop", None, None)]
     assert rec.notes["due"] == "not due under every:3s (L1)"
@@ -139,7 +142,7 @@ def test_compaction_record_failed(interval_store, tmp_path):
     rec = FakeRecorder()
     with pytest.raises(RuntimeError, match="^disk full$"):
         ar.run_compaction(Store(str(interval_store)), replace(c, fold=fold), "g", interval_store, tmp_path / "w",
-                          policy=ar.NEVER, force=True, threads=2, mem="1GB", log=lambda m: None, now=0.0, rec=rec)
+                          policy=ar.NEVER, force=True, threads=2, mem=tree_mem(), log=lambda m: None, now=0.0, rec=rec)
     assert rec.calls == [
         ("start", DATES[3], "interval-store/g"), *_phases("read", "due"),
         ("begin", "fold"), ("end", "fold", "failed"),

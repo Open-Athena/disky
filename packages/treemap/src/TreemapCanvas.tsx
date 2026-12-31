@@ -1,10 +1,10 @@
-import { useLayoutEffect, useMemo, useRef } from 'react'
+import { useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { CONTAINER_BG } from './colors'
 import { candidates, type CellText, fitCandidate, inlineRoom } from './cellText'
 import { browserRgba, colorResolver } from './cssColor'
 import { drawDust, drawDustFrame } from './DustHatch'
 import { bandRects, drawStripes } from './cellPaint'
-import { type DustNotch, dustInk } from './dust'
+import { cellDustCount, type DustNotch, dustInk } from './dust'
 import { resolveCellStyle, resolveRing, type StyleOpts } from './cellStyle'
 import { flattenPlaced, hitTest, type FoldedNode, type PlacedCell } from './layout'
 import { squarify } from './squarify'
@@ -78,6 +78,20 @@ export interface TreemapCanvasProps<T> {
 }
 
 const CONTAINER_RGB = `rgb(${CONTAINER_BG[0]}, ${CONTAINER_BG[1]}, ${CONTAINER_BG[2]})`
+
+/** The placed cells under a point, outermost first: `hitTest`'s descent with every level kept (its last is `hitTest`'s
+ *  cell). */
+export function hitChain<T>(cells: PlacedCell<T>[], px: number, py: number): PlacedCell<T>[] {
+  const out: PlacedCell<T>[] = []
+  let level = cells
+  for (;;) {
+    let found: PlacedCell<T> | null = null
+    for (const c of level) if (px >= c.x && px < c.x + c.w && py >= c.y && py < c.y + c.h) found = c
+    if (!found) return out
+    out.push(found)
+    level = found.children
+  }
+}
 /** First (synchronous) frame's paint budget — small maps finish inside it. */
 const SYNC_BUDGET_MS = 8
 /** Each subsequent animation frame's paint budget, leaving headroom in 16ms. */
@@ -293,6 +307,12 @@ export function TreemapCanvas<T>({
     [flat, pinnedKey, idFor],
   )
 
+  // The cells under the pointer, outermost first, ringed as a DOM cell's `:hover` is: the innermost crisply, each
+  // ancestor faintly. The point is stored only when the innermost cell changes (a move within a cell re-renders
+  // nothing), and the chain follows a re-layout at that point until the next move.
+  const [hoverPt, setHoverPt] = useState<{ x: number; y: number } | null>(null)
+  const hoverChain = useMemo(() => (hoverPt ? hitChain(cells, hoverPt.x, hoverPt.y) : []), [cells, hoverPt])
+
   return (
     <>
       <canvas
@@ -303,7 +323,9 @@ export function TreemapCanvas<T>({
         onMouseMove={e => {
           const cv = e.currentTarget
           const { lx, ly } = localXY(e)
-          const cell = hitTest(cells, lx, ly)
+          const chain = hitChain(cells, lx, ly)
+          const cell = chain.length ? chain[chain.length - 1] : null
+          if (cell !== (hoverChain.length ? hoverChain[hoverChain.length - 1] : null)) setHoverPt({ x: lx, y: ly })
           // No-hit (a gutter between cells): leave the current tip alone, matching
           // the DOM renderer where sweeping a gap doesn't clear. Real exit clears.
           if (!cell) { cv.style.cursor = 'default'; return }
@@ -318,7 +340,7 @@ export function TreemapCanvas<T>({
           const box = cv.getBoundingClientRect()
           onHover(hit, box.left + cell.x, box.top + cell.y)
         }}
-        onMouseLeave={onLeave}
+        onMouseLeave={() => { setHoverPt(null); onLeave() }}
         onClick={e => {
           const hit = hitAt(e)
           if (!hit) return
@@ -336,6 +358,27 @@ export function TreemapCanvas<T>({
         // A middle press would start autoscroll (Windows, Linux) instead.
         onMouseDown={e => { if (e.button === 1 && linkAt(e)) e.preventDefault() }}
       />
+      {hoverChain.map((c, i) => {
+        const inner = i === hoverChain.length - 1
+        return (
+          <div
+            key={i}
+            className={inner ? 'dt-treemap-hover' : 'dt-treemap-hover-trail'}
+            aria-hidden
+            style={{
+              position: 'absolute',
+              left: c.x, top: c.y, width: c.w, height: c.h,
+              boxSizing: 'border-box',
+              border: inner
+                ? '2px solid var(--dt-treemap-hover-ring, currentColor)'
+                : '1px solid var(--dt-treemap-hover-trail, color-mix(in srgb, currentColor 45%, transparent))',
+              borderRadius: c.mode === 'shared' ? 0 : 2,
+              backdropFilter: inner ? 'var(--dt-treemap-hover-filter, brightness(1.07))' : undefined,
+              pointerEvents: 'none',
+            }}
+          />
+        )
+      })}
       {/* Pinned-cell ring — the visible counterpart of the pinned tooltip's ×,
           so it's clear which cell is pinned (and why hover is suppressed). */}
       {pinnedCell && (
@@ -519,8 +562,9 @@ function paintCell<T>(ctx: CanvasRenderingContext2D, cell: PlacedCell<T>, o: Pai
   // Dust: the folded tail's dashed frame, then the cross-hatch (a folded tile, or a consumer's aggregate with
   // `dustCount`). Drawn over the fill, bands and makeup segments, outside the depth fade (only a consumer's
   // `opacity` dims it), in black or white against the ground actually painted, so it reads at any depth. Painted
-  // once the label is laid out (below), so its rules can step around the label's text (`notch`).
-  const dustCount = folded ? (cell.node as FoldedNode<T>).count : style.dustCount
+  // once the label is laid out (below), so its rules can step around the label's text (`notch`). None on an
+  // aggregate that is all its parent shows (`cellDustCount`).
+  const dustCount = cellDustCount(folded ? (cell.node as FoldedNode<T>).count : undefined, style.dustCount, cell.onlyChild)
   let paintDust: ((notch: DustNotch | null) => void) | null = null
   if (dustCount !== undefined && dustTexture && Math.min(w, h) >= 6 && bw > 0 && bh > 0) {
     const ground = { bg: resolveVar(style.bg ?? ''), bands: style.bands?.map(b => ({ ...b, color: resolveVar(b.color) })), segments: segs && !hasKids && !dust && Math.min(w, h) >= 18 ? segs.map(s => ({ ...s, color: resolveVar(s.color) })) : undefined }

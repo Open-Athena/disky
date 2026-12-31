@@ -1,8 +1,8 @@
 /**
  * The fleet card (`/og/fleet.png`, specs/disky-oa-dev.md): three stacked panels over the last week, one trace per
- * deployment in its colour — the `/meta` store's size (log y), each scan's duration (a filled dot: ok; hollow: a step
- * issue still open, or the run failed) and each scan's cost — each trace labelled at its latest point in a right
- * gutter. Designed at `CARD_W` (phone width: Slack shows it about 340 px wide) and rasterized at `ZOOM`.
+ * deployment in its colour — the `/meta` store's size (log y), each scan's duration (a filled dot: ok, or only accepted
+ * issues; hollow: a step issue still open, or the run failed) and each scan's cost — each trace labelled at its latest
+ * point in a right gutter. Designed at `CARD_W` (phone width: Slack shows it about 340 px wide) and rasterized at `ZOOM`.
  *
  * It sits on its own opaque background, so it reads the same in Slack's light and dark themes; `theme: 'light'` is for
  * a page that follows the viewer's scheme. Each deployment's line is drawn in its own colour over a halo (the panel's
@@ -11,51 +11,29 @@
  *
  * An `anon` card (no valid `sig`) has the frame, the deployments' names and colours, and no numbers. Pure and DOM-free.
  */
-import { esc, fmtSI, interWidth, niceTicks, spread } from '@disk-tree/pages-kit/og/text'
+import { fmtSI, niceTicks, spread, textWidth } from '@disk-tree/pages-kit/og/text'
+import { DAY, fmtCount, fmtUsd, md, mix, r1, stamp, text, type Theme, THEMES } from '@disk-tree/pages-kit/og/frame'
 import type { FleetDoc, FleetRun } from './fleetTypes.js'
+
+// The cards' shared frame (`@disk-tree/pages-kit/og/frame`), which the deployment status card draws with too.
+export { DAY, fmtCount, fmtUsd, md, mix, type Palette, r1, stamp, text, type Theme, THEMES } from '@disk-tree/pages-kit/og/frame'
 
 export const CARD_W = 480
 /** The PNG's scale: 1200 px wide. */
 export const ZOOM = 2.5
 export const PAD = 14
 export const AXIS = 38
-export const DAY = 86400
 /** Days the panels span, today included. */
 export const WINDOW_DAYS = 7
-
-export type Theme = 'dark' | 'light'
-export interface Palette { bg: string; panel: string; ink: string; ink2: string; ink3: string; grid: string; border: string }
-export const THEMES: Record<Theme, Palette> = {
-  dark: { bg: '#1a1a19', panel: '#232322', ink: '#f4f4f5', ink2: '#c3c2b7', ink3: '#9a988d', grid: '#33332f', border: '#3a3a36' },
-  light: { bg: '#ffffff', panel: '#f6f6f3', ink: '#1a1a19', ink2: '#45443e', ink3: '#6b6a62', grid: '#e2e1da', border: '#d9d8d0' },
-}
-
-/** `#rrggbb` mixed toward `toward` (`#rrggbb`) by `f` ∈ [0, 1]. */
-export function mix(color: string, toward: string, f: number): string {
-  const p = (c: string, i: number) => parseInt(c.slice(1 + 2 * i, 3 + 2 * i), 16)
-  return `#${[0, 1, 2].map(i => Math.round(p(color, i) + (p(toward, i) - p(color, i)) * f).toString(16).padStart(2, '0')).join('')}`
-}
 
 export const halo = (color: string, t: Theme): string => (t === 'dark' ? THEMES.dark.panel : mix(color, '#000000', 0.35))
 export const labelColor = (color: string, t: Theme): string => (t === 'dark' ? mix(color, '#ffffff', 0.2) : mix(color, '#000000', 0.4))
 
-export const r1 = (n: number) => Math.round(n * 10) / 10
-
-interface TextOpts { fill: string; weight?: 400 | 600; anchor?: 'start' | 'middle' | 'end' }
-export function text(x: number, y: number, s: string, px: number, o: TextOpts): string {
-  return `<text x="${r1(x)}" y="${r1(y)}" font-size="${px}" font-weight="${o.weight ?? 400}" fill="${o.fill}"${o.anchor && o.anchor !== 'start' ? ` text-anchor="${o.anchor}"` : ''}>${esc(s)}</text>`
-}
-
 /** A round byte tick: `1 GB`, `500 MB`. */
 export const fmtTick = (b: number): string => fmtSI(b).replace(/\.0+ /, ' ')
 
-/** An object count, compact: `278K`, `153M`, `1.2B`. */
-export const fmtCount = (n: number): string => new Intl.NumberFormat('en-US', { notation: 'compact', maximumSignificantDigits: 3 }).format(n)
 /** Hours, to a tenth: `2.1h`; under an hour, minutes: `47m`. */
 export const fmtHours = (secs: number): string => (secs < 3600 ? `${Math.round(secs / 60)}m` : `${(secs / 3600).toFixed(1)}h`)
-export const fmtUsd = (usd: number): string => `$${usd < 10 ? usd.toFixed(2) : usd.toFixed(0)}`
-export const md = (t: number) => { const d = new Date(t * 1000); return `${d.getUTCMonth() + 1}/${d.getUTCDate()}` }
-export const stamp = (t: number) => new Date(t * 1000).toISOString().slice(0, 16).replace('T', ' ')
 
 /** A point; `top` (cost only) is the day's total with its manual runs, drawn as a bar above `v`. */
 interface Pt { t: number; v: number; top?: number; hollow?: boolean }
@@ -164,7 +142,7 @@ function yScale(traces: Trace[], log: boolean, y0: number, h: number, count = fa
     return { ticks, Y: v => y0 + h - ((Math.log10(v) - d0) / (d1 - d0)) * h }
   }
   const top = Math.max(...vals) * 1.12 || 1
-  const nt = niceTicks(0, top, 4)
+  const nt = niceTicks(0, top, { n: 4 })
   const hi = Math.max(top, nt[nt.length - 1])
   return { ticks: nt.map(v => [v, v.toLocaleString('en-US')]), Y: v => y0 + h - (v / hi) * h }
 }
@@ -182,7 +160,7 @@ export function fleetSvg(c: CardInput): string {
   const all: PanelSpec[] = full ? panels(c.doc!, from) : ANON_PANELS.map(p => ({ ...p, note: '', traces: [] }))
   const specs = c.only === undefined ? all : [all[c.only]]
   // the gutter fits every panel's labels, so a split card's images share their x axis
-  const labels = all.flatMap(s => s.traces.map(t => interWidth(t.label, 11, 600)))
+  const labels = all.flatMap(s => s.traces.map(t => textWidth(t.label, 11, 600)))
   const gutter = Math.max(40, ...labels) + 12
   const left = PAD + AXIS
   const right = CARD_W - PAD - gutter
@@ -196,12 +174,12 @@ export function fleetSvg(c: CardInput): string {
   for (const d of c.deployments) {
     out.push(`<circle cx="${r1(lx + 5)}" cy="${r1(PAD + 34)}" r="5" fill="${d.color}"/>`)
     out.push(text(lx + 14, PAD + 38, d.name, 12, { fill: P.ink2, weight: 600 }))
-    lx += 14 + interWidth(d.name, 12, 600) + 16
+    lx += 14 + textWidth(d.name, 12, 600) + 16
   }
   if (full) {
     // the dots' key, at the legend's right: `● ok  ○ open issue`, laid out from the right edge
-    const issue = CARD_W - PAD - interWidth('open issue', 11)
-    const ok = issue - 22 - interWidth('ok', 11)
+    const issue = CARD_W - PAD - textWidth('open issue', 11)
+    const ok = issue - 22 - textWidth('ok', 11)
     out.push(`<circle cx="${r1(ok - 8)}" cy="${r1(PAD + 34)}" r="3.2" fill="${P.ink2}"/>`)
     out.push(text(ok, PAD + 38, 'ok', 11, { fill: P.ink3 }))
     out.push(`<circle cx="${r1(issue - 8)}" cy="${r1(PAD + 34)}" r="3.2" fill="${P.panel}" stroke="${P.ink2}" stroke-width="1.6"/>`)
@@ -211,9 +189,9 @@ export function fleetSvg(c: CardInput): string {
   let y = PAD + 52
   for (const s of specs) {
     out.push(text(PAD, y + 12, s.title, 12.5, { fill: P.ink2, weight: 600 }))
-    if (s.note) out.push(text(PAD + interWidth(s.title, 12.5, 600) + 10, y + 12, s.note, 11, { fill: P.ink3 }))
+    if (s.note) out.push(text(PAD + textWidth(s.title, 12.5, 600) + 10, y + 12, s.note, 11, { fill: P.ink3 }))
     if (s.traces.some(t => t.pts.some(p => p.top !== undefined && p.top > p.v))) {
-      const kx = CARD_W - PAD - interWidth('manual runs', 11)
+      const kx = CARD_W - PAD - textWidth('manual runs', 11)
       out.push(`<rect x="${r1(kx - 11)}" y="${r1(y + 3)}" width="6" height="10" rx="1.5" fill="${P.ink2}" fill-opacity="0.45"/>`)
       out.push(text(kx, y + 12, 'manual runs', 11, { fill: P.ink3 }))
     }
@@ -265,7 +243,7 @@ export function fleetSvg(c: CardInput): string {
     } else if (!full) {
       if (s === all[1] || specs.length === 1) {
         const msg = 'sign in to see the fleet'
-        const w = interWidth(msg, 12) + 20
+        const w = textWidth(msg, 12) + 20
         out.push(`<rect x="${r1((left + right - w) / 2)}" y="${r1(y0 + h / 2 - 12)}" width="${r1(w)}" height="24" rx="4" fill="${P.bg}"/>`)
         out.push(text((left + right) / 2, y0 + h / 2 + 4, msg, 12, { fill: P.ink2, anchor: 'middle' }))
       }

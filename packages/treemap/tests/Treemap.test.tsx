@@ -887,6 +887,38 @@ describe('<Treemap>', () => {
  * measures synchronously in `useLayoutEffect`, so post-mount stubbing (what
  * `mountWithSize` does) is already too late.
  */
+describe('<Treemap> spotlight', () => {
+  /** The spotlight's lit box: its position and size, or null when none is drawn. */
+  const lit = (c: HTMLElement) => {
+    const el = c.querySelector<HTMLElement>('.dt-treemap-spotlight > div')
+    return el && { left: el.style.left, top: el.style.top, width: el.style.width, height: el.style.height }
+  }
+  /** A top-level cell's box, by label. */
+  const box = (c: HTMLElement, label: string) => {
+    const el = [...c.querySelectorAll<HTMLElement>('.dt-treemap-map > .dt-treemap-cell')].find(e => e.querySelector('.dt-treemap-lbl')?.childNodes[0]?.textContent === label)!
+    return { left: el.style.left, top: el.style.top }
+  }
+
+  it('lights the first top-level cell it accepts, above every cell, at that cell\'s place', () => {
+    const restore = withLayout()
+    try {
+      const props = { ...accessors, minCellArea: null, tiling: 'shared' as const }
+      const { container, rerender } = render(<Treemap root={tree} {...props} spotlight={n => n.n === 'foo'} />)
+      const foo = lit(container)!
+      expect({ left: foo.left, top: foo.top }).toEqual(box(container, 'foo'))
+      expect(container.querySelector<HTMLElement>('.dt-treemap-spotlight')!.style.zIndex).toEqual('3')
+      rerender(<Treemap root={tree} {...props} spotlight={n => n.n === 'bar' || n.n === 'foo'} />)
+      expect([container.querySelectorAll('.dt-treemap-spotlight').length, lit(container)]).toEqual([1, foo])
+      rerender(<Treemap root={tree} {...props} spotlight={n => n.n === 'a.txt'} />)
+      expect(lit(container)).toEqual(null)
+      rerender(<Treemap root={tree} {...props} />)
+      expect(lit(container)).toEqual(null)
+    } finally {
+      restore()
+    }
+  })
+})
+
 function withLayout(w = 400, h = 300) {
   const saved = (['clientWidth', 'clientHeight'] as const).map(
     k => [k, Object.getOwnPropertyDescriptor(HTMLElement.prototype, k)] as const,
@@ -1186,6 +1218,27 @@ describe('<Treemap renderer>', () => {
       expect(container.querySelectorAll('.dt-treemap-cell canvas').length).toBe(0)
     } finally { restore() }
   })
+  it("hatches a remainder only beside a real sibling: one that is all its folder shows draws plain", () => {
+    const restore = withLayout()
+    try {
+      // `solo` holds just its remainder; `mixed` holds `c.txt` beside its own.
+      const aggTree: Node = {
+        n: 'root',
+        size: 400,
+        children: [
+          { n: 'solo', size: 200, children: [{ n: 'solo-rest', size: 200 }] },
+          { n: 'mixed', size: 200, children: [{ n: 'c.txt', size: 120 }, { n: 'mixed-rest', size: 80 }] },
+        ],
+      }
+      const props = { root: aggTree, ...accessors, minCellArea: null, colorForCell: (n: Node) => n.n.endsWith('-rest') ? { dustCount: 125 } : {} }
+      const hatched = (c: HTMLElement) => [...c.querySelectorAll('canvas')].map(el => el.closest('.dt-treemap-cell')?.querySelector('.dt-treemap-lbl')?.childNodes[0]?.textContent)
+      const { container, rerender } = render(<Treemap {...props} />)
+      expect(hatched(container)).toEqual(['mixed-rest'])
+      // Collapsed into `solo/solo-rest`, the remainder is still all `solo` shows.
+      rerender(<Treemap {...props} collapseChains />)
+      expect(hatched(container)).toEqual(['mixed-rest'])
+    } finally { restore() }
+  })
 
   it("default 'dom' renders DOM cells and no canvas", () => {
     const restore = withLayout()
@@ -1368,6 +1421,42 @@ describe('<Treemap> canvas pin ring', () => {
       const closeBtn = tip.querySelector('button') as HTMLElement
       expect(closeBtn.title).toBe('Unpin (Esc)')
       expect(closeBtn.style.pointerEvents).toBe('auto')
+    } finally {
+      restore()
+    }
+  })
+})
+
+describe('<Treemap> canvas hover rings', () => {
+  /** A placed box, as an absolutely positioned overlay element's inline style holds it. */
+  const boxOf = (el: Element) => {
+    const s = (el as HTMLElement).style
+    return { left: s.left, top: s.top, width: s.width, height: s.height }
+  }
+  /** The hover rings drawn: each one's role and box, outermost first. */
+  const rings = (c: HTMLElement) =>
+    [...c.querySelectorAll('.dt-treemap-hover, .dt-treemap-hover-trail')].map(el => ({ ring: el.className, ...boxOf(el) }))
+  /** A cell's box, from its a11y overlay element (the same placed geometry). */
+  const cell = (c: HTMLElement, label: string) =>
+    boxOf([...c.querySelectorAll('.dt-treemap-a11y-cell')].find(b => b.getAttribute('aria-label')?.startsWith(`${label},`))!)
+
+  it('rings the innermost cell under the pointer and each ancestor faintly, until the pointer leaves', () => {
+    const restore = withLayout()
+    try {
+      const { container } = render(<Treemap root={tree} {...accessors} minCellArea={null} renderer="canvas" />)
+      const canvas = container.querySelector('.dt-treemap-map canvas')!
+      expect(rings(container)).toEqual([])
+      // 400×300, foo:bar = 2:1 → bar spans x 266.67–400
+      fireEvent.mouseMove(canvas, { clientX: 350, clientY: 150 })
+      expect(rings(container)).toEqual([{ ring: 'dt-treemap-hover', ...cell(container, 'bar') }])
+      // foo's lower half: b.txt, inside foo
+      fireEvent.mouseMove(canvas, { clientX: 60, clientY: 250 })
+      expect(rings(container)).toEqual([
+        { ring: 'dt-treemap-hover-trail', ...cell(container, 'foo') },
+        { ring: 'dt-treemap-hover', ...cell(container, 'b.txt') },
+      ])
+      fireEvent.mouseLeave(canvas)
+      expect(rings(container)).toEqual([])
     } finally {
       restore()
     }

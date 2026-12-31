@@ -3,7 +3,7 @@ import { keepPreviousData, useQueries, useQuery, useQueryClient } from '@tanstac
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { Link, useLocation, useNavigate, useNavigationType } from 'react-router-dom'
-import { MdLayers } from 'react-icons/md'
+import { MdLayers, MdOutlinePushPin, MdPushPin } from 'react-icons/md'
 import { useActions } from 'use-kbd'
 import { stringParam, useUrlState } from 'use-prms'
 import { bareEmpty, legacyOwner, ownerParam } from './ownerParam'
@@ -33,11 +33,13 @@ import { useRules } from './rules'
 import { useSectionSpy, withoutSection, type SectionMode } from 'use-prms/sections'
 import { decodeSection, encodeSection, LEGACY_ANCHORS, SECTION_IDS, SECTION_KEY } from './homeSections'
 import { useScrollSpyPref } from './prefs'
-import { useKeepInView } from './keepInView'
+import { sectionInView, useKeepInView } from './keepInView'
 import { SectionAnchor } from './SectionAnchor'
 import { barControls } from './pageBar'
 import { LifecycleFold } from './LifecycleFold'
-import { ClassMixTip, Tooltip } from './Tooltip'
+import { ClassMixTip, SlotTip, Tooltip } from './Tooltip'
+import { ExplainTip, Toggle } from './Toggle'
+import { fmtSpan, spanUnits } from './windowSpan'
 import { indexingScans, searchOff } from './defaultScan'
 import { SearchOffNote, SearchOffTip } from './SearchCatchUp'
 import { scansHref, useScanRunOf } from './scanRunsUi'
@@ -72,7 +74,7 @@ import { setCurrentScan, useMyUserState, useOwnerIndex, useOwners } from './owne
 import { ledgerRevOf, ownerScope, ownerScopeReady, pageLedgerKey, scopeKeyOf } from './viewScope'
 import { useRegistryLoaded } from './identities'
 import { applyLedger } from './ledgerOverlay'
-import { MultiSelect } from './MultiSelect'
+import { MultiSelect } from 'tk-multi-select'
 import { SiteNav, topbarH } from './SiteNav'
 import { canvasWidth } from './canvas'
 import type { MenuEntry } from './SiteNav'
@@ -258,6 +260,8 @@ function AppContent() {
   // Brushing: the view's child (by name) hovered in either the treemap or its
   // children table, lit in both (a ring on the cell, the row's hover tint).
   const [brush, setBrush] = useState<string | null>(null)
+  // The diff's own brush: its map's top-level cell and its table's row, by `DiffNode` key, lit in each other.
+  const [diffBrush, setDiffBrush] = useState<string | null>(null)
   // The date brush shared by the map's gradient key and the age chart's bars.
   const [band, setBand] = useState<DayBand | null>(null)
   useEffect(() => {
@@ -279,6 +283,10 @@ function AppContent() {
   // `?cl=` ⊆ snca — the storage-class axis (server-side): the view's bytes
   // are cut to the allowed classes. All four = no scope.
   const [clP, setClP] = useUrlState('cl', stringParam(), true)
+  // `?g=<name>`: one of the store's bucket groups as the map's root (specs/bucket-groups.md): the server restricts every
+  // root-level read to its buckets (`functions/_lib/groups.ts`); below the root it is ignored, and the crumbs keep it
+  // (root › group › bucket). Picking one pushes history, like a drill.
+  const [gP] = useUrlState('g', stringParam(), true)
   const classSet = useMemo((): ReadonlySet<ClassAxis> | null => {
     const on = new Set(CLASS_AXES.filter(c => (clP ?? '').includes(c)))
     return on.size > 0 && on.size < CLASS_AXES.length ? on : null
@@ -311,10 +319,11 @@ function AppContent() {
   // …and under an owner pool (the static index's hits are owner slices), not a person or a class scope (refused there too).
   const fScopeRefused = indexedOnly && !!fqRaw && fParse.ok && (!!activeLens || !!classSet) ? REJECT_MESSAGES['unsupported-scope'] : undefined
   const fq = fParse.ok && !fScopeRefused ? fqRaw : undefined
-  const scopeQs =
+  const axesQs =
     owner.qs +
     (classSet ? `&cl=${CLASS_AXES.filter(c => classSet.has(c)).join('')}` : '') +
     (fq ? `&q=${encodeURIComponent(fq)}&qs=${syntax.id}` : '')
+  const scopeQs = axesQs + (gP ? `&g=${encodeURIComponent(gP)}` : '')
   // A user lens or an owner pool folds the live ledger server-side, so those
   // views' queries carry its revision: an assignment (or its undo) refetches
   // them; everything else ignores the ledger. The ledger's first load is not a
@@ -457,6 +466,16 @@ function AppContent() {
     }
     return picks
   }, [asof, earlier, times])
+  // The duration buttons: the presets, plus the window's own length as a lit chip, in order, when it isn't one of them.
+  const durationPicks = useMemo(() => {
+    const picks: { label: string; ms: number; scan: string; current?: true }[] = [...spanPicks]
+    if (!asof || !diffPrev || picks.some(p => p.scan === diffPrev)) return picks
+    const ms = scanInstant(asof, times) - scanInstant(diffPrev, times)
+    if (!(ms > 0)) return picks
+    const i = picks.findIndex(p => p.ms > ms)
+    picks.splice(i < 0 ? picks.length : i, 0, { label: fmtSpan(ms), ms, scan: diffPrev, current: true })
+    return picks
+  }, [spanPicks, asof, diffPrev, times])
   // Lazy drill (specs/done/path-index-lazy-drill.md step 3, now the primary
   // source): the map's base is the store root's answer, and every level of
   // the drilled path gets its own subtree queries, grafted in depth order
@@ -738,6 +757,8 @@ function AppContent() {
   })
   // A drill from the diff keeps the diff where it was on screen (the spy scrolls a new path to the top).
   const holdDiff = useKeepInView('diff', location.key)
+  // A crumb holds the section being read where it is on screen, as the diff's drills hold the diff.
+  const holdView = () => holdDiff(sectionInView(SECTION_IDS, topbarH()))
   // Turned off: drop the section it last wrote, so a copied link doesn't open (or unfurl) at a section no longer in
   // view. After the spy has stopped writing: stripped in the same tick, the still-writing spy put it back.
   const spyWas = useRef(spy)
@@ -788,6 +809,8 @@ function AppContent() {
   const ageBudget = Math.max(64, Math.min(1024, Math.round(canW / 2)))
   const ageQ = useQuery({
     queryKey: ['age', store.key, cutKey, drillPath, ageBudget],
+    // A drill keeps the last path's chart, dimmed under a spinner, until this one's lands (no collapse and reflow)
+    placeholderData: keepPreviousData,
     queryFn: async () => {
       const pf = perf.start('age', `${drillPath || '/'}@${asof}|b${ageBudget}`)
       const r = await pf.track(sfetch(`/api/age-pyramid?${cutQs}&path=${encodeURIComponent(drillPath)}&bin_budget=${ageBudget}`, { credentials: 'include', cache: 'no-cache' }))
@@ -804,7 +827,7 @@ function AppContent() {
   // A scan whose run hasn't finished has no age rows yet (its age tiers are listed by the run's last step,
   // `index-sync`, after search indexing). When the scan before it has rows here, the section says so and links it,
   // rather than vanishing; a deployment with no age index at all (both empty) still shows nothing.
-  const ageEmpty = !ageQ.isPending && !ageQ.isError && !(ageQ.data?.records.length) && !!asof
+  const ageEmpty = !ageQ.isPending && !ageQ.isPlaceholderData && !ageQ.isError && !(ageQ.data?.records.length) && !!asof
   const agePrevQ = useQuery({
     queryKey: ['age', store.key, prevScan, drillPath, ageBudget],
     queryFn: async () => {
@@ -825,6 +848,7 @@ function AppContent() {
   // (per-vintage grew/shrank). Only fetched when a diff window exists.
   const ageBaseQ = useQuery({
     queryKey: ['age', store.key, startAt ?? diffPrev, drillPath, ageBudget],
+    placeholderData: keepPreviousData,
     queryFn: async () => {
       const pf = perf.start('age', `${drillPath || '/'}@${diffPrev}|b${ageBudget}`)
       const r = await pf.track(sfetch(`/api/age-pyramid?${startAt ? `at=${startAt}` : `date=${diffPrev}`}&path=${encodeURIComponent(drillPath)}&bin_budget=${ageBudget}`, { credentials: 'include', cache: 'no-cache' }))
@@ -851,6 +875,25 @@ function AppContent() {
     return { pathname: treeHref(store, segs), search: q.size ? `?${q}` : '' }
   }
   const drillTo = (segs: string[]) => navigate(drillLoc(segs))
+  /** The store root with bucket group `g` (`?g=`; none: every bucket). */
+  const groupLoc = (g: string | undefined) => {
+    const q = new URLSearchParams(withoutSection(search))
+    q.delete('open')
+    if (g) q.set('g', g)
+    else q.delete('g')
+    return { pathname: treeHref(store, store.root ?? []), search: q.size ? `?${q}` : '' }
+  }
+  // The store's bucket groups (`/api/groups`): the root's picker lists them beside its buckets.
+  const groupsQ = useQuery({
+    queryKey: ['groups', store.key],
+    staleTime: Infinity,
+    queryFn: async () => {
+      const r = await sfetch('/api/groups', { credentials: 'include' })
+      if (!r.ok) throw apiError(r.status, await r.text())
+      return (await r.json() as { groups: { name: string; label: string; buckets: string[] }[] }).groups
+    },
+  })
+  const groups = groupsQ.data ?? []
   // `?open=<name>`: an object under the drilled directory, shown in the leaf
   // viewer below the map (objects.ts `openHref`). Opening pushes history, so
   // Back closes it.
@@ -886,6 +929,8 @@ function AppContent() {
   const hasAttr = !!meta?.users?.length
   // The page bar's controls, each on what backs it (`pageBar.ts`).
   const bar = barControls({ owners: store.owners, hasAttr, classes: store.prices, readRange: !!readRange })
+  // A `<label>` around the color mode's `<select>`, but not around its toggle's radios (a click on the text would pick one)
+  const ColorCtl = bar.color.length === 2 ? 'span' : 'label'
   const effMode = mapColorMode(modeP, bar.color, lensDefaultMode)
   // The age chart's color axis: an explicit `?ac=` wins; otherwise it follows
   // the map. The read axis needs strata that carry `a` (scans published from
@@ -1007,7 +1052,9 @@ function AppContent() {
   // Diff model (built tree + movement totals + formatters), shared by the diff
   // header band and the diff map. Built here so the header stays mounted while a
   // diff is loading/errored (the map isn't rendered then).
-  const diffModel = useDiffModel(diff, !diffPath, scopeDesc)
+  // The window's length, between its two scans' times: stated beside the pickers, and each movement row's rate
+  const diffSpanMs = asof && diffPrev ? scanInstant(asof, times) - scanInstant(diffPrev, times) : undefined
+  const diffModel = useDiffModel(diff, !diffPath, scopeDesc, diffSpanMs)
   // Controlled treemap drill path, resolved against the (possibly filtered/
   // scoped) tree each render: `?p=` survives scope toggles, filters, and scan
   // switches by re-walking the new tree; a vanished path truncates to its
@@ -1044,10 +1091,11 @@ function AppContent() {
     const d = i < 0 ? undefined : (subtreeQs[i]?.data ?? coarseQs[i]?.data) as (MatchFields & { matchesCapped?: boolean; partialReason?: string; approximateReason?: string; rollup?: unknown }) | undefined
     return rowMatchesOf(d?.matched, matchedListOf(d))
   }, [fq, subStamp, tblPath, subtreePaths]) // eslint-disable-line react-hooks/exhaustive-deps
-  const onMapPath = (p: TreeNode[]) => drillTo(p.slice(1).map(n => n.name))
+  // Every in-page drill holds the section being read where it is on screen (`holdView`), as the crumbs do
+  const onMapPath = (p: TreeNode[]) => { holdView(); drillTo(p.slice(1).map(n => n.name)) }
   // Worklist rows / children table → drill the map to a prefix (the new path
   // starts at the top, where the map is).
-  const openPath = (segs: string[]) => drillTo(segs)
+  const openPath = (segs: string[]) => { holdView(); drillTo(segs) }
   // A server user-lens map is already just that user's bytes — nothing to dim.
   const effHl: Highlight | null = activeLens ? null : hl
 
@@ -1098,7 +1146,7 @@ function AppContent() {
       // Not Escape (that reads as "dismiss"; it stays for unpinning tips);
       // Backspace still pops the map too.
       defaultBindings: ['g u'],
-      handler: () => { const s = drillPath.split('/').filter(Boolean); if (s.length) drillTo(s.slice(0, -1)) },
+      handler: () => { const s = drillPath.split('/').filter(Boolean); if (s.length) { holdView(); drillTo(s.slice(0, -1)) } },
     },
     'owner:me': { label: 'Owner: my files', group: 'Scope', handler: () => setOP('me') },
     'owner:owned': { label: 'Owner: owned only', group: 'Scope', handler: () => setOP('owned') },
@@ -1294,16 +1342,50 @@ function AppContent() {
   // The deepest crumb's page at the provider (`Store.externalLink`), as an icon right after its name.
   const atRoot = segs.length <= storeRoot.length
   const ext = <ExtLink link={store.externalLink?.(segs, here?.kind !== 'file')} />
-  const rootCrumb = <RootCrumb treeName={mapTree?.name} rootLabel={rootLabel} rootTitle={rootTitle} scopeWord={store.rootLabel} here={atRoot} onClick={() => drillTo(storeRoot)} />
+  // A bucket group (`?g=`) sits between the root and its buckets: the root crumb leaves the group (its label the
+  // deployment's, not the group root's). At the group's root the picker stands in for its crumb (`<root> › [group]`);
+  // below it, the group's crumb returns to the group's root (`<root> › <group> / <bucket>`). Its label: the group
+  // root's own name (the view's tree), else the groups list's, else its key.
+  const group = gP ? groups.find(x => x.name === gP) : undefined
+  const groupLabel = gP ? (mapTree?.name ?? group?.label ?? gP) : undefined
+  const groupMembers = group ? <>{group.buckets.length} buckets: {group.buckets.join(', ')}</> : <>bucket group <code>{gP}</code></>
+  const rootCrumb = <RootCrumb treeName={gP ? undefined : mapTree?.name} rootLabel={rootLabel} rootTitle={rootTitle} scopeWord={store.rootLabel} here={atRoot && !gP} onClick={() => { holdView(); navigate(groupLoc(undefined)) }} />
+  // The store's groups beside its buckets: a pick shows that group's root; "all" the store's. In a group it is shown
+  // even before (or without) the groups list, holding the group's own entry.
+  const groupPicker = (groups.length > 0 || gP) && (
+    <FitSelect className="tb-select tb-group" value={gP ?? ''} ariaLabel="Bucket group" onChange={e => navigate(groupLoc(e.target.value || undefined))}>
+      <option value="">{gP ? 'all buckets' : 'groups…'}</option>
+      {groups.map(x => <option key={x.name} value={x.name}>{x.label}</option>)}
+      {gP && !group && <option value={gP}>{groupLabel}</option>}
+    </FitSelect>
+  )
+  const groupCrumb = gP && (atRoot
+    ? (
+      <span>
+        <span className="sep">›</span>
+        <Explain text={groupMembers}>{groupPicker}</Explain>
+        {ext}
+      </span>
+    )
+    : (
+      <span>
+        <span className="sep">›</span>
+        <Tooltip content={groupMembers}>
+          <button type="button" onClick={() => { holdView(); drillTo(storeRoot) }}>{groupLabel}</button>
+        </Tooltip>
+      </span>
+    ))
   const crumbs = (
     <span className="tb-path" aria-label="Drilled path">
-      {atRoot ? <span>{rootCrumb}{ext}</span> : rootCrumb}
+      {atRoot && !gP ? <span>{rootCrumb}{ext}</span> : rootCrumb}
+      {groupCrumb}
+      {atRoot && !gP && groupPicker}
       {segs.map((sg, i) => i < storeRoot.length ? null : (
         <span key={i}>
           <span className="sep">/</span>
           {i === segs.length - 1
             ? <><PathPopover label={sg} fullPath={crumbFullPath} copy={crumbCopy} />{ext}</>
-            : <Tooltip content={<code>{pathText(pathScheme, segs.slice(0, i + 1))}</code>}><button type="button" onClick={() => drillTo(segs.slice(0, i + 1))}>{sg}</button></Tooltip>}
+            : <Tooltip content={<code>{pathText(pathScheme, segs.slice(0, i + 1))}</code>}><button type="button" onClick={() => { holdView(); drillTo(segs.slice(0, i + 1)) }}>{sg}</button></Tooltip>}
         </span>
       ))}
     </span>
@@ -1338,7 +1420,7 @@ function AppContent() {
           </Tooltip>
         )}
         {bar.color.length > 1 && (
-          <label className="tb-ctl">
+          <ColorCtl className="tb-ctl">
             <span className="lbl">color</span>
             <Explain label={bar.color.length === 2 ? MODE_LABELS[effMode] : undefined} text={
               effMode === 'date' ? <>Object <b>{time.description}</b>, from the bucket listings (a folder’s cell = its newest object). {store.objectsNote}</>
@@ -1352,14 +1434,12 @@ function AppContent() {
             }>
               {/* two modes: a segmented toggle (one click to switch); more: a select */}
               {bar.color.length === 2
-                ? <span className="tb-seg" role="radiogroup" aria-label="Color plots by">
-                    {bar.color.map(m => <button key={m} type="button" role="radio" aria-checked={effMode === m} className={effMode === m ? 'on' : ''} onClick={() => setMode(m)}>{MODE_LABELS[m]}</button>)}
-                  </span>
+                ? <Toggle<ColorMode> className="tb-seg" aria-label="Color plots by" value={effMode} onChange={setMode} options={bar.color.map(m => ({ value: m, label: MODE_LABELS[m] }))} />
                 : <FitSelect className="tb-select" value={effMode} ariaLabel="Color plots by" onChange={e => setMode(e.target.value as ColorMode)}>
                     {bar.color.map(m => <option key={m} value={m}>{MODE_LABELS[m]}</option>)}
                   </FitSelect>}
             </Explain>
-          </label>
+          </ColorCtl>
         )}
         {bar.shade && (
           /* Secondary color axis: a shade *within* each cell's primary color.
@@ -1379,9 +1459,17 @@ function AppContent() {
             <span className="lbl">class</span>
             <MultiSelect<ClassAxis>
               label="storage classes"
-              options={CLASS_AXES.map(c => ({ key: c, label: CLASS_NAMES[CLASS_OF[c]], glyph: '●', color: CLASS_COLORS[CLASS_OF[c]], tip: `Only bytes in ${CLASS_NAMES[CLASS_OF[c]]} storage — every size on the page shrinks to that share (objects pro-rated).` }))}
+              items={CLASS_AXES.map(c => ({ value: c, label: CLASS_NAMES[CLASS_OF[c]], color: CLASS_COLORS[CLASS_OF[c]], tip: `Only bytes in ${CLASS_NAMES[CLASS_OF[c]]} storage — every size on the page shrinks to that share (objects pro-rated).` }))}
               selected={classSet ? [...classSet] : CLASS_AXES}
               onChange={setClasses}
+              // Not the `Tooltip` wrapper: its span would sit between the row and its `<label>`
+              Tip={SlotTip}
+              // Each row's name in its class's color, as the button's
+              renderItem={({ item, defaultNode }) => <span className="ms-kind" style={{ color: item.color }}>{defaultNode}</span>}
+              className="tb-select ms-btn"
+              summary={s => s.length === CLASS_AXES.length
+                ? <span className="ms-all">all</span>
+                : s.map(c => <span key={c} className="ms-sel" style={{ color: CLASS_COLORS[CLASS_OF[c]] }}><span className="ms-glyph" aria-hidden>●</span>{CLASS_NAMES[CLASS_OF[c]]}</span>)}
             />
           </span>
         )}
@@ -1556,13 +1644,13 @@ function AppContent() {
           {/* The map's own listing — this node's children, or (`?tm=`) the largest files / folders anywhere below it:
               the whole directory's, so not under a scope (lens, owner pool, class, name filter) it couldn't honor. */}
           {mapPath && (
-            <div id="tbl"><ChildrenTable
+            <div id="tbl" className={mapStale ? 'busy-host stale' : 'busy-host'}>{mapStale && <Busy top label={mapRetrying ?? 'loading view…'} />}<ChildrenTable
               node={mapPath[mapPath.length - 1]}
               segs={tblSegs}
               scheme={store.scheme}
               bucketSchemes={store.bucketSchemes}
               scan={asof}
-              flatOk={objects && !scopeQs}
+              flatOk={objects && !axesQs}
               ownerIdx={ownersMode ? ownerIdx : undefined}
               userIdx={userIdx}
               onPickUser={u => pickUser(u, false)}
@@ -1631,6 +1719,7 @@ function AppContent() {
         filterQs={fq ? `&q=${encodeURIComponent(fq)}&qs=${syntax.id}` : undefined}
         scans={scans} times={times} fmt={fmtS} prefix={seriesPath ?? drillPath}
         user={ownerUser}
+        group={gP}
         pool={ownerMode === 'unowned' ? 'unowned' : ownerMode === 'owned' ? 'owned' : null}
         ledgerRev={ledger}
         scopeReady={scopeReady && seriesPath !== undefined}
@@ -1675,6 +1764,16 @@ function AppContent() {
                   : <ScanCombobox value={diffPrev} scans={earlier} onChange={setFrom} label="Diff from scan" fmt={fmtS} />}
               </Explain>
             </>)}
+            {/* Each end's mode sits by its picker (Ryan, 2026-11-28): a pin. The start, unpinned, tracks a duration
+                back from the end (the buttons after the pickers); the end, unpinned, follows the latest scan. */}
+            <Explain text={startPinned
+              ? <>Start is <b>pinned</b> to this scan: the window's near end stays put as new scans arrive. Click to track a duration back from the end instead.</>
+              : <>Start tracks a <b>duration</b> back from the end (the buttons after the pickers): the window keeps its length as new scans arrive. Click to pin it to this scan.</>}>
+              <button type="button" className={`d-pin${startPinned ? ' on' : ''}`} aria-pressed={startPinned} aria-label={startPinned ? 'Start pinned to its scan' : 'Start tracks a duration'}
+                onClick={() => startPinned ? setSpan(asof && diffPrev ? spanTo(asof, diffPrev) : undefined) : setFrom(diffPrev ?? undefined)}>
+                {startPinned ? <MdPushPin /> : <MdOutlinePushPin />}
+              </button>
+            </Explain>
             <span className="arrow"> → </span>
             {nudges('to', <>
               {union && asof
@@ -1682,44 +1781,43 @@ function AppContent() {
                     fallback={<ScanCombobox value={asof} scans={scans} onChange={setDP} label="Diff to scan (the page's scan)" fmt={fmtS} />} />
                 : <ScanCombobox value={asof} scans={scans} onChange={setDP} label="Diff to scan (the page's scan)" fmt={fmtS} />}
             </>)}
-            <span className="d-modes">
-              <span className="gran d-mode" role="radiogroup" aria-label="Diff start">
-                <span className="d-mode-lbl">start</span>
-                <Explain text={<>Start tracks a <b>duration</b> back from the end (the buttons beside it): the window keeps its length as new scans arrive.</>}>
-                  <button type="button" role="radio" aria-checked={!startPinned} className={startPinned ? '' : 'on'}
-                    onClick={() => startPinned && setSpan(asof && diffPrev ? spanTo(asof, diffPrev) : undefined)}>duration</button>
-                </Explain>
-                <Explain text={<>Start is <b>pinned</b> to the scan picked on the left: the window's near end stays put as new scans arrive.</>}>
-                  <button type="button" role="radio" aria-checked={startPinned} className={startPinned ? 'on' : ''}
-                    onClick={() => !startPinned && setFrom(diffPrev ?? undefined)}>pinned</button>
-                </Explain>
-              </span>
-              {!startPinned && spanPicks.length > 0 && (
-                <span className="gran spans" role="radiogroup" aria-label="Diff span (back from the after scan)">
-                  {spanPicks.map(({ label, ms, scan }) => (
-                    <Explain key={label} text={<>Diff over the last {label}: {fmtS(scan)} → {fmtS(asof)}</>}>
-                      <button role="radio" aria-checked={diffPrev === scan} className={diffPrev === scan ? 'on' : ''}
-                        onClick={() => setSpan(scan === prevScan ? undefined : ms)}>
-                        {label}
-                      </button>
-                    </Explain>
-                  ))}
-                </span>
-              )}
-              {endIsLatest && (
-                <span className="gran d-mode" role="radiogroup" aria-label="Diff end">
-                  <span className="d-mode-lbl">end</span>
-                  <Explain text={<>End follows the <b>latest</b> scan as new ones arrive.</>}>
-                    <button type="button" role="radio" aria-checked={!endPinned} className={endPinned ? '' : 'on'}
-                      onClick={() => endPinned && setEndPin(false)}>latest</button>
-                  </Explain>
-                  <Explain text={<>End is <b>pinned</b> to the scan picked on the right.</>}>
-                    <button type="button" role="radio" aria-checked={endPinned} className={endPinned ? 'on' : ''}
-                      onClick={() => !endPinned && setEndPin(true)}>pinned</button>
-                  </Explain>
-                </span>
-              )}
-            </span>
+            {endIsLatest && (
+              <Explain text={endPinned
+                ? <>End is <b>pinned</b> to this scan. Click to follow the latest scan as new ones arrive.</>
+                : <>End follows the <b>latest</b> scan as new ones arrive. Click to pin it to this scan.</>}>
+                <button type="button" className={`d-pin${endPinned ? ' on' : ''}`} aria-pressed={endPinned} aria-label={endPinned ? 'End pinned to its scan' : 'End follows the latest scan'}
+                  onClick={() => setEndPin(!endPinned)}>
+                  {endPinned ? <MdPushPin /> : <MdOutlinePushPin />}
+                </button>
+              </Explain>
+            )}
+            {/* The window's length: among the duration buttons when the start tracks one (a lit chip of its own when it
+                isn't a preset), else beside the pickers. */}
+            {(startPinned || durationPicks.length === 0) && diffSpanMs !== undefined && diffSpanMs > 0 && (
+              <Tooltip content={<>
+                <div>{fmtS(diffPrev)} → {fmtS(asof)}</div>
+                {spanUnits(diffSpanMs).map(u => <div key={u}>{u}</div>)}
+              </>}>
+                <span className="d-span" tabIndex={0} aria-label={`diff window: ${fmtSpan(diffSpanMs)}`}>{fmtSpan(diffSpanMs)}</span>
+              </Tooltip>
+            )}
+            {!startPinned && durationPicks.length > 0 && (
+              // Each pick's scan is distinct (`spanPicks`), so the lit one is the pick whose scan is the start
+              <Toggle className="gran spans" look="pills" aria-label="Diff span (back from the after scan)" Tip={ExplainTip}
+                value={durationPicks.find(p => p.scan === diffPrev)?.label ?? null}
+                onChange={v => {
+                  const p = durationPicks.find(p => p.label === v)
+                  if (p && !p.current) setSpan(p.scan === prevScan ? undefined : p.ms)
+                }}
+                options={durationPicks.map(({ label, ms, scan, current }) => ({
+                  value: label,
+                  label,
+                  className: current ? 'current' : undefined,
+                  tip: current
+                    ? <>The window now: {fmtS(scan)} → {fmtS(asof)} ({spanUnits(ms).join(' · ')}), not one of the presets</>
+                    : <>Diff over the last {label}: {fmtS(scan)} → {fmtS(asof)}</>,
+                }))} />
+            )}
             {diff && !diffStale ? null : diffErr && !diffStale && /^(404|409)/.test(diffErr.message) ? (
               <span className="tab-note">
                 {' '}· {diffErr.message.startsWith('404')
@@ -1750,10 +1848,10 @@ function AppContent() {
                   the chart follow, and the diff itself re-reads at the new
                   prefix (its rows are relative to the drilled path). The diff
                   stays where it was on screen (`holdDiff`). */}
-              <DiffTreemap model={diffModel} onDrill={rel => { holdDiff(); drillTo([...diffSegs, ...rel]) }} onOpen={rel => openObject([...diffSegs, ...rel])} hrefs={{ drill: rel => cellHrefs.drill([...diffSegs, ...rel]), open: rel => cellHrefs.open([...diffSegs, ...rel]) }} />
+              <DiffTreemap model={diffModel} onDrill={rel => { holdDiff(); drillTo([...diffSegs, ...rel]) }} onOpen={rel => openObject([...diffSegs, ...rel])} hrefs={{ drill: rel => cellHrefs.drill([...diffSegs, ...rel]), open: rel => cellHrefs.open([...diffSegs, ...rel]) }} brush={diffBrush} onBrush={setDiffBrush} />
               {/* The map's tabular twin: the same cells as rows, sortable; a
                   row's name drills like its cell. */}
-              <DiffTable model={diffModel} scheme={store.scheme} segs={diffSegs} onDrill={rel => { holdDiff(); openPath([...diffSegs, ...rel]) }} onOpen={rel => openObject([...diffSegs, ...rel])} />
+              <DiffTable model={diffModel} scheme={store.scheme} segs={diffSegs} onDrill={rel => { holdDiff(); drillTo([...diffSegs, ...rel]) }} onOpen={rel => openObject([...diffSegs, ...rel])} brush={diffBrush} onBrush={setDiffBrush} />
               {diffStaleOther || diffStale
                 ? <Busy label={`aligning ${fmtS(diffPrev)} → ${fmtS(asof)}…`} />
                 : diffRefining
@@ -1804,7 +1902,10 @@ function AppContent() {
           </p>
         )}
         {age.length > 0 && (
+          <div className={ageQ.isPlaceholderData || ageBaseQ.isPlaceholderData ? 'busy-host stale' : 'busy-host'}>
           <AgeChart rows={age} baseRows={diffPrev ? ageBase : undefined} diffLabels={diffPrev && asof ? { from: fmtS(diffPrev), to: fmtS(asof) } : undefined} catOrder={catOrder} mode={ageMode} mapMode={effMode} picked={ageModeP === ageMode} dateAxis={dateRange} onMode={m => setAgeModeP(m)} modes={ageModes} userIdx={userIdx} readRange={ageReadRange} readThrough={ageReadRange ? readThru : null} readTint={readTint} readUnlogged={readUnlogged} scheme={store.scheme} band={band} onBand={setBand} />
+          {(ageQ.isPlaceholderData || ageBaseQ.isPlaceholderData) && <Busy label="loading ages…" />}
+          </div>
         )}
       </section>
       )}
