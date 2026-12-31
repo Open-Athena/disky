@@ -164,6 +164,102 @@ At these sizes the corpus nearly fits even at 250 MB, so both curves are close t
 
 **Checks:** `test_static_drill.py::test_today_rows_equal_the_range_join` (exact rows for the child itself vs below it, siblings sharing a prefix `x0` / `xy` / `x.bin`, nested candidates, an empty segment, other members and directories, against the former join) and `::test_settling_by_ranges_writes_the_same_bytes` (every fixture run rebuilt with the former join, without prefetch: the same files byte for byte, the same rows per call, the calls' candidate and row counts pinned), with the existing prefetch tests (serial / prefetch / a 64-byte cache, byte-identical; no fetch inside the loops).
 
+### A scan's append on cw after the 12-29 rework (2026-12-30)
+
+cw's first scan on image `0491ec9832aa` (12-30T0337, appended by the catch-up coordinator), against 12-29T2326 on `626a88ec7433`. Between them are cloud 561eff84c (the catalog's events per distinct name and parent), ab2c46ff7 (`short_roots` the same way), ff86adf59 (`hist_sql` / `suffix_sql` from each name's hex runs) and 1c632887e (`first_hit_sql` from runs). The later delta is larger: 962,849 new paths (764,414), 63 new members (45), 4 scans of xcount carried (3), 3 tiers (2). Logs: `wt/cw` `tmp/sn-{catalog,drill-short,drill}-{2326,0336}-full.txt`.
+
+| step | 12-29T2326 | 12-30T0337 |
+|---|---:|---:|
+| catalog append | 1,688 s | 204 s |
+| … the last scan's events (before: long members' events + short literals) | 329 + 739 s | 24 s |
+| … candidates (carried) | 145 s | 45 s |
+| … members | 234 s | 63 s |
+| … new members' history | 222 s (45) | 56 s (63) |
+| … catalog RSS peak | 36.3 GiB | 22.2 GiB |
+| drill-short (job wall) | ~15 m 52 s | 5 m 19 s |
+| … delta roots | ~11–12 min | 7 s |
+| … rollups (touched directories → newly heavy) | 160 s | 173 s |
+| … of which newly heavy | 85 dirs, 15 s | 75 dirs, 15 s |
+| … `short_roots` rows | 31.2 M | 35.6 M |
+| long drill (log span) | ~17 m 7 s | 10 m 39 s |
+| … digests | 388 s (2 chunks) | 110 s (3 chunks) |
+| … delta roots | 814 s | 241 s |
+| … member_roots | 529 s (52.6 M roots) | 98 s (64.3 M roots) |
+| … rollups (touched directories → newly heavy) | 296 s | 341 s |
+| … of which probes | 72,511, 97 s | 94,656, 77 s |
+| … of which settling | 1,366 dirs, 88 s | 1,346 dirs, 88 s |
+| … of which newly heavy | 107 dirs (8.29 M earlier roots), 26 s | 580 dirs (51.8 M), 98 s |
+| … long drill RSS peak | 51.6 GiB | 63.2 GiB |
+
+The long drill's largest step is now `delta roots` (241 s over 3 chunks), then `digests` (110 s). The rollups' `N newly heavy, … inserted in Xs` line counted from the rollups' start (touched directories, probes, settling, the sums) on these images; it times the loop alone now. The loop itself is the chunk lines' last figure: 26 → 98 s on the long side, which scales with the directories' earlier roots (8.3 M → 51.8 M, data-dependent: 580 directories turned heavy at once).
+
+This scan's appends first failed with ENOSPC (05:24–07:46Z) before any catalog or drill job ran. The catch-up coordinator's Cloud Scheduler body lacked `$BATCH_BOOT_IMAGE`, so its stages booted COS, which has no `mdadm` to make the local SSDs an array. cloud afaf2195d gives such a policy `batch-debian` whatever the submitter's env.
+
+### A small-delta append on gcs after the 12-29 rework (2026-12-30)
+
+gcs's first scan on image `22eeae19d` (12-30T1340, run `gcs-usage-snapshot-c49fd9c9-62ed-4c710`, 13:41–15:55Z, nominal), 6.5 h after the 07:03 scan: read it as a small delta, not a typical day's. Generation `2026-10-08c.c004`, 45 scans past the base. The image carries the cloud commits above (561eff84c, ab2c46ff7, ff86adf59, 1c632887e, afaf2195d). Logs: `wt/gcs` `tmp/cv/sn-{1340,catalog-2026-12-30-1340-150911,drill-2026-12-30-1340-151347}.log`.
+
+| step | 12-30T1340 |
+|---|---:|
+| static_names task | 17 m 53 s |
+| append (256 ranges, 16 tasks) | 368 s wall (~2 min of it scheduling) |
+| shards ∥ catalog | 121 s ∥ 276 s wall |
+| catalog append (job `s` 145.5) | 119.1 s |
+| … carried inputs | 4.4 s |
+| … merge the tiers' catalogs (4; 14,991,040 → 14,910,451 rows) | 14.5 s |
+| … previous cells | 2.2 s (RSS 5.11 GiB) |
+| … candidates (carried; 43,263) | 5.8 s |
+| … members (0 new; 116,826 members) | 101.0 s (RSS 5.11 → 15.15 GiB) |
+| … the last scan's events (99,898 long members) | 0.9 s |
+| … cells (6,172 rows) | 9.3 s (RSS 18.86 GiB) |
+| … diff against the tiers | 7.0 s |
+| drill | 214 s wall (anchors 272 s alongside) |
+| … build (1 new path) | 40–41 s per task |
+| … long rollups (18,912 touched dirs, 0 newly heavy, 801 rows) | 23 s |
+| … short rollups (4,950 touched dirs, 746 rows) | 12 s |
+| publish, r2, prune | 3 s, 121 s, 7 s |
+
+With little new, the catalog's `members` step was 85% of its append: it reread the base rows of every candidate that wasn't a member, the same rows each scan. cloud bd07f2190 carries those counts in the scan's state (`bexact`, specs/append-open-state.md), so from the second scan on an image with it, only new candidates are read from the base.
+
+### `bexact` on cw (2026-12-30/31)
+
+cw's first two scans on image `9e0e8478c7ee` (cloud bd07f2190): 12-30T2013 had no `bexact` to read and wrote it; 12-31T0020 read it. Logs: `wt/cw` `tmp/sn-catalog-{2013,0020}-full.txt`.
+
+| step | 12-30T2013 (writes it) | 12-31T0020 (reads it) |
+|---|---:|---:|
+| merge the tiers' catalogs | 21.9 s (4 tiers) | 20.4 s (2) |
+| catalog append | 182.4 s | 107.5 s |
+| … previous cells | 4.1 s | 4.3 s |
+| … candidates (carried; xcount over 8 / 9 scans) | 24.4 s (25,563) | 9.6 s (25,722) |
+| … members | 74.8 s (1,059 base counts read) | 7.6 s (46 read, 1,028 carried) |
+| … … RSS peak | 11.73 GiB | 6.64 GiB |
+| … the last scan's events (long members) | 22.0 s (67,629) | 22.2 s (67,660) |
+| … new members' history | 40.5 s (31) | 46.6 s (43) |
+| … cells | 16.7 s | 17.4 s |
+| … catalog RSS peak (at cells) | 19.95 GiB | 16.21 GiB |
+| diff against the tiers | 4.4 s | 3.3 s |
+
+`members` went from 74.8 to 7.6 s and no longer raises the catalog's RSS (6.64 GiB is the previous cells' peak). Before `bexact` it was 63 s on cw's 12-30T0337 (table above). The append is now led by new members' history (46.6 s, which grows with how many members join), then the last scan's events (22.2 s) and cells (17.4 s).
+
+### `bexact` on gcs (2026-12-31)
+
+gcs's last scan without it and its first scan with it: 12-31T0706 (the scheduled run, image `22eeae19d`, a full day's changes) and 12-31T1358 (manual, image `8bf026fdc` = cloud ea6ecc399, a small delta; no earlier scan had a `bexact` to carry, so it read every count and wrote it). Generation `2026-10-08c.c004`. Logs: gcs's `sn-catalog-2026-12-31-1358-151924`.
+
+| step | 12-31T0706 (no `bexact`) | 12-31T1358 (writes it) |
+|---|---:|---:|
+| scans past the base | 46 | 47 |
+| merge the tiers' catalogs | not sent | 13.8 s (5 tiers; 15,043,092 → 14,944,011 rows) |
+| catalog append | 113.9 s | 110.6 s |
+| … previous cells | not sent | 2.1 s (RSS 5.11 GiB) |
+| … candidates (carried) | 43,263 | 3.9 s (43,266) |
+| … members (0 new; 116,826 members) | 97.6 s (RSS peak 15.14 GiB) | 94.7 s (0 of 2,477 carried; RSS peak 15.18 GiB) |
+| … the last scan's events (99,898 long members) | 1.4 s | 1.0 s |
+| … cells | 8.7 s (RSS 18.88 GiB) | 8.9 s (RSS 18.89 GiB) |
+| diff against the tiers | 6.7 s | 6.6 s |
+| catalog total | not sent | 136.1 s |
+
+The scan took 13:58–16:04Z (index 49 m 18 s, static_names 18 m 50 s, interval_store 28 m 31 s, post 11 m 49 s). Its `bexact.parquet` holds 2,477 counts in 13,227 B: on gcs only 2,477 of 43,266 candidates aren't members (cw: 1,074 of 25,722). Reading those 2,477 counts is what `members` spends its RSS on: `BaseShards.prefetch` decodes at most two edge row groups' `s` column per key (≤ 4,954 groups, about 2 MiB each decoded) and keeps them (`BaseShards.cols`), the 5.11 → 15.18 GiB rise. Only keys `bexact` doesn't hold are read, so the second scan (the 01-01 07:00Z run) should show `members` in seconds and its RSS peak at the previous cells' 5.11 GiB, as cw's went from 74.8 to 7.6 s. If `members` is still near 95 s there, its time is spent elsewhere.
+
 ### Validation runs (2026-10-08)
 
 - **Local** (`cloud/tests/test_static_names.py`): intervals equal a sequential-ingest oracle (v1/v2 mix, duplicate v1 rows, absence gaps, rounding ties) at 1 and 4 ranges; ranges partition the key space; `append` is byte-identical to a rebuild (intervals and histogram files) with matching digests and delta; suffix rows equal brute force; the reader's per-bucket first-hit answers equal brute force for every date; the restated kernel equals pyrmts' `_intervals_sql`.
