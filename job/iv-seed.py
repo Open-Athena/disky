@@ -12,7 +12,7 @@ from shutil import copyfileobj
 
 from click import argument, command, option
 
-from disk_tree.blobfs import fs_for
+from disky.blobfs import fs_for
 
 RUN_DIRS = ("deltas", "manifests")
 NEVER = ("successor.json",)

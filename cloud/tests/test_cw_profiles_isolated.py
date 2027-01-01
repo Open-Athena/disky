@@ -1,11 +1,11 @@
-"""cw's scan profiles read through `dt_cloud.scan_profile` touch only the isolated targets: the cw image, job SA, data
+"""cw's scan profiles read through `disky_cloud.scan_profile` touch only the isolated targets: the cw image, job SA, data
 bucket and R2 serving bucket (`tests/test_cw_isolation_wiring.py` covers the rest of cw's wiring; this part needs
-`dt_cloud`, so it runs with the overlay's tests)."""
+`disky_cloud`, so it runs with the overlay's tests)."""
 from pathlib import Path
 
 import pytest
 
-from dt_cloud.scan_profile import load
+from disky_cloud.scan_profile import load
 
 ROOT = Path(__file__).resolve().parents[2]
 PROJECT = "oa-internal-450019"

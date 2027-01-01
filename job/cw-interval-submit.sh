@@ -64,8 +64,8 @@ if CMD == "verify":  # every case's lines + summary land in /stage/verify (and t
     # each task its share of the sampled scans (`-i` defaults to $BATCH_TASK_INDEX); each scan's marker lands in the generation's verify/
     run = f'dt-cloud interval-store verify -b "$R2_ARCHIVE" -g {GEN} -n {os.environ["TASKS"]} -T /stage/tmp -o /stage {extra}\n'
 elif CMD == "mirror":  # reads only: nothing is written to the store
-    read = ("python -c 'import sys; from pathlib import Path; from dt_cloud import interval_compact as ic, interval_local as il, static_local as sl; "
-            "from dt_cloud.blobstore import Store; s = Store(sys.argv[1]); g = ic.resolve_gen(s, sys.argv[2]); p = f\"{il.PREFIX}/{g}\"; "
+    read = ("python -c 'import sys; from pathlib import Path; from disky_cloud import interval_compact as ic, interval_local as il, static_local as sl; "
+            "from disky_cloud.blobstore import Store; s = Store(sys.argv[1]); g = ic.resolve_gen(s, sys.argv[2]); p = f\"{il.PREFIX}/{g}\"; "
             "print(sl.read_gen(s, None, p, Path(sys.argv[3]) / \"store\" / p, il.reads, label=f\"mirror {g}: read\")[0])'")
     run = "".join(f"{read} {out} {GEN} /stage/m{i} && rm -rf /stage/m{i}\n" for i in range(1, int(os.environ["ROUNDS"]) + 1))
 elif CMD == "backfill-churn":  # GEN's source and CURRENT.json stay as they are

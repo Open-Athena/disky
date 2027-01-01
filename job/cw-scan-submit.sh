@@ -36,7 +36,7 @@ case "$trigger" in
     # the cron's spec, its run recorded as manual (`scan_runs.trigger`); refused unless it carries the cron's trigger
     python3 - "$spec" <<'PY' || { rm -f "$spec" "$log"; exit 2; }
 import json, os, sys
-from dt_cloud.scan_runs import TRIGGER_BY_RE
+from disky_cloud.scan_runs import TRIGGER_BY_RE
 path = sys.argv[1]
 who = (os.environ.get("DT_TRIGGER_BY") or "").strip()
 if who and not TRIGGER_BY_RE.fullmatch(who):

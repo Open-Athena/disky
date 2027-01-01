@@ -26,7 +26,7 @@ unset GCS_USAGE_TOKEN
 echo "cw-env: image $(dt-cloud image-sha)" >&2
 set -x
 
-# Deployment config for the shared CLI (cloud/src/dt_cloud/{index_footer,warm}.py).
+# Deployment config for the shared CLI (cloud/src/disky_cloud/{index_footer,warm}.py).
 export D1_DB_ID=${D1_DB_ID:-7f1e1326-b879-4ecd-8621-846621c24f36}   # oa-cw-s3-usage-db (site/wrangler.toml)
 export D1_DB_NAME=${D1_DB_NAME:-oa-cw-s3-usage-db}
 export INDEX_VARIANTS=${INDEX_VARIANTS:-path}                           # no user-sorted tiers here

@@ -71,7 +71,7 @@ def test_scan_crons_run_the_head_on_cw_profiles(script: str, profile: str, tmp_p
 def test_a_hand_submitted_head_publishes_to_the_scan_events(tmp_path: Path) -> None:
     """Nothing waits on a head submitted by hand: its spec carries the scan events' notifications (the cron's get them
     from infra), so `dt-cloud batch submit` takes it as a scan head that alerts (`batch.unalerted`), detached (no `-w`)."""
-    from dt_cloud.batch import unalerted
+    from disky_cloud.batch import unalerted
 
     stub = tmp_path / "bin" / "dt-cloud"
     stub.parent.mkdir()

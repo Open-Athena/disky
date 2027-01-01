@@ -2,14 +2,14 @@
 # Submit a one-task GCP Batch job that measures scan-to-scan churn for
 # specs/storage-consolidation.md phase 3 — read-only: it stages the named scans'
 # `path` sorts (D1's pointer dir for each) and the named over-time groups onto
-# local disk, then runs `dt_cloud.churn` over them (`scan_churn` per adjacent
+# local disk, then runs `disky_cloud.churn` over them (`scan_churn` per adjacent
 # pair + any extra pairs, writing each delta locally to measure its bytes;
 # `group_churn` per group). Results are single-line JSON in the job's log:
 # `CHURN-RESULT {…}` per pair, `GROUP-RESULT {…}` per group, `PEAK-RSS-MB n`.
 # Nothing is written to any bucket.
 #
 # The churn module rides IN the job body (copied from this tree's
-# `cloud/src/dt_cloud/churn.py`), so this runs on the current `:latest` image
+# `cloud/src/disky_cloud/churn.py`), so this runs on the current `:latest` image
 # before an image with `dt-cloud churn` ships.
 #
 #   job/cw-churn-submit.sh -p 2026-10-01T0003:2026-10-02T1201 2026-10-01T0003 2026-10-01T1201 2026-10-02T0001 2026-10-02T1201
@@ -42,7 +42,7 @@ for s in "${SCANS[@]}" $(printf '%s\n' "${EXTRA[@]}" | tr ':' '\n'); do
   DIRS+=("$s=$d")
 done
 export PROJECT SA IMAGE DATA_BUCKET MACHINE REGION
-export CHURN_PY="$HERE/../cloud/src/dt_cloud/churn.py"
+export CHURN_PY="$HERE/../cloud/src/disky_cloud/churn.py"
 export GROUPS_KEYS="${G:-}"
 body=$(python3 - "${#SCANS[@]}" "${SCANS[@]}" "${EXTRA[@]}" "${DIRS[@]}" <<'EOF'
 import json, os, sys
@@ -52,7 +52,7 @@ extra = [a for a in rest if ':' in a and '=' not in a]
 dirs = dict(a.split('=', 1) for a in rest if '=' in a)
 pairs = [(scans[i], scans[i + 1]) for i in range(len(scans) - 1)] + [tuple(p.split(':')) for p in extra]
 groups = os.environ["GROUPS_KEYS"].split()
-src = open(os.environ["CHURN_PY"]).read().replace("from .overtime import", "from dt_cloud.overtime import")
+src = open(os.environ["CHURN_PY"]).read().replace("from .overtime import", "from disky_cloud.overtime import")
 keys = {s: f"{d}/path-index.parquet" for s, d in dirs.items()}
 driver = f'''
 import json, resource, sys, time

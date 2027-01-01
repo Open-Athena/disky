@@ -34,8 +34,8 @@ python - "$SCANS" <<'PY'
 import re, sys
 from collections import defaultdict
 from pathlib import Path
-from dt_cloud.age_store import BINS
-from dt_cloud.blobstore import Store
+from disky_cloud.age_store import BINS
+from disky_cloud.blobstore import Store
 src, gens = Store("gs://__DATA__"), defaultdict(set)
 for k in src.listing("cw-l2"):
     if m := re.fullmatch(r"cw-l2/([^/]+)/index/([^/]+)/age-pyramid-(\w+)\.parquet", k):
@@ -73,9 +73,9 @@ export DISKY_R2_ENDPOINT_URL="$R2_ENDPOINT" AWS_ACCESS_KEY_ID="$R2_ACCESS_KEY_ID
 L='cw-l2/{id}/index/{gen}/age-pyramid-1h.parquet'
 python - "$L" > /stage/chunks.txt <<'PY'
 import os, sys
-from dt_cloud import static_names as sn
-from dt_cloud.age_store import covered
-from dt_cloud.blobstore import Store
+from disky_cloud import static_names as sn
+from disky_cloud.age_store import covered
+from disky_cloud.blobstore import Store
 keys = Store("gs://__DATA__").listing("cw-l2")
 ids = [s["id"] for s in sn.pick_scans(((k, {"size": n}) for k, n in keys.items()), [sys.argv[1]], through=os.environ["THROUGH"] or None)]
 done, n = max(covered(os.environ["OUT"]), default=""), int(os.environ["CHUNK"])
@@ -90,7 +90,7 @@ for i in "${!T[@]}"; do
   /usr/bin/time -f '%M' -o /stage/rss dt-cloud age-store -g "$GEN" -L "$L" -s gs://__DATA__ -o "$OUT" -w /stage/work -t "$t" \
     -p "$THREADS" -M "$MEM" -D
   t1=$(date +%s)
-  size=$(python -c 'import sys; from dt_cloud.blobstore import Store; v = Store(sys.argv[1]).listing("interval-store").values(); print(f"store_mb={sum(v) >> 20} objects={len(v)}")' "$OUT")
+  size=$(python -c 'import sys; from disky_cloud.blobstore import Store; v = Store(sys.argv[1]).listing("interval-store").values(); print(f"store_mb={sum(v) >> 20} objects={len(v)}")' "$OUT")
   echo "AGE-BUILD chunk=$((i + 1))/$n through=$t wall_s=$((t1 - t0)) rss_mb=$(( $(tail -1 /stage/rss) / 1024 )) $size"
 done
 echo AGE-BUILD-DONE

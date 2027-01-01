@@ -21,7 +21,7 @@ from uuid import uuid4
 from boto3 import client as s3_client
 from google.cloud.storage import Client
 from requests import Session
-from dt_cloud.static_profile import load_profile
+from disky_cloud.static_profile import load_profile
 
 profile = load_profile({"STATIC_NAMES_PROFILE": "/app/job/static-names.json"})
 assert (profile.bucket, profile.scratch, profile.r2_secrets["key_id"], profile.r2_secrets["secret"]) == (

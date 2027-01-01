@@ -1,5 +1,5 @@
 # Sourced (xtrace off): the R2 archive through blobfs (`r2://$R2_BUCKET/…`). `AWS_*` are CoreWeave's keys (the
-# lister's), so R2 gets its own named profile, and `buckets.yml` (blobfs's per-bucket config, which `disk_tree.r2fs`
+# lister's), so R2 gets its own named profile, and `buckets.yml` (blobfs's per-bucket config, which `disky.r2fs`
 # reads too) gives the bucket its endpoint and that profile. Never `DISK_TREE_R2_ENDPOINT_URL`: it would override
 # every bucket's endpoint, the CoreWeave ones included. Exports `R2_ARCHIVE=r2://$R2_BUCKET` when R2 is configured.
 if [ -n "${R2_ENDPOINT:-}" ] && [ -n "${R2_BUCKET:-}" ] && [ -n "${R2_ACCESS_KEY_ID:-}" ]; then

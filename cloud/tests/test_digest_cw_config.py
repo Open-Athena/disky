@@ -11,7 +11,7 @@ from pathlib import Path
 import yaml
 from test_digest_golden import HERO, P, _dry_run, cw_root, golden
 
-from dt_cloud import digest as DG
+from disky_cloud import digest as DG
 
 CONFIG = Path(__file__).parents[2] / "job" / "digest.yml"
 TIB = 1024**4

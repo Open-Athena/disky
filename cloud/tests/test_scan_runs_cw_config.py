@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from dt_cloud.scan_runs import fill, load_profile
+from disky_cloud.scan_runs import fill, load_profile
 
 JOB = Path(__file__).parents[2] / "job"
 
