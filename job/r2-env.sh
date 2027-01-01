@@ -21,7 +21,7 @@ eval "$(python - <<'EOF'
 from os import environ
 from shlex import quote
 
-from dt_cloud.scan_steps import r2_profile
+from disky_cloud.scan_steps import r2_profile
 
 env = dict(environ)
 r2_profile(env)

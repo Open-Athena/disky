@@ -77,14 +77,14 @@ def batch_identity(monkeypatch, tmp_path: Path) -> None:
     for name in ("DT_SUPERVISE", "SCAN_ID"):
         monkeypatch.delenv(name, raising=False)
     # The shared wrapper's `err` is bound to the `sys.stderr` of whichever test imported it first (a capture since closed)
-    from dt_cloud import scan_runs
+    from disky_cloud import scan_runs
 
     monkeypatch.setattr(scan_runs, "err", lambda *a: print(*a, file=sys.stderr))
 
 
 def clock(monkeypatch) -> list[int]:
     """The shared job wrapper's clock (`scan_runs._now`), set by the test between steps."""
-    from dt_cloud import scan_runs
+    from disky_cloud import scan_runs
 
     now = [100]
     monkeypatch.setattr(scan_runs, "_now", lambda: now[0])
@@ -92,8 +92,8 @@ def clock(monkeypatch) -> list[int]:
 
 
 def test_profile_accepts_only_own_full_scans_and_immutable_archive() -> None:
-    from dt_cloud.scan_runs import load_profile
-    from dt_cloud.scan_runs_backfill import classify
+    from disky_cloud.scan_runs import load_profile
+    from disky_cloud.scan_runs_backfill import classify
 
     reporting = load_profile(Path(module["HERE"]) / "r2-scan-runs.json")
     def job(image_uri: str, entrypoint: str = "") -> dict:
@@ -129,7 +129,7 @@ def test_backfill_cli_delegates_to_installed_workspace_with_own_source(monkeypat
 
 def test_backfill_cli_stays_in_versioned_venv_with_symlinked_bin(monkeypatch, tmp_path: Path, capsys) -> None:
     from sys import stderr
-    from dt_cloud import scan_runs_backfill
+    from disky_cloud import scan_runs_backfill
 
     root = tmp_path / "project/.venv"
     version = root / "3.13.7/bin"
@@ -150,7 +150,7 @@ def test_backfill_cli_stays_in_versioned_venv_with_symlinked_bin(monkeypatch, tm
 
 @pytest.mark.parametrize("fails", [False, True])
 def test_live_reporter_keeps_phase_and_records_scan_exit(monkeypatch, fails: bool) -> None:
-    from dt_cloud import scan_runs
+    from disky_cloud import scan_runs
 
     sink = scan_runs.SqliteSink(":memory:")
     monkeypatch.setattr(scan_runs, "D1Sink", lambda db: sink)
@@ -186,7 +186,7 @@ def test_live_reporter_keeps_phase_and_records_scan_exit(monkeypatch, fails: boo
 
 
 def test_reporting_outage_does_not_fail_successful_scan(monkeypatch, capsys) -> None:
-    from dt_cloud import scan_runs
+    from disky_cloud import scan_runs
 
     def unavailable(db: str) -> None:
         raise ConnectionError("D1 unavailable")
@@ -206,7 +206,7 @@ def test_reporting_outage_does_not_fail_successful_scan(monkeypatch, capsys) -> 
 
 def test_scheduler_reporter_reads_local_task_group_metadata_without_batch_iam(monkeypatch) -> None:
     from io import BytesIO
-    from dt_cloud import scan_runs
+    from disky_cloud import scan_runs
     from urllib import request
 
     sink = scan_runs.SqliteSink(":memory:")
@@ -291,7 +291,7 @@ def test_image_must_be_immutable_and_deployment_owned(value: str) -> None:
 def scan(tmp_path: Path) -> Path:
     from pyarrow import Table
     from pyarrow.parquet import write_table
-    from dt_cloud.viz import write_path_index
+    from disky_cloud.viz import write_path_index
 
     for index, bucket in enumerate(config["buckets"], 1):
         directory = tmp_path / "listing" / bucket
@@ -338,7 +338,7 @@ def test_histogram_shortfall_refuses_publication(scan: Path) -> None:
 
 def test_all_age_tiers_preserve_exact_root_and_bucket_populations(scan: Path) -> None:
     from duckdb import connect
-    from dt_cloud.index import AGE_PYRAMID_BINS
+    from disky_cloud.index import AGE_PYRAMID_BINS
 
     expected = [
         ("", 0, 1000, 4),
@@ -412,7 +412,7 @@ def slack_posts(monkeypatch) -> list[dict]:
 
 
 def test_failed_run_alerts_the_alert_channel_once_naming_its_phase(monkeypatch, tmp_path: Path) -> None:
-    from dt_cloud import scan_runs
+    from disky_cloud import scan_runs
 
     monkeypatch.setattr(scan_runs, "D1Sink", lambda db: scan_runs.SqliteSink(":memory:"))
     monkeypatch.setenv("TMPDIR", str(tmp_path))
@@ -443,7 +443,7 @@ def test_failed_run_alerts_the_alert_channel_once_naming_its_phase(monkeypatch, 
 
 
 def test_without_an_alert_channel_a_failure_posts_nothing(monkeypatch, tmp_path: Path) -> None:
-    from dt_cloud import scan_runs
+    from disky_cloud import scan_runs
 
     monkeypatch.setattr(scan_runs, "D1Sink", lambda db: scan_runs.SqliteSink(":memory:"))
     monkeypatch.setenv("TMPDIR", str(tmp_path))
@@ -503,7 +503,7 @@ def test_serving_steps_each_run_as_a_non_fatal_step(monkeypatch) -> None:
 
 def test_a_failed_step_records_its_phase_failed_warns_once_and_the_scan_stands(monkeypatch, tmp_path: Path) -> None:
     from subprocess import CompletedProcess
-    from dt_cloud import scan_runs
+    from disky_cloud import scan_runs
 
     sink = scan_runs.SqliteSink(":memory:")
     monkeypatch.setattr(scan_runs, "D1Sink", lambda db: sink)
@@ -553,7 +553,7 @@ def test_supervise_finishes_a_run_killed_before_its_own_exit(monkeypatch, tmp_pa
     """The image's entrypoint is `dt-cloud scan-run supervise -- python job/r2-scan run`: the reporter tells it which
     run it started; a run killed before `__exit__` (the OOM killer's SIGKILL) is recorded failed by the supervisor and
     alerts once, and a run that finished keeps its own record."""
-    from dt_cloud import scan_runs
+    from disky_cloud import scan_runs
 
     sink = scan_runs.SqliteSink(":memory:")
     monkeypatch.setattr(scan_runs, "D1Sink", lambda db: sink)
@@ -654,7 +654,7 @@ def test_head_job_refuses_a_path_outside_profiles() -> None:
 
 @pytest.mark.parametrize("name", ["r2", "r2-meta", "r2-scratch"])
 def test_profiles_validate(name: str) -> None:
-    from dt_cloud.scan_profile import load
+    from disky_cloud.scan_profile import load
 
     p = load(Path(module["HERE"]) / "profiles" / f"{name}.yml")
     assert (p.deployment, p.store) == ("r2-scratch" if name == "r2-scratch" else "r2", "meta" if name == "r2-meta" else "primary")

@@ -28,10 +28,10 @@ def profile() -> dict:
 
 
 def job_run() -> "JobRun":
-    """This run's view through the shared job wrapper (`dt_cloud.scan_runs.JobRun`, what the shell jobs drive as
+    """This run's view through the shared job wrapper (`disky_cloud.scan_runs.JobRun`, what the shell jobs drive as
     `dt-cloud scan-run start / phase / finish`): the profile, the run id (`BATCH_JOB_UID`), the D1 record and the
     state file the phases, `finish` and an enclosing `scan-run supervise` share."""
-    from dt_cloud.scan_runs import JobRun
+    from disky_cloud.scan_runs import JobRun
 
     return JobRun(str(HERE / "r2-scan-runs.json"), profile()["database_id"], False, environ.get("BATCH_JOB_UID", "").strip() or None, None)
 
@@ -153,7 +153,7 @@ def verify_uploads(publisher: object, bucket: str, files: list[tuple[str, int]])
 
 def build_age(path: Path, out: Path) -> None:
     from duckdb import connect
-    from dt_cloud.index import write_age_pyramid
+    from disky_cloud.index import write_age_pyramid
 
     with connect() as con:
         con.execute("SET memory_limit='12GB'; SET threads=8")
@@ -166,7 +166,7 @@ def verify_age(
     path: Path,
     out: Path,
 ) -> None:
-    from dt_cloud.index import AGE_PYRAMID_BINS
+    from disky_cloud.index import AGE_PYRAMID_BINS
     from pyarrow.parquet import read_metadata
 
     population = con.execute(
@@ -281,7 +281,7 @@ def verify_scan(
     if (sum(row["b"] for row in age), sum(row["o"] for row in age)) != known:
         raise ValueError("Last-modified histogram does not match the dated listing population")
     verify_age(con, Path(path), work / "index")
-    from dt_cloud.bysize_check import check_views
+    from disky_cloud.bysize_check import check_views
 
     checks = check_views(path, str(work / "index/path-index-bysize.parquet"), con=con)
     if not all(check.exact for check in checks):
@@ -505,9 +505,9 @@ def backfill_runs(dry_run: bool, save_inputs: Path | None) -> None:
         source = f"{root / 'src'}:{root / 'cloud/src'}"
         run(command, env={**environ, "PYTHONPATH": source + (":" + environ["PYTHONPATH"] if environ.get("PYTHONPATH") else "")}, check=True)
         return
-    from dt_cloud.gcp import log_entries
-    from dt_cloud.scan_runs import AnyStore, D1Sink, as_json, load_profile, write_all
-    from dt_cloud.scan_runs_backfill import classify, fetch_jobs, reconstruct
+    from disky_cloud.gcp import log_entries
+    from disky_cloud.scan_runs import AnyStore, D1Sink, as_json, load_profile, write_all
+    from disky_cloud.scan_runs_backfill import classify, fetch_jobs, reconstruct
 
     reporting = load_profile(HERE / "r2-scan-runs.json")
     jobs = [job for job in fetch_jobs(reporting.project, reporting.regions) if classify(reporting, job)]
@@ -592,7 +592,7 @@ def serve(config: dict, scan: str, reporter: "ScanReporter") -> None:
 def gc_steps(config: dict) -> list[tuple[str, list[str], dict[str, str], str]]:
     """Superseded index generations, per store (the primary's and meta's): their D1 row groups, then their dirs on the
     serving bucket (`listing/<scan>/index/<gen>/`, `meta-l2/…`) that no pointer names, older than 2 days
-    (`dt_cloud.gen_gc`). The dirs are listed only (`-n`, what would go, in the log) until `index_gc_files` is on in
+    (`disky_cloud.gen_gc`). The dirs are listed only (`-n`, what would go, in the log) until `index_gc_files` is on in
     job/r2.json: R2 has no soft delete, so the first deletions wait for a reviewed list."""
     env = {**index_env(), "R2_ENDPOINT": environ["DISK_TREE_R2_ENDPOINT_URL"]}
     files = ["-F", f"r2://{config['serving_bucket']}"]
@@ -674,9 +674,9 @@ def execute_scan(
         report = verify_scan(work, config, scan)
     report["generation"] = generation
     (work / "verification.json").write_text(dumps(report, indent=2) + "\n")
-    from dt_cloud.index_footer import extract, write_groups_blob, write_groups_parquet
+    from disky_cloud.index_footer import extract, write_groups_blob, write_groups_parquet
 
-    from dt_cloud.index import AGE_PYRAMID_VARIANTS
+    from disky_cloud.index import AGE_PYRAMID_VARIANTS
 
     for variant in ("path-index", "path-index-bysize", *AGE_PYRAMID_VARIANTS.values()):
         path = str(work / "index" / f"{variant}.parquet")
@@ -739,7 +739,7 @@ def index_store(
     store, over the published scans' `path` sorts on R2: the first run builds each base generation over every scan
     so far, later runs append each scan after its newest. Never fatal: a failed stage warns, and the next run's
     `add` catches up (the site reads a scan an index doesn't hold per-scan, or says it isn't searchable yet)."""
-    from dt_cloud.blobstore import Store
+    from disky_cloud.blobstore import Store
 
     store = f"r2://{config['serving_bucket']}"
     common = ["-L", f"{'meta-l2' if meta else 'listing'}/{{id}}/index/{{gen}}/path-index.parquet", "-s", store, "-o", store,
