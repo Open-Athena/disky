@@ -135,7 +135,7 @@ Second try, 2026-12-01 16:31Z, with Ryan's key (`/ryan/disky-smoke-2`): it succe
 **Test 0b: an in-cluster listing, still no image** (~20–40 minutes, 16 CPU, 32 GB, BATCH). cw's primary listing, as its `list` step runs it, from a pod beside the bucket. The engine comes from the public repo's archive at a `cloud` commit, onto Astral's public `uv` image (no `git` needed):
 
 ```bash
-sha=<an o/cloud commit>
+sha=<an o/cloud commit>  # from b267a0a97 on (the #143 rename) the distribution is `disky[s3]`; before it, `disk-tree[s3]`
 iris --cluster=marin job run --target-cluster cw-us-east-02a --priority batch \
   --no-sync --task-image ghcr.io/astral-sh/uv:python3.13-bookworm-slim --cpu 16 --memory 32GB --disk 100GB \
   --enable-extra-resources --secret-behavior isolate "${cw_key[@]}" --job-name disky-list-02a-3 -- bash -c '
@@ -143,7 +143,7 @@ iris --cluster=marin job run --target-cluster cw-us-east-02a --priority batch \
     s=${RIGGING_SECRETS_DIR:-/run/rigging/secrets}
     export AWS_DEFAULT_REGION=us-east-1 AWS_EC2_METADATA_DISABLED=true DT_S3_ADDRESSING_STYLE=virtual
     export AWS_ACCESS_KEY_ID=$(cat $s/CW_KEY_ID) AWS_SECRET_ACCESS_KEY=$(cat $s/CW_KEY_SECRET)
-    uv tool install -q "disk-tree[s3] @ https://github.com/Open-Athena/disky/archive/'$sha'.tar.gz"
+    uv tool install -q "disky[s3] @ https://github.com/Open-Athena/disky/archive/'$sha'.tar.gz"
     export PATH=$HOME/.local/bin:$PATH
     time disk-tree bulk-list -a s3://marin-us-east-02a -E https://cwobject.com -o /tmp/l -P 16 -w 8 -x clear
     cat /sys/fs/cgroup/memory.peak; du -sh /tmp/l; ls /tmp/l | wc -l'
