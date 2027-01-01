@@ -55,7 +55,7 @@ machines:
 # also has to read Finelog's CoreWeave store. `non-live` is out too: Cloud Monitoring has refused its read on the
 # fleet project since 2026-12-08, and what it measured is negligible now (its last read, 12-07: no soft-deleted bytes
 # since the policies went off 11-14, no noncurrent, ~52 GB of multipart uploads beside ~1.66 PB live)
-steps: [access-ingest, healthcheck, retire, dups, cf-usage, gcp-cost, soft-delete, quotas, store-gc, staged-card, access-requesters, run-cost]
+steps: [access-ingest, healthcheck, retire, dups, wandb-attr, cf-usage, gcp-cost, soft-delete, quotas, store-gc, staged-card, access-requesters, run-cost]
 # over-time groups and the generation-file sweep (`index-gc -F`) aren't in the one-VM job yet: each is its own change
 skip: [bucket-check, over-time, index-gc]
 secrets:
@@ -172,3 +172,13 @@ options:
   # on the post machine; the top 200 groups' copies spot-checked by crc32c (a moved copy is stageable only once it passes)
   # `listing`: copies proven byte-identical by every object's crc32c in the scan's raw listing (`exact`)
   dups: {check: 200, mem: 64GB, listing: true}
+  # weekly: marin-community's W&B runs mined (parts kept in attr/wandb/, so only open windows re-mine) and matched to this
+  # scan's listings (run names under checkpoints/ and grug/, config paths anywhere), replacing the parquet
+  # `index.attribution` reads, which the next scan's index picks up. The key (a personal W&B key: no read-only scope
+  # exists) is bound to this step alone
+  wandb-attr:
+    dir: attr/wandb
+    out: attr/attribution-wandb.parquet
+    entities: [marin-community]
+    run_roots: [checkpoints, grug]
+    secrets: {WANDB_API_KEY: gcs-wandb-api-key}

@@ -1,5 +1,17 @@
 # Productionize the W&B attribution mine
 
+## Status (2027-01-01): weekly scan step, pending its image ship
+
+As built, at a weekly cadence rather than the daily incremental below:
+
+- **Step** `wandb-attr` (`[cloud]` aee755137, `cloud/src/disky_cloud/scan_steps.py`): post stage, soft, not core. Once 7 days of scan dates have passed since `attr/wandb/refresh.json`'s scan, `dt-cloud wandb-mine -e marin-community` (PR #10's miner: fixed 4096-day windows from 2019-01-01, parts per entity stamped with their mine time) keeps its parts in `attr/wandb/runs-parts/`, so a run re-mines only open windows. Then `dt-cloud wandb-attr` over the scan's listings (run roots `checkpoints`, `grug`, as the 08-27 backfill matched) replaces `attr/attribution-wandb.parquet`, which the next scan's index reads. `attr/wandb/runs.parquet` and `refresh.json` follow.
+- **Guards:** a failed mine or join, or a mine under 99% of the last refresh's runs (the miner logs an unreadable window and goes on), is a phase warning that keeps the old parquet; the next scan retries.
+- **Key:** `gcs-wandb-api-key` (created by hand 2027-01-01, imported in `infra/gcp/__main__.py` with the job account's `secretAccessor`), bound in `options.wandb-attr.secrets` only. W&B keys have no read-only scope.
+- **Image:** `job/build.json` `UV_SYNC_ARGS: --extra wandb`.
+- **Open:** the executor-info sidecars (`executor-wandb`, root's unmerged `attr-refresh` 074341348) aren't refreshed; the first mine reads the whole history once, by hand, before the step's first run.
+
+The original plan follows.
+
 ## Why
 
 `attr/attribution-wandb.parquet` is a **static artifact, last mined 2026-07-23** — while runs keep landing daily. Found 2026-08-26: 840 of 1,060 `marin-us-central2/grug/swarm_*` dirs (~160 TB, Calvin's) showed *unattributed*; the 220 dirs the parquet covers attribute fine. Same staleness affects `marin-us-east5/checkpoints/exp_sft_*selfinstill*` and anything else newer than 7/23. Percy flagged the resulting ~500 TB gray block on the 8/18 call. Attribution should be as fresh as the snapshot it colors.

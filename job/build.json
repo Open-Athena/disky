@@ -12,6 +12,7 @@
  "build_args": {
   "SITE": "build",
   "APT_PACKAGES": "time",
+  "UV_SYNC_ARGS": "--extra wandb",
   "ENTRYPOINT": "dt-cloud scan-run supervise -- bash job/run.sh"
  },
  "context": [
