@@ -201,6 +201,20 @@ analytics_secret = Secrets(
     adopt=adopt,
 )
 
+# A W&B API key for the weekly attribution refresh's mine (the `wandb-runs` scan step, bound in its
+# `options.wandb-runs.secrets` only: W&B keys have no read-only scope). Created by hand (2027-01-01), so the
+# container is imported; the job account's grant is new.
+wandb_secret = Secrets(
+    "gcs-wandb-secret",
+    project=project,
+    secrets={"gcs-wandb-api-key": {"app": "disky", "deployment": "gcs", "component": "wandb-mine"}},
+    accessor=job.member,
+    accessor_email=job.email_literal,
+    adopt=Adopt(True),
+    existing=True,
+    grants_existing=False,
+)
+
 snapshot_secret = Secrets(
     "gcs-snapshot-secret",
     project=project,
