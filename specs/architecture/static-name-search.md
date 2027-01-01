@@ -95,7 +95,7 @@ LSM-style, no server:
 
 ## Pipeline: rebuilt from primary sources on GCP Batch
 
-`dt-cloud static-names` (`cloud/src/dt_cloud/static_names.py`), driven by `job/static-names.sh` (us-east1, beside the data; the gcs job image pinned by digest; this checkout's committed `dt_cloud` tree staged content-addressed under `gs://oa-gcs-usage-dvx/static-names/src/<tree>/`), tracked by DVX stages in `static-names/<gen>/`. Nothing reads ClickHouse except the verification stages.
+`dt-cloud static-names` (`cloud/src/disky_cloud/static_names.py`), driven by `job/static-names.sh` (us-east1, beside the data; the gcs job image pinned by digest; this checkout's committed `disky_cloud` tree staged content-addressed under `gs://oa-gcs-usage-dvx/static-names/src/<tree>/`), tracked by DVX stages in `static-names/<gen>/`. Nothing reads ClickHouse except the verification stages.
 
 | Stage (DVX out) | What | Where it runs |
 |---|---|---|
@@ -112,7 +112,7 @@ Outputs: `gs://oa-gcs-usage-dvx/static-names/<gen>/{scans,ranges,shards}.json, i
 
 Run: `cd static-names/<gen> && PATH=$REPO/.venv/bin:$PATH dvx run verify-answers.json.dvc` (then `r2.dvc`).
 
-**One machine** (small deployments: the r2 demo, a laptop scan): `dt-cloud static-names build` / `add` (`cloud/src/dt_cloud/static_local.py`) chain the same stage functions in-process over a work dir and copy the result to a store dir or URL (`r2://…`): `build` = scans → ranges → coalesced versions → map/shards/sidecar → census/members/cells/short/assemble → drill (`static_drill.build_drill` over every member's roots, aliased by root-set digest) + `roots-measure/`; `add` = each pending scan as a run (`rebuild_open` from the base's `cintervals` and the runs' `cdelta`, so no state is kept between invocations), its drill run, `publish_run`, then `merge_pending`. No anchors. `cloud/tests/test_static_local.py`: the build's `cintervals/`, `chist/`, `sx/`, `sidecar/`, `sidecar.parquet` and `catalog/{cells,index}.parquet` are byte-identical to the staged stages' (`_gen`), its `drill/` to `build_drill` over the staged roots; base ⊕ the added runs (level-0 and the merged carry) has the rebuild's suffix rows, catalog bytes, first hits and brute-force answers. Measured on the r2 demo's 40 scans through 2026-10-12 (1.48M versions, 19.8M suffix rows, 54 long members holding 19.7M range rows, 26.8M short roots; laptop, 8 threads, 8 GB DuckDB limit): intervals 12 s, shards 28 s, catalog 28 s, max RSS 2.9 GB; the drill's rollups then spilled past the laptop's free disk, so the drill and `add` are measured on the ingest runner.
+**One machine** (small deployments: the r2 demo, a laptop scan): `dt-cloud static-names build` / `add` (`cloud/src/disky_cloud/static_local.py`) chain the same stage functions in-process over a work dir and copy the result to a store dir or URL (`r2://…`): `build` = scans → ranges → coalesced versions → map/shards/sidecar → census/members/cells/short/assemble → drill (`static_drill.build_drill` over every member's roots, aliased by root-set digest) + `roots-measure/`; `add` = each pending scan as a run (`rebuild_open` from the base's `cintervals` and the runs' `cdelta`, so no state is kept between invocations), its drill run, `publish_run`, then `merge_pending`. No anchors. `cloud/tests/test_static_local.py`: the build's `cintervals/`, `chist/`, `sx/`, `sidecar/`, `sidecar.parquet` and `catalog/{cells,index}.parquet` are byte-identical to the staged stages' (`_gen`), its `drill/` to `build_drill` over the staged roots; base ⊕ the added runs (level-0 and the merged carry) has the rebuild's suffix rows, catalog bytes, first hits and brute-force answers. Measured on the r2 demo's 40 scans through 2026-10-12 (1.48M versions, 19.8M suffix rows, 54 long members holding 19.7M range rows, 26.8M short roots; laptop, 8 threads, 8 GB DuckDB limit): intervals 12 s, shards 28 s, catalog 28 s, max RSS 2.9 GB; the drill's rollups then spilled past the laptop's free disk, so the drill and `add` are measured on the ingest runner.
 
 ### One machine: the drill's cost (2026-10-14)
 
@@ -241,6 +241,51 @@ cw's first two scans on image `9e0e8478c7ee` (cloud bd07f2190): 12-30T2013 had n
 
 `members` went from 74.8 to 7.6 s and no longer raises the catalog's RSS (6.64 GiB is the previous cells' peak). Before `bexact` it was 63 s on cw's 12-30T0337 (table above). The append is now led by new members' history (46.6 s, which grows with how many members join), then the last scan's events (22.2 s) and cells (17.4 s).
 
+### `bexact` on gcs (2026-12-31, 2027-01-01)
+
+gcs's last scan without it, its first with it and its first to read it. 12-31T0706 was the scheduled run, on image `22eeae19d`, with a full day's changes. 12-31T1358 was a manual run on image `8bf026fdc` (= cloud ea6ecc399) with a small delta; no earlier scan had a `bexact` to carry, so it read every count and wrote it. 01-01T0703 was the scheduled run on the same image, with a full day's changes, and it read 12-31T1358's `bexact`. Generation `2026-10-08c.c004`. Logs: gcs's `sn-catalog-2026-12-31-1358-151924` and `sn-catalog-2027-01-01-0703-082432`.
+
+| step | 12-31T0706 (no `bexact`) | 12-31T1358 (writes it) | 01-01T0703 (reads it) |
+|---|---:|---:|---:|
+| scans past the base | 46 | 47 | 48 |
+| carried inputs | not sent | 4.5 s (RSS 2.19 GiB) | 3.9 s (RSS 2.18 GiB) |
+| merge the tiers' catalogs | not sent | 13.8 s (5 tiers; 15,043,092 → 14,944,011 rows) | 14.8 s (6 tiers; 15,058,216 → 14,951,854 rows) |
+| catalog append | 113.9 s | 110.6 s | 31.3 s |
+| … previous cells | not sent | 2.1 s (RSS 5.11 GiB) | 1.9 s (RSS 5.13 GiB) |
+| … candidates (carried) | 43,263 | 3.9 s (43,266) | 5.4 s (43,277) |
+| … members | 97.6 s (RSS peak 15.14 GiB) | 94.7 s (0 of 2,477 base counts carried; RSS peak 15.18 GiB) | 1.0 s (2,477 of 2,479 carried; RSS 5.13 GiB) |
+| … the last scan's events (99,898 long members) | 1.4 s | 1.0 s (RSS 15.34 GiB) | 9.6 s (RSS 6.07 GiB) |
+| … new members' history | not sent (0) | 0.0 s (0) | 5.2 s (1) |
+| … cells | 8.7 s (RSS 18.88 GiB) | 8.9 s (RSS 18.89 GiB) | 8.2 s (RSS 8.47 GiB) |
+| diff against the tiers | 6.7 s | 6.6 s | 2.3 s |
+| upload | not sent | 0.4 s | 0.4 s |
+| catalog total | not sent | 136.1 s | 52.8 s |
+| members after | 116,826 | 116,826 | 116,827 |
+| cells rows | not sent | 14,951,854 | 15,031,201 |
+
+12-31T1358 took 13:58–16:04Z: index 49 m 18 s, static_names 18 m 50 s, interval_store 28 m 31 s and post 11 m 49 s. Its `bexact.parquet` holds 2,477 counts in 13,227 B. On gcs only 2,477 of 43,266 candidates aren't members (cw: 1,074 of 25,722). Reading those 2,477 counts is what `members` spent its RSS on. `BaseShards.prefetch` decodes at most two edge row groups' `s` column per key (≤ 4,954 groups, about 2 MiB each decoded) and keeps them in `BaseShards.cols`. That is the rise from 5.11 to 15.18 GiB.
+
+Only keys `bexact` doesn't hold are read from the base. On 01-01T0703 that meant 2 keys, with 2,477 carried, and `members` went from 94.7 to 1.0 s, its RSS staying at the previous cells' 5.13 GiB. cw saw the same change, 74.8 to 7.6 s. The catalog's RSS peak, at cells, fell from 18.89 to 8.47 GiB. Cells adds about 3.3 GiB either way (18.89 − 15.18 before, 8.47 − 5.13 now), but it no longer stacks on the columns `members` kept. Against 12-31T0706, the last scheduled run without `bexact`, the append went from 113.9 to 31.3 s. Against 12-31T1358, the catalog went from 136.1 to 52.8 s, and the job ran 77 s. Each scan's cells rows equal the next scan's merged catalog rows (14,951,854), as they should: an append's cells are the whole catalog.
+
+Two steps rose. New members' history took 5.2 s for the one member that joined. It reads that member's whole range from the base and the runs, so its time grows with how many join (cw: 40–47 s for 31–43). The last scan's events went from 1.0–1.4 s to 9.6 s, and its RSS rose 0.94 GiB above the previous cells' (0.16 GiB on 12-31T1358). This is not `members`' prefetch work moved. That step is `delta_events` over the last scan's delta files and the long members; it reads nothing from the base. Its cost follows the delta's distinct names and parents, and the 01-01 delta was about 14 times 12-31T0706's. The counts below are summed from each scan's static-names append, whose per-range lines read `append rNNNN …: A opened, C closed, N open` over 256 ranges:
+
+| scan | opened | closed | ranges touched | open after | events |
+|---|---:|---:|---:|---:|---:|
+| 12-31T0706 | 10,557 | 196 | 19 | 666,968,174 | 1.4 s |
+| 12-31T1358 | 1,146 | 101 | 17 | 666,969,219 | 1.0 s |
+| 01-01T0703 | 23,739 | 132,081 | 29 | 666,860,877 | 9.6 s |
+
+99% of 01-01's closes are in two ranges, r0141 (82,448) and r0085 (48,528), and neither opened anything.
+
+01-01T0703 ran 07:03:56–08:58:31Z (1 h 54 m 35 s) and ended green. Its phases, with 12-31T1358's in brackets, were:
+- index: 48 m 8 s [49 m 18 s]
+- static_names: 20 m 25 s [18 m 50 s]
+- interval_store: 19 m 36 s [28 m 31 s]
+- digest: 51.7 s [58.3 s]
+- post: 9 m 41 s [11 m 49 s]
+
+static_names includes a 57 s merge, because the binary counter carried (`sn-merge-2027-01-01-0703-083851`). 12-31T1358's interval_store includes its own merge.
+
 ### Validation runs (2026-10-08)
 
 - **Local** (`cloud/tests/test_static_names.py`): intervals equal a sequential-ingest oracle (v1/v2 mix, duplicate v1 rows, absence gaps, rounding ties) at 1 and 4 ranges; ranges partition the key space; `append` is byte-identical to a rebuild (intervals and histogram files) with matching digests and delta; suffix rows equal brute force; the reader's per-bucket first-hit answers equal brute force for every date; the restated kernel equals pyrmts' `_intervals_sql`.
@@ -285,7 +330,7 @@ Per named term (range rows): `s__marin-us-centr` 228,729 → 95,788; `1443` 182,
 
 ## Static catalog: every query without the box (gen `2026-10-08c`)
 
-`dt-cloud static-names catalog …` (`cloud/src/dt_cloud/static_catalog.py`, run on Batch as `MODULE=static_catalog job/static-names.sh run …`).
+`dt-cloud static-names catalog …` (`cloud/src/disky_cloud/static_catalog.py`, run on Batch as `MODULE=static_catalog job/static-names.sh run …`).
 
 ### Membership
 
@@ -380,7 +425,7 @@ Lookup cost from the laptop (Python, GCS, cold process): a catalog answer 0.10 s
 
 ## Drilldown for heavy terms (gen `2026-10-08c`)
 
-The catalog answers a member per bucket. The map filter needs it at **any** path P and date D (or D1 → D2): the term's match roots under P, summed by child of P. A **match root** is a first-hit row (a version of one owner slice of a path, depth ≥ 1, its lowercase name contains `q`, its lowercase parent path does not, live on D). If P's own lowercase path contains `q`, a root at or above P covers the whole subtree and the filtered view is the plain one. Light terms (≤ V range rows) are read from the suffix range directly; this section is the members: the 82,616 long ones and the 16,897 one- and two-character literals. Code: `cloud/src/dt_cloud/static_roots.py` (`dt-cloud static-names roots …`), tests `cloud/tests/test_static_roots.py`.
+The catalog answers a member per bucket. The map filter needs it at **any** path P and date D (or D1 → D2): the term's match roots under P, summed by child of P. A **match root** is a first-hit row (a version of one owner slice of a path, depth ≥ 1, its lowercase name contains `q`, its lowercase parent path does not, live on D). If P's own lowercase path contains `q`, a root at or above P covers the whole subtree and the filtered view is the plain one. Light terms (≤ V range rows) are read from the suffix range directly; this section is the members: the 82,616 long ones and the 16,897 one- and two-character literals. Code: `cloud/src/disky_cloud/static_roots.py` (`dt-cloud static-names roots …`), tests `cloud/tests/test_static_roots.py`.
 
 ### Measured: how many roots
 
@@ -525,8 +570,8 @@ Nothing on the query path: catalog lookups are static (`mega-index.md`), rare te
 - `job/ch-store/static-name-proto.sql`: the prototype build (prefixes `541`, `nk0`, `48.`, `gof`).
 - `job/ch-store/static-name-query.py`: the one-range reader and per-date answers.
 - `job/ch-store/static-name-term-stats.sh`, `static-name-terms.txt`: the per-term table.
-- `cloud/src/dt_cloud/static_names.py` (`dt-cloud static-names …`), `cloud/tests/test_static_names.py`, `job/static-names.sh`, `job/static-names/{ch-answers.py,terms.txt}`, `static-names/<gen>/*.dvc` (the DVX stages).
-- `cloud/src/dt_cloud/static_catalog.py` (`dt-cloud static-names catalog …`), `cloud/tests/test_static_catalog.py`, `job/static-names/{catalog-terms.py,catalog-terms.txt,catalog-ch-terms.txt}`.
-- `cloud/src/dt_cloud/static_roots.py` (`dt-cloud static-names roots …`; Batch `MODULE=static_roots`), `cloud/tests/test_static_roots.py`, `job/static-names/{drill-terms.txt,drill-cases.jsonl}`; stages `static-names/2026-10-08c/{roots-measure,drill-aliases,drill-long,drill-short,drill}.json`, `drill-{answers,brute}.jsonl`, `verify-drill.json`.
+- `cloud/src/disky_cloud/static_names.py` (`dt-cloud static-names …`), `cloud/tests/test_static_names.py`, `job/static-names.sh`, `job/static-names/{ch-answers.py,terms.txt}`, `static-names/<gen>/*.dvc` (the DVX stages).
+- `cloud/src/disky_cloud/static_catalog.py` (`dt-cloud static-names catalog …`), `cloud/tests/test_static_catalog.py`, `job/static-names/{catalog-terms.py,catalog-terms.txt,catalog-ch-terms.txt}`.
+- `cloud/src/disky_cloud/static_roots.py` (`dt-cloud static-names roots …`; Batch `MODULE=static_roots`), `cloud/tests/test_static_roots.py`, `job/static-names/{drill-terms.txt,drill-cases.jsonl}`; stages `static-names/2026-10-08c/{roots-measure,drill-aliases,drill-long,drill-short,drill}.json`, `drill-{answers,brute}.jsonl`, `verify-drill.json`.
 - Built data: `gs://oa-gcs-usage-dvx/static-names/{2026-10-08,2026-10-08c}/` and R2 `oa-gcs-usage-index` `static-names/{2026-10-08,2026-10-08c}/`; intermediates in `gs://oa-gcs-usage-scratch/static-names/` (7-day expiry).
 - Prototype data: `default.sx_names`, `default.sx_rows`, `default.sx_proto` on the VM; `gs://oa-gcs-usage-dvx/scratch/bench/ch-store/static/sx-{4096,16384}.parquet` (1.5 GiB).
