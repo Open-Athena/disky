@@ -419,8 +419,8 @@ Active Oct 6 tables total **19,566,121,249 bytes**, of which final nodes use **3
 
 [hot-local]: http://127.0.0.1:3269/hot?name=.JSON&date=2026-10-05&from=2026-10-04
 [hot-dev]: https://dev.gcs.oa.dev/hot?name=.json&date=2026-10-05&from=2026-10-04
-[owner-writer]: ../../cloud/src/dt_cloud/viz.py
-[owner-prefixes]: ../../cloud/src/dt_cloud/prefixes.py
+[owner-writer]: ../../cloud/src/disky_cloud/viz.py
+[owner-prefixes]: ../../cloud/src/disky_cloud/prefixes.py
 [owner-claims]: https://github.com/Open-Athena/marin-gcs-usage/blob/3d0a4fa9637b978af6cad542767294352b527d84/site/functions/_lib/claims.ts
 [owner-totals]: ../../site/functions/_lib/ownerTotals.ts
 [owner-ledger]: ../../site/functions/_lib/ledger.ts

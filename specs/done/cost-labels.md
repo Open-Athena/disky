@@ -48,7 +48,7 @@ The first implementation is a local operator CLI, not a cost widget on `/scans`.
 
 ## Where it is read
 
-**Python (`dt_cloud/cost_labels.py`):** `cost_labels(component)` = `$DISKY_LABELS` + `component`; `label_batch_spec(spec, component)` sets them on both the job's `labels` and `allocationPolicy.labels`. Unset `DISKY_LABELS` is opt-out: no labels at all, specs byte-identical to before. `dt-cloud cost-labels [-c COMPONENT] [-j]` prints them for shell callers (`k=v,…` for gcloud's `--labels` / `--update-labels`, or JSON).
+**Python (`disky_cloud/cost_labels.py`):** `cost_labels(component)` = `$DISKY_LABELS` + `component`; `label_batch_spec(spec, component)` sets them on both the job's `labels` and `allocationPolicy.labels`. Unset `DISKY_LABELS` is opt-out: no labels at all, specs byte-identical to before. `dt-cloud cost-labels [-c COMPONENT] [-j]` prints them for shell callers (`k=v,…` for gcloud's `--labels` / `--update-labels`, or JSON).
 
 **Batch label propagation.** Batch's [labels doc] is explicit: job `labels` "are only applied to the job"; `allocationPolicy.labels` are "applied to the job, as well as to each GPU (if any), persistent disk (all boot disks and any new storage volumes), and VM created for the job". The Compute cost lines in the billing export carry the VM's and disk's labels, so **`allocationPolicy.labels` is the field that matters**; dt-cloud sets both, so the job list filters by the same labels.
 
