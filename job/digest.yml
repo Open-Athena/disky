@@ -5,6 +5,7 @@
 template: quota
 title: CoreWeave usage
 units: TiB                 # binary sizes (the default; `TB` for a store billed in decimal TB)
+diff_map: true             # the OP's plot carries the "What changed" map (its cells name buckets and folders; the default)
 site_url: https://cw.oa.dev
 # `{DATA_BUCKET}` reads the env; the job passes `-r` anyway
 root: gs://{DATA_BUCKET}/snapshots/cw
