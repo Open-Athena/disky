@@ -89,6 +89,18 @@ describe('digestSvg', () => {
       '253 TB public quota', '15.4 TB · 6%',
     ])
   })
+  it('in GB (`units: GB`, a store of about a terabyte), with no quota and no map: the axis and the call-out', () => {
+    const GB = 1e9
+    expect(texts(digestSvg({
+      ...input(false), title: 'Storage — October 2026', note: 'example.org · GB', units: 'GB', quota: null,
+      points: [{ t: day(1), bytes: 942.6 * GB }, { t: day(7), bytes: 944.1 * GB }, { t: day(14), bytes: 951.3 * GB }],
+    }))).toEqual([
+      'Storage — October 2026', 'example.org · GB',
+      '942', '944', '946', '948', '950', '952',
+      '10/5', '10/12', '10/19', '10/26',
+      '951 GB',
+    ])
+  })
   it('draws the object count under the chart when every point has one (the dates move under it)', () => {
     const objects = [1_200_000, 1_230_000, 1_250_000]
     const counted = { ...input(false), points: input(false).points.map((p, i) => ({ ...p, objects: objects[i] })) }
@@ -183,8 +195,16 @@ describe('poolsSvg', () => {
 })
 
 describe('fmtCount', () => {
+  it('on an axis whose ticks three significant figures can\'t tell apart, takes the digits that do', () => {
+    const axis = (objects: number[]) => {
+      const t = texts(digestSvg({ ...input(false), points: input(false).points.map((p, i) => ({ ...p, objects: objects[i] })) }))
+      return t.slice(t.indexOf('objects') - 7, t.indexOf('objects')).filter(s => /^[\d.,]+[KMBT]?$/.test(s))
+    }
+    expect(axis([1_360_537, 1_364_200, 1_372_900])).toEqual(['1.36M', '1.365M', '1.37M'])
+    expect(axis([1_200_000, 1_230_000, 1_250_000])).toEqual(['1.2M', '1.22M', '1.24M'])
+  })
   it('whole below 10,000, else three significant figures and a suffix (the next one up past 999.5)', () => {
-    expect([0, 9_120, 12_345, 812_000, 999_999, 1_240_000, 3_100_000_000].map(fmtCount)).toEqual(['0', '9,120', '12.3K', '812K', '1M', '1.24M', '3.1B'])
+    expect([0, 9_120, 12_345, 812_000, 999_999, 1_240_000, 3_100_000_000].map(n => fmtCount(n))).toEqual(['0', '9,120', '12.3K', '812K', '1M', '1.24M', '3.1B'])
   })
 })
 
