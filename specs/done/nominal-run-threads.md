@@ -27,7 +27,7 @@ Test exact parent/reply output, warning/partial/no-op/unknown boundaries, schedu
 
 ## Implementation checkpoint: November 9
 
-Shared source is implemented in `cloud/src/dt_cloud/nominal.py`, integrated through the opt-in `nominal` field in the scan-run profile. Shared commit `f9cf9d97` on `w/nominal-run-threads` is adopted into HF as `4d47fb2b`, with the HF opt-in in `99d17442`. Release source `6d062763` passed all CI jobs and is stamped clean in the published job image.
+Shared source is implemented in `cloud/src/disky_cloud/nominal.py`, integrated through the opt-in `nominal` field in the scan-run profile. Shared commit `f9cf9d97` on `w/nominal-run-threads` is adopted into HF as `4d47fb2b`, with the HF opt-in in `99d17442`. Release source `6d062763` passed all CI jobs and is stamped clean in the published job image.
 
 `dt-cloud scan-run nominal -c job/hf-scan-runs.json` renders review copy without Slack calls or state writes. `-a/--adopt-check` additionally reads and verifies the configured existing parent/owned replies, then renders only missing replies; it still writes nothing. `-x/--execute` holds a renewed GCS generation lease, fetches the authoritative run summaries after acquiring it, adopts the configured parent only when no state exists, and converges updates through `thrds`. Local directories are supported for tests; remote state currently requires GCS for its generation preconditions. Site, store, kind and channel are part of the state namespace. State keeps at most ten recent run-to-reply IDs, one parent, and at most one pending send intent. Owned message metadata recovers an accepted send whose response or subsequent state write was lost. Foreign replies are never edited or deleted.
 

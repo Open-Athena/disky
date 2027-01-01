@@ -1,12 +1,12 @@
 """hf's scan profiles (`job/profiles/hf.yml`, `hf-meta.yml`) against what the site (`site/wrangler.toml`) and the GCP stack
-(`infra/gcp/__main__.py`, read as text) name. Deployment-specific, and they need `dt_cloud`, so they live in the dt-cloud suite
+(`infra/gcp/__main__.py`, read as text) name. Deployment-specific, and they need `disky_cloud`, so they live in the dt-cloud suite
 rather than `infra/tests` (whose env doesn't install it)."""
 import json
 import re
 import tomllib
 from pathlib import Path
 
-from dt_cloud.scan_profile import load
+from disky_cloud.scan_profile import load
 
 REPO = Path(__file__).resolve().parents[2]
 INFRA = REPO / "infra"

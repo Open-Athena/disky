@@ -7,7 +7,7 @@ from subprocess import run
 
 import pytest
 
-from dt_cloud.batch import unalerted
+from disky_cloud.batch import unalerted
 
 ROOT = Path(__file__).resolve().parents[2]
 PROJECT = "oa-internal-450019"

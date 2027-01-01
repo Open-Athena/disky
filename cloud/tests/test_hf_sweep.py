@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 
 import pytest
 
-from dt_cloud.hf_sweep import Reviewed, WriteError, refusal, run, target, whole_ref, Target
+from disky_cloud.hf_sweep import Reviewed, WriteError, refusal, run, target, whole_ref, Target
 
 A, B, C, D, E = (c * 64 for c in "abcde")
 GIT = "f" * 40
@@ -226,7 +226,7 @@ def whoami(role="fineGrained", names=("me",), glob=()):
 
 
 def test_token_must_be_scoped_to_the_namespace_alone():
-    from dt_cloud.hf_sweep import check_token, token_scope
+    from disky_cloud.hf_sweep import check_token, token_scope
     assert token_scope(whoami(glob=["discussion.write"])) == ("fineGrained", ["me"], ["discussion.write"])
     check_token(whoami(), "me")
     for who, msg in [
@@ -246,7 +246,7 @@ def write_plan(tmp_path, **plan) -> str:
 
 
 def test_the_plan_is_the_namespace_s_bucket(tmp_path):
-    from dt_cloud.hf_sweep import load_plan, reviewed_scans
+    from disky_cloud.hf_sweep import load_plan, reviewed_scans
     plan = load_plan(write_plan(tmp_path, bucket="me", sweep=["models/r/@history/step-2/"], objects=["buckets/b/x.bin"],
                                 as_of={"buckets/b/x.bin": "S1"}), "me")
     assert (plan.sweep, plan.objects, reviewed_scans(plan, "S2")) == (
@@ -262,8 +262,8 @@ def test_review_reads_each_item_at_its_scan(tmp_path, monkeypatch):
     import pyarrow as pa
     import pyarrow.parquet as pq
 
-    from dt_cloud import sweep_source
-    from dt_cloud.hf_sweep import load_plan, review
+    from disky_cloud import sweep_source
+    from disky_cloud.hf_sweep import load_plan, review
 
     calls = []
 
@@ -288,7 +288,7 @@ def test_a_store_without_versions_reviews_none(tmp_path):
     import pyarrow as pa
     import pyarrow.parquet as pq
 
-    from dt_cloud.hf_sweep import load_reviewed
+    from disky_cloud.hf_sweep import load_reviewed
     f = tmp_path / "r.parquet"
     pq.write_table(pa.table({"path": ["buckets/b/x.bin"], "size": [3]}), f)
     assert load_reviewed(str(f)) == [Reviewed("buckets/b/x.bin", 3, None)]
@@ -299,7 +299,7 @@ def band(prefix, objects=0, bytes=0, gone=0, overwritten=0):
 
 
 def repo_plan_doc():
-    from dt_cloud.sweep import Plan
+    from disky_cloud.sweep import Plan
     reviewed, _ = repo_plan()
     return reviewed, Plan(name="p", bucket="ns", plan_id=7, sweep=["models/r/@history/step-2/"], objects=[
         "models/r/a.bin", "models/r/b.bin", "models/r/README.md", "models/r/@history/step-1/c.bin", "models/r/@history/step-3/x.bin",
@@ -307,7 +307,7 @@ def repo_plan_doc():
 
 
 def test_summary_bands_leave_unfinished_items_staged():
-    from dt_cloud.hf_sweep import summary
+    from disky_cloud.hf_sweep import summary
     reviewed, plan = repo_plan_doc()
     res = run(repo_hub(), reviewed, plan.sweep, execute=True)
     assert summary(res, plan, 1700000000) == {
@@ -323,7 +323,7 @@ def test_summary_bands_leave_unfinished_items_staged():
 
 
 def test_a_kept_branch_keeps_its_item_staged():
-    from dt_cloud.hf_sweep import bands
+    from disky_cloud.hf_sweep import bands
     reviewed, plan = repo_plan_doc()
     hub = repo_hub()
     hub.trees["models/r", "s2"] = {"d.bin": D, "other.bin": "8" * 64}

@@ -30,8 +30,8 @@ def blob(tag: str, n: int = 4096) -> bytes:
 def fixtures():
     from huggingface_hub import HfApi
 
-    from dt_cloud.hf_sweep import check_token
-    from disk_tree.find.bulk_hf import HfClient
+    from disky_cloud.hf_sweep import check_token
+    from disky.find.bulk_hf import HfClient
 
     check_token(HfClient(token=TOKEN).get_json("/api/whoami-v2"), NS)
     api = HfApi(token=TOKEN)
@@ -64,7 +64,7 @@ def cli_run(run_dir, reviewed, *args) -> dict:
     """`dt-cloud hf-sweep run` on RUN_DIR (its `plan.json`, the review from `reviewed`): its summary file."""
     from click.testing import CliRunner
 
-    from dt_cloud.hf_sweep_cli import cli
+    from disky_cloud.hf_sweep_cli import cli
 
     res = CliRunner().invoke(cli, ["run", "-n", NS, "-d", "S", "-r", str(reviewed), "-T", "HF_TEST_TOKEN", *args, str(run_dir)])
     assert res.exit_code == 0, res.output
@@ -76,9 +76,9 @@ def test_live_dry_run_then_execute(fixtures, tmp_path):
     import pyarrow as pa
     import pyarrow.parquet as pq
 
-    from disk_tree.find.bulk_hf import HfClient
+    from disky.find.bulk_hf import HfClient
 
-    from dt_cloud.hf_sweep import Hub
+    from disky_cloud.hf_sweep import Hub
 
     name = fixtures
     client = HfClient(token=TOKEN)

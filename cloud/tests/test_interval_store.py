@@ -1,4 +1,4 @@
-"""`dt_cloud.interval_store`: the path versions reconstruct every scan's per-path rows exactly (the
+"""`disky_cloud.interval_store`: the path versions reconstruct every scan's per-path rows exactly (the
 reader's `merge` over a path's rows, folded into one), the read versions every scan's `last_read`, and
 the build's per-scan digests say so."""
 from __future__ import annotations
@@ -13,8 +13,8 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from dt_cloud import interval_store as ist
-from dt_cloud import static_names as sn
+from disky_cloud import interval_store as ist
+from disky_cloud import static_names as sn
 
 DATES = ["2026-07-30", "2026-07-31", "2026-08-02", "2026-08-03", "2026-08-04", "2026-08-05"]
 V2_FROM = 3  # scans from here on are store generations (v2); earlier ones v1 indexes
@@ -260,7 +260,7 @@ def served(built, tmp_path_factory):
 def test_served_pages_are_page_rows_aligned_with_a_page_index(built, tmp_path):
     """Pages change the layout only: the same rows in the same groups as one page a group, the planning columns' pages
     start every `page_rows` rows (a group's last short), and each chunk's page-index ranges are in the sidecar's tuple."""
-    from dt_cloud.parquet_pages import chunk_indexes, page_locations
+    from disky_cloud.parquet_pages import chunk_indexes, page_locations
 
     out, scans, _, _ = built
     con = duckdb.connect()
@@ -291,7 +291,7 @@ def test_served_pages_are_page_rows_aligned_with_a_page_index(built, tmp_path):
 
 
 def _scans(built):
-    from dt_cloud.interval_verify import Scan
+    from disky_cloud.interval_verify import Scan
 
     out, scans, _, _ = built
     root = out.parent
@@ -384,8 +384,8 @@ def test_served_groups_split_open_from_closed_by_dyadic_block(built, served):
 
 @pytest.mark.parametrize("wh", [(4, 4), (8, 6), (30, 30)])
 def test_views_equal_the_per_scan_reference(built, served, wh):
-    from dt_cloud import interval_read as ir
-    from dt_cloud.interval_verify import compare
+    from disky_cloud import interval_read as ir
+    from disky_cloud.interval_verify import compare
 
     store = ir.Store(served)
     w, h = wh
@@ -401,7 +401,7 @@ def test_views_equal_the_per_scan_reference(built, served, wh):
 
 
 def test_diffs_equal_the_per_scan_reference(built, served):
-    from dt_cloud import interval_read as ir
+    from disky_cloud import interval_read as ir
 
     store = ir.Store(served)
     sc = _scans(built)
@@ -430,7 +430,7 @@ def test_diffs_equal_the_per_scan_reference(built, served):
 def test_a_scans_rows_say_its_format(built, served):
     """A v1 scan's versions carry no structural counts (`n_children` / `n_desc` -1), a store generation's always do:
     what `buildDiff` (and `Store.view`'s `objects`) tells a dir-only scan by."""
-    from dt_cloud import interval_read as ir
+    from disky_cloud import interval_read as ir
 
     store = ir.Store(served)
     paths = ["", "b1", "b2", "b1/gof", "b1/d", "b2/e", "b2/f"]
