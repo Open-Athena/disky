@@ -14,7 +14,7 @@ from click.testing import CliRunner
 
 from disky_cloud import scan_steps as S
 from disky_cloud.cli import main
-from disky_cloud.scan_profile import parse
+from disky_cloud.scan_profile import ProfileError, parse
 
 
 def profile(tmp_path: Path, **kw):
@@ -889,6 +889,7 @@ def test_soft_steps_classification():
         "over-time": "side converges",
         "index-gc": "side converges",
         "dups": "side",
+        "wandb-attr": "side converges",
         "age-store": "converges",
         "retire": "side converges",
         "store-gc": "side converges",
@@ -2027,6 +2028,132 @@ def test_dups_falls_back_to_the_path_sort_and_never_fails_the_run(tmp_path, env)
     w = "<tmp>/t/dt-scan/2026-10-16T1200"
     assert c.sh_impl.calls == [f"dt-cloud dups -d 2026-10-16T1200 -T {w}/dups-tmp -o {w}/dups <tmp>/data/l2/2026-10-16T1200/index/G1/path-index.parquet"]
     assert sorted(f.name for f in key.iterdir()) == ["path-index.parquet"]
+
+
+WB_OPTS = {"static-names": {"gen": "s1"}, "digest": {"template": "t", "config": "c.yml"},
+           "wandb-attr": {"dir": "attr/wandb", "out": "attr/attribution-wandb.parquet", "entities": ["ent"], "run_roots": ["checkpoints", "grug"]}}
+WB_LAYOUT = {"layer2": "l2/{scan}/", "snapshots": "sub", "listing": "listing/{scan}/"}
+WB_ENV = {"DT_CLOUD_IDENTITIES": "gs://cfg/identities.yaml"}
+WB_FILES = ["attr/attribution-wandb.parquet", "attr/wandb/refresh.json", "attr/wandb/runs-parts/ent/p__lo__hi.parquet", "attr/wandb/runs.parquet"]
+
+
+class WandbRunner(Runner):
+    """`Runner`, with `wandb-mine` writing `runs` rows (and a part, in the parts dir beside its `-o`) and `wandb-attr`
+    writing `rows` rows, each to its `-o`; `fail_attr`: the join exits 1."""
+
+    def __init__(self, tmp: Path, runs: int = 3, rows: int = 2, fail_attr: bool = False, **kw):
+        super().__init__(tmp, **kw)
+        self.runs, self.rows, self.fail_attr = runs, rows, fail_attr
+
+    def __call__(self, argv, env, stdout=None, text=True):
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        r = super().__call__(argv, env, stdout, text)
+        cmd = argv[5] if argv[4:5] == ["dt-cloud"] else None
+        if cmd == "wandb-attr" and self.fail_attr:
+            return subprocess.CompletedProcess(argv, 1, "", None)
+        if r.returncode == 0 and cmd in ("wandb-mine", "wandb-attr"):
+            out = Path(argv[argv.index("-o") + 1])
+            pq.write_table(pa.table({"id": list(range(self.runs if cmd == "wandb-mine" else self.rows))}), out)
+            if cmd == "wandb-mine":
+                (out.parent / "runs-parts" / "ent").mkdir(parents=True, exist_ok=True)
+                (out.parent / "runs-parts" / "ent" / "p__lo__hi.parquet").write_text("part")
+        return r
+
+
+def wb_ctx(tmp_path, env, runner=None, scan="2026-10-16T1200", key=True, **kw):
+    """A `wandb-attr` step's context at `scan` (`$WANDB_API_KEY` set unless not `key`), `kw` over its options."""
+    (tmp_path / "t").mkdir(exist_ok=True)
+    p = profile(tmp_path, steps=["wandb-attr"], layout=WB_LAYOUT, env=WB_ENV, options={**WB_OPTS, **kw})
+    c = S.make_ctx(p, {**env, "SNAP_ID": scan, **({"WANDB_API_KEY": "k"} if key else {})})
+    c.sh_impl = runner or WandbRunner(tmp_path)
+    c.run = Ends()
+    return c
+
+
+def wb_calls(scan: str) -> list[str]:
+    w, l1 = f"<tmp>/t/dt-scan/{scan}/wandb", f"<tmp>/data/listing/{scan}"
+    return [f"timeout -k 60 60m dt-cloud wandb-mine -e ent -j 8 -o {w}/runs.parquet",
+            f"timeout -k 60 60m dt-cloud wandb-attr -r {w}/runs.parquet -l {l1}/a/*.parquet -l {l1}/b/*.parquet -p checkpoints "
+            f"-p grug -o {w}/attribution-wandb.parquet"]
+
+
+def data_files(tmp_path) -> dict[str, bytes]:
+    return {p.relative_to(tmp_path / "data").as_posix(): p.read_bytes() for p in sorted((tmp_path / "data").rglob("*")) if p.is_file()}
+
+
+def wb_record(tmp_path) -> dict:
+    """`refresh.json` without its timings."""
+    return {k: v for k, v in json.loads((tmp_path / "data/attr/wandb/refresh.json").read_text()).items() if not k.endswith("_s")}
+
+
+def test_wandb_attr_mines_joins_and_replaces_the_parquet_weekly(tmp_path, env):
+    """`wandb-attr` (listed in `steps`): `wandb-mine` with its parts in `<dir>/runs-parts/` in the data store (through a
+    link beside its output), `wandb-attr` over this scan's listings and run roots, the result copied over `out`, then
+    `<dir>/runs.parquet` and `<dir>/refresh.json`; a scan under `every_days` later runs nothing, one at it runs again."""
+    c = wb_ctx(tmp_path, env)
+    S.wandb_attr(c, None)
+    assert c.sh_impl.calls == wb_calls("2026-10-16T1200")
+    assert (tmp_path / "t/dt-scan/2026-10-16T1200/wandb/runs-parts").resolve() == (tmp_path / "data/attr/wandb/runs-parts").resolve()
+    assert list(data_files(tmp_path)) == WB_FILES
+    assert wb_record(tmp_path) == {"scan": "2026-10-16T1200", "runs": 3, "runs_before": 0, "rows": 2}
+    assert c.run.calls == [("begin", "wandb-attr"), ("end", "wandb-attr", 0, False, None)]
+    soon = wb_ctx(tmp_path, env, scan="2026-10-22T1200")
+    S.wandb_attr(soon, None)
+    assert (soon.sh_impl.calls, soon.run.calls) == ([], [])
+    week = wb_ctx(tmp_path, env, WandbRunner(tmp_path, runs=5), scan="2026-10-23T0700")
+    S.wandb_attr(week, None)
+    assert week.sh_impl.calls == wb_calls("2026-10-23T0700")
+    assert wb_record(tmp_path) == {"scan": "2026-10-23T0700", "runs": 5, "runs_before": 3, "rows": 2}
+
+
+def test_wandb_attr_keeps_the_parquet_when_the_mine_fails_or_is_short(tmp_path, env):
+    """A failed mine, a mine holding fewer runs than `WANDB_FLOOR` of the last refresh's, or a failed join fails the
+    phase (a warning, not the run) and leaves `out`, `runs.parquet` and `refresh.json` as they were."""
+    S.wandb_attr(wb_ctx(tmp_path, env, WandbRunner(tmp_path, runs=100)), None)
+    before = data_files(tmp_path)
+    week = "2026-10-23T0700"
+    failed = wb_ctx(tmp_path, env, WandbRunner(tmp_path, fail=("timeout -k 60",)), scan=week)
+    S.wandb_attr(failed, None)
+    assert failed.sh_impl.calls == wb_calls(week)[:1]
+    assert failed.run.calls == [("begin", "wandb-attr"), ("end", "wandb-attr", 1, True, "W&B mine failed (the W&B attribution stays as it is)")]
+    short = wb_ctx(tmp_path, env, WandbRunner(tmp_path, runs=98), scan=week)
+    S.wandb_attr(short, None)
+    assert short.sh_impl.calls == wb_calls(week)[:1]
+    assert short.run.calls == [("begin", "wandb-attr"), ("end", "wandb-attr", 1, True, "W&B mine short (98 runs, the last refresh's 100)")]
+    joins = wb_ctx(tmp_path, env, WandbRunner(tmp_path, runs=100, fail_attr=True), scan=week)
+    S.wandb_attr(joins, None)
+    assert joins.sh_impl.calls == wb_calls(week)
+    assert joins.run.calls == [("begin", "wandb-attr"), ("end", "wandb-attr", 1, True, "W&B attribution join failed (the W&B attribution stays as it is)")]
+    assert data_files(tmp_path) == before
+
+
+def test_wandb_attr_needs_the_key_entities_and_its_options(tmp_path, env):
+    """No `$WANDB_API_KEY`, no entities (neither `entities` nor `$WANDB_ENTITY`), or REPROC: nothing run."""
+    bare = {k: v for k, v in WB_OPTS["wandb-attr"].items() if k != "entities"}
+    for extra in ({}, {"REPROC": "1", "WANDB_ENTITY": "e"}):
+        c = wb_ctx(tmp_path, {**env, **extra}, **{"wandb-attr": bare})
+        S.wandb_attr(c, None)
+        assert (c.sh_impl.calls, c.run.calls) == ([], [])
+    nokey = wb_ctx(tmp_path, env, key=False)
+    S.wandb_attr(nokey, None)
+    assert (nokey.sh_impl.calls, nokey.run.calls) == ([], [])
+
+
+def test_wandb_attr_profile_needs_dir_out_listing_and_identities(tmp_path):
+    """`dir`, `out`, `layout.listing` and `env.DT_CLOUD_IDENTITIES` (`wandb-attr -i`'s roster) are required of a profile
+    listing the step: it fails to load without them, not a week later in a soft step."""
+    with pytest.raises(ProfileError) as e:
+        profile(tmp_path, steps=["wandb-attr"], options={**WB_OPTS, "wandb-attr": {}})
+    assert e.value.problems == [
+        "layout.listing: required unless options.list.import is true (index reads the listings from the data store)",
+        "options.wandb-attr.dir: required",
+        "options.wandb-attr.out: required",
+        "wandb-attr: needs layout.listing (it joins the runs to this scan's listings in the data store)",
+        "wandb-attr: needs env.DT_CLOUD_IDENTITIES (the roster `wandb-attr` maps W&B users to owners by)",
+    ]
+    assert S.STEPS["wandb-attr"].requires(profile(tmp_path, steps=["wandb-attr"], layout=WB_LAYOUT, env=WB_ENV, options=WB_OPTS)) == []
 
 
 def test_retire_layer1_passes_the_listing_layouts_shards(tmp_path, env):
